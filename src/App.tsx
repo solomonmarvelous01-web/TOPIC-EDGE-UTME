@@ -834,7 +834,26 @@ export default function App() {
 
     try {
       const cred = await signInWithEmailPassword(identifier, data.password);
-      setNeedsEmailVerify(!cred.user.emailVerified);
+      const isOwner = (cred.user.email || '').toLowerCase() === ADMIN_EMAIL.toLowerCase();
+      const createdMs = cred.user.metadata?.creationTime
+        ? Date.parse(cred.user.metadata.creationTime)
+        : 0;
+      const VERIFY_ENFORCE_AFTER_MS = Date.parse('2026-12-24T05:55:00Z');
+      const isNewlyCreated = createdMs > 0 && createdMs >= VERIFY_ENFORCE_AFTER_MS;
+
+      if (!isOwner && isNewlyCreated && !cred.user.emailVerified) {
+        await signOutUser().catch(() => {});
+        setUser(null);
+        setIsAdmin(false);
+        setIsCloudSignedIn(false);
+        setNeedsEmailVerify(true);
+        setAuthError(
+          'Please verify your Gmail inbox (and Spam folder) by clicking the verification link before logging in.'
+        );
+        return;
+      }
+
+      setNeedsEmailVerify(isOwner ? false : !cred.user.emailVerified);
       navigate('dashboard');
     } catch (err) {
       setAuthError(formatFirebaseAuthError(err));

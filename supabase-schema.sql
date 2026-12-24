@@ -93,11 +93,31 @@ create table if not exists public.competition_scores (
 create index if not exists idx_comp_scores_round_rank
   on public.competition_scores (round_id, score_over_400 desc, time_used_sec asc, submitted_at asc);
 
+-- 5. Group Chat Messages & Voice Notes table (WhatsApp-style live chat across all devices)
+create table if not exists public.group_messages (
+  id text primary key,
+  group_id text not null,
+  sender_uid text not null,
+  sender_name text not null,
+  sender_photo_url text,
+  sender_is_host boolean not null default false,
+  sender_is_official boolean not null default false,
+  type text not null check (type in ('text', 'voice')),
+  text text not null default '',
+  audio_url text,
+  audio_duration_sec integer,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_group_messages_group_created
+  on public.group_messages (group_id, created_at asc);
+
 -- Enable Row Level Security (RLS)
 alter table public.users enable row level security;
 alter table public.questions enable row level security;
 alter table public.live_sessions enable row level security;
 alter table public.competition_scores enable row level security;
+alter table public.group_messages enable row level security;
 
 -- Open read/write policies for client anon key (zero RLS / permission errors)
 -- NOTE: Passwords in public.users are stored strictly as salted PBKDF2 hashes (never plaintext).
@@ -113,7 +133,10 @@ create policy "live_sessions_open_all" on public.live_sessions for all using (tr
 drop policy if exists "competition_scores_open_all" on public.competition_scores;
 create policy "competition_scores_open_all" on public.competition_scores for all using (true) with check (true);
 
--- Enable Realtime subscriptions so questions, live sessions & leaderboard sync instantly across devices
+drop policy if exists "group_messages_open_all" on public.group_messages;
+create policy "group_messages_open_all" on public.group_messages for all using (true) with check (true);
+
+-- Enable Realtime subscriptions so questions, live sessions, chat & leaderboard sync instantly across devices
 do $$
 begin
   begin
@@ -126,6 +149,10 @@ begin
   end;
   begin
     alter publication supabase_realtime add table public.competition_scores;
+  exception when duplicate_object then null;
+  end;
+  begin
+    alter publication supabase_realtime add table public.group_messages;
   exception when duplicate_object then null;
   end;
 end $$;

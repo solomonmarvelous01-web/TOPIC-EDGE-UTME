@@ -75,8 +75,11 @@ import {
 import {
   type SupabaseLiveSession,
   isSupabaseConfigured,
+  subscribeSupabaseGroupMessages,
   subscribeSupabaseLiveSessions,
+  supabaseDeleteGroupMessage,
   supabaseEndLiveSession,
+  supabaseSendGroupMessage,
   supabaseStartLiveSession,
   supabaseUpdateLiveListeners,
 } from '../lib/supabase';
@@ -115,6 +118,7 @@ const SUBJECT_LABELS: Record<StudyGroupSubject, string> = {
 
 const MAX_VOICE_NOTE_SECONDS = 90;
 const MAX_LISTENERS = 200;
+const OWNER_ADMIN_EMAIL = 'solomonmarvelous01@gmail.com';
 
 function StarIcons({ count, className = 'h-2.5 w-2.5' }: { count: number; className?: string }) {
   if (count <= 0) return null;
@@ -314,10 +318,21 @@ export function StudyChatPage({
   const [competitionRounds, setCompetitionRounds] = useState<CompetitionRound[]>([]);
   const [competitionTab, setCompetitionTab] = useState<'competition' | 'chat'>('competition');
 
+  const isOwnerAdmin = Boolean(
+    isAdmin || user?.email?.toLowerCase() === OWNER_ADMIN_EMAIL
+  );
   const [members, setMembers] = useState<GroupMember[]>([]);
-  const [messages, setMessages] = useState<GroupMessage[]>([]);
+  const [fbMessages, setFbMessages] = useState<GroupMessage[]>([]);
+  const [sbMessages, setSbMessages] = useState<GroupMessage[]>([]);
   const [readStates, setReadStates] = useState<GroupReadState[]>([]);
   const [voiceParticipants, setVoiceParticipants] = useState<VoiceParticipant[]>([]);
+
+  const messages = useMemo<GroupMessage[]>(() => {
+    const byId = new Map<string, GroupMessage>();
+    for (const m of fbMessages) byId.set(m.id, m);
+    for (const m of sbMessages) byId.set(m.id, m);
+    return Array.from(byId.values()).sort((a, b) => a.createdAt - b.createdAt);
+  }, [fbMessages, sbMessages]);
 
   // Subscribe to active Supabase live_sessions so every student device/browser sees live status immediately
   useEffect(() => {
@@ -379,8 +394,33 @@ export function StudyChatPage({
         updatedAt: live.updatedAt,
       });
     }
+    // Ensure the official TopicEdge UTME channel card is always available on Vercel/Supabase
+    // so the owner & students can immediately chat, send voice notes, and Go Live
+    if (isSupabaseConfigured && !merged.some((g) => g.id === OFFICIAL_GROUP_ID)) {
+      merged.unshift({
+        id: OFFICIAL_GROUP_ID,
+        name: OFFICIAL_BRAND_NAME,
+        subject: 'all',
+        description: 'Official TopicEdge UTME chat, voice notes (up to 1:30), announcements, and live voice lessons.',
+        reason: 'Official platform hub',
+        plannedMembers: 500,
+        creatorUid: user?.uid || 'owner',
+        creatorName: OFFICIAL_BRAND_NAME,
+        status: 'approved',
+        isOfficial: true,
+        postMode: 'open',
+        isLive: liveByGroup.has(OFFICIAL_GROUP_ID),
+        liveTitle: liveByGroup.get(OFFICIAL_GROUP_ID)?.title || '',
+        liveHostUid: liveByGroup.get(OFFICIAL_GROUP_ID)?.hostUid || '',
+        liveHostName: liveByGroup.get(OFFICIAL_GROUP_ID)?.hostName || OFFICIAL_BRAND_NAME,
+        maxListeners: 200,
+        liveStartedAt: liveByGroup.get(OFFICIAL_GROUP_ID)?.startedAt,
+        createdAt: 1,
+        updatedAt: Date.now(),
+      });
+    }
     return merged;
-  }, [rawGroups, supabaseLiveSessions, endedLiveIds]);
+  }, [rawGroups, supabaseLiveSessions, endedLiveIds, user?.uid]);
   const [groupCounts, setGroupCounts] = useState<Record<string, number>>({});
   const [viewersModalMsg, setViewersModalMsg] = useState<GroupMessage | null>(null);
   const lastSeenWriteRef = useRef<number>(0);
@@ -521,17 +561,17 @@ export function StudyChatPage({
     [groups, activeGroupId]
   );
 
-  // Subscribe to members, messages, read receipts, and voice room participants when inside an approved group
+  // Subscribe to Firestore members/messages/read receipts when signed in via Firebase
   useEffect(() => {
     if (!activeGroup || activeGroup.status !== 'approved' || !isOnline || !isCloudSignedIn) {
       setMembers([]);
-      setMessages([]);
+      setFbMessages([]);
       setReadStates([]);
       setVoiceParticipants([]);
       return;
     }
     const unsubMem = subscribeGroupMembers(activeGroup.id, setMembers);
-    const unsubMsg = subscribeGroupMessages(activeGroup.id, setMessages);
+    const unsubMsg = subscribeGroupMessages(activeGroup.id, setFbMessages);
     const unsubRead = subscribeGroupReadStates(activeGroup.id, setReadStates);
     const unsubVoice = subscribeVoiceParticipants(activeGroup.id, setVoiceParticipants);
     return () => {
@@ -541,6 +581,15 @@ export function StudyChatPage({
       unsubVoice();
     };
   }, [activeGroup?.id, activeGroup?.status, isOnline, isCloudSignedIn]);
+
+  // Subscribe to Supabase group_messages for WhatsApp-style real-time chat & 1:30 voice notes on Vercel
+  useEffect(() => {
+    if (!activeGroup || !isOnline || !isSupabaseConfigured) {
+      setSbMessages([]);
+      return;
+    }
+    return subscribeSupabaseGroupMessages(activeGroup.id, setSbMessages);
+  }, [activeGroup?.id, isOnline]);
 
   // Fetch exact approved member counts cheaply (getCountFromServer) for automatic 200/500/2000 star tiers
   useEffect(() => {
@@ -621,7 +670,7 @@ export function StudyChatPage({
   const isHostOfActive = Boolean(
     activeGroup &&
       user &&
-      (isAdmin || activeGroup.creatorUid === user.uid || activeGroup.liveHostUid === user.uid)
+      (isOwnerAdmin || activeGroup.creatorUid === user.uid || activeGroup.liveHostUid === user.uid)
   );
   const myMemberRecord = useMemo(
     () => (user ? members.find((m) => m.uid === user.uid) || null : null),
@@ -1186,10 +1235,6 @@ export function StudyChatPage({
       onRequireLogin();
       return;
     }
-    if (!isCloudSignedIn) {
-      setMicError('Please verify your Gmail address (check your inbox link) to send voice notes inside group chat.');
-      return;
-    }
     if (startingRec) {
       cancelOpeningMic();
       return;
@@ -1363,35 +1408,81 @@ export function StudyChatPage({
       return;
     }
 
-    // 2. Server-side Gemini check for subtle Pidgin or disguised abbreviations
+    // 2. If signed in via Firebase, also run server-side AI check + save to Firestore.
+    // On Supabase/Vercel sessions, save directly to Supabase group_messages just like WhatsApp!
     setSending(true);
-    setCheckingModeration(true);
-    const serverCheck = await runServerModeration({ type: 'text', text: trimmed });
-    setCheckingModeration(false);
-    if (!serverCheck.allowed) {
-      setSending(false);
-      setModerationError({
-        reason: serverCheck.reason || 'Denied: Only pure standard English is allowed.',
-        suggestion: serverCheck.suggestion,
+    if (isCloudSignedIn) {
+      setCheckingModeration(true);
+      const serverCheck = await runServerModeration({ type: 'text', text: trimmed });
+      setCheckingModeration(false);
+      if (!serverCheck.allowed) {
+        setSending(false);
+        setModerationError({
+          reason: serverCheck.reason || 'Denied: Only pure standard English is allowed.',
+          suggestion: serverCheck.suggestion,
+        });
+        return;
+      }
+
+      const res = await sendGroupMessage({
+        groupId: activeGroup.id,
+        sender: user,
+        senderIsHost: isHostOfActive,
+        senderIsOfficial: isOwnerAdmin,
+        type: 'text',
+        text: trimmed,
       });
+      if (isSupabaseConfigured) {
+        void supabaseSendGroupMessage({
+          groupId: activeGroup.id,
+          sender: user,
+          senderIsHost: isHostOfActive,
+          senderIsOfficial: isOwnerAdmin,
+          type: 'text',
+          text: trimmed,
+        }).then((sbRes) => {
+          if (sbRes.ok && sbRes.message) {
+            setSbMessages((prev) => [...prev, sbRes.message!]);
+          }
+        });
+      }
+      setSending(false);
+      if (res.ok) {
+        setDraftText('');
+        setModerationError(null);
+      } else {
+        showNotice('err', res.error || 'Could not send message.');
+      }
       return;
     }
 
-    const res = await sendGroupMessage({
-      groupId: activeGroup.id,
-      sender: user,
-      senderIsHost: isHostOfActive,
-      senderIsOfficial: isAdmin,
-      type: 'text',
-      text: trimmed,
-    });
-    setSending(false);
-    if (res.ok) {
-      setDraftText('');
-      setModerationError(null);
-    } else {
-      showNotice('err', res.error || 'Could not send message.');
+    if (isSupabaseConfigured) {
+      const sbRes = await supabaseSendGroupMessage({
+        groupId: activeGroup.id,
+        sender: user,
+        senderIsHost: isHostOfActive,
+        senderIsOfficial: isOwnerAdmin,
+        type: 'text',
+        text: trimmed,
+      });
+      setSending(false);
+      if (sbRes.ok && sbRes.message) {
+        setSbMessages((prev) => [...prev, sbRes.message!]);
+        setDraftText('');
+        setModerationError(null);
+      } else {
+        showNotice(
+          'err',
+          sbRes.error
+            ? `Could not send message: ${sbRes.error}`
+            : 'Could not send message. Please make sure the group_messages table is created in Supabase.'
+        );
+      }
+      return;
     }
+
+    setSending(false);
+    showNotice('err', 'Please check your internet connection and try again.');
   };
 
   const handleSendVoiceNote = async () => {
@@ -1407,41 +1498,91 @@ export function StudyChatPage({
     }
     setModerationError(null);
     setSending(true);
-    setCheckingModeration(true);
-    const serverCheck = await runServerModeration({
-      type: 'voice',
-      audioUrl: recordedAudioUrl,
-    });
-    setCheckingModeration(false);
-    if (!serverCheck.allowed) {
-      setSending(false);
-      setModerationError({
-        reason:
-          serverCheck.reason ||
-          'Denied: Voice notes must use pure standard English (no Pidgin English or insults).',
-        suggestion: 'Re-record your voice note speaking clearly in standard English.',
+    if (isCloudSignedIn) {
+      setCheckingModeration(true);
+      const serverCheck = await runServerModeration({
+        type: 'voice',
+        audioUrl: recordedAudioUrl,
       });
+      setCheckingModeration(false);
+      if (!serverCheck.allowed) {
+        setSending(false);
+        setModerationError({
+          reason:
+            serverCheck.reason ||
+            'Denied: Voice notes must use pure standard English (no Pidgin English or insults).',
+          suggestion: 'Re-record your voice note speaking clearly in standard English.',
+        });
+        return;
+      }
+
+      const res = await sendGroupMessage({
+        groupId: activeGroup.id,
+        sender: user,
+        senderIsHost: isHostOfActive,
+        senderIsOfficial: isOwnerAdmin,
+        type: 'voice',
+        text: 'Voice note',
+        audioUrl: recordedAudioUrl,
+        audioDurationSec: recordedDuration,
+      });
+      if (isSupabaseConfigured) {
+        void supabaseSendGroupMessage({
+          groupId: activeGroup.id,
+          sender: user,
+          senderIsHost: isHostOfActive,
+          senderIsOfficial: isOwnerAdmin,
+          type: 'voice',
+          text: 'Voice note',
+          audioUrl: recordedAudioUrl,
+          audioDurationSec: recordedDuration,
+        }).then((sbRes) => {
+          if (sbRes.ok && sbRes.message) {
+            setSbMessages((prev) => [...prev, sbRes.message!]);
+          }
+        });
+      }
+      setSending(false);
+      if (res.ok) {
+        setRecordedAudioUrl(null);
+        setRecordedDuration(0);
+        setModerationError(null);
+      } else {
+        showNotice('err', res.error || 'Could not send voice note.');
+      }
       return;
     }
 
-    const res = await sendGroupMessage({
-      groupId: activeGroup.id,
-      sender: user,
-      senderIsHost: isHostOfActive,
-      senderIsOfficial: isAdmin,
-      type: 'voice',
-      text: 'Voice note',
-      audioUrl: recordedAudioUrl,
-      audioDurationSec: recordedDuration,
-    });
-    setSending(false);
-    if (res.ok) {
-      setRecordedAudioUrl(null);
-      setRecordedDuration(0);
-      setModerationError(null);
-    } else {
-      showNotice('err', res.error || 'Could not send voice note.');
+    if (isSupabaseConfigured) {
+      const sbRes = await supabaseSendGroupMessage({
+        groupId: activeGroup.id,
+        sender: user,
+        senderIsHost: isHostOfActive,
+        senderIsOfficial: isOwnerAdmin,
+        type: 'voice',
+        text: 'Voice note',
+        audioUrl: recordedAudioUrl,
+        audioDurationSec: recordedDuration,
+      });
+      setSending(false);
+      if (sbRes.ok && sbRes.message) {
+        setSbMessages((prev) => [...prev, sbRes.message!]);
+        setRecordedAudioUrl(null);
+        setRecordedDuration(0);
+        setModerationError(null);
+      } else {
+        showNotice(
+          'err',
+          sbRes.error
+            ? `Could not send voice note: ${sbRes.error}`
+            : 'Could not send voice note. Make sure group_messages is added in Supabase.'
+        );
+      }
+      return;
     }
+
+    setSending(false);
+    showNotice('err', 'Please check your internet connection and try again.');
   };
 
   // Owner-only: Convert recorded voice note OR typed script into clear Nigerian male AI voice
@@ -1753,11 +1894,7 @@ export function StudyChatPage({
               >
                 Sign In to Chat
               </button>
-            ) : !isCloudSignedIn ? (
-              <span className="inline-flex items-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] font-bold text-emerald-900">
-                <CheckCircle2 className="h-3.5 w-3.5" /> Signed in as {user.fullName.split(' ')[0]}
-              </span>
-            ) : isApprovedMemberOfActive ? (
+            ) : !isCloudSignedIn ? null : isApprovedMemberOfActive ? (
               !isHostOfActive && (
                 <button
                   type="button"
@@ -1989,10 +2126,16 @@ export function StudyChatPage({
                         <span className={isMine ? 'text-slate-300' : 'text-[#94A3B8]'}>
                           {formatTime(m.createdAt)}
                         </span>
-                        {(isMine || isAdmin || isHostOfActive) && (
+                        {(isMine || isOwnerAdmin || isHostOfActive) && (
                           <button
                             type="button"
-                            onClick={() => void deleteGroupMessage(activeGroup.id, m.id)}
+                            onClick={() => {
+                              if (isCloudSignedIn) void deleteGroupMessage(activeGroup.id, m.id);
+                              if (isSupabaseConfigured) {
+                                setSbMessages((prev) => prev.filter((x) => x.id !== m.id));
+                                void supabaseDeleteGroupMessage(m.id);
+                              }
+                            }}
                             className={`ml-auto hover:opacity-100 opacity-60 ${
                               isMine ? 'text-red-300' : 'text-red-600'
                             }`}
@@ -2073,7 +2216,7 @@ export function StudyChatPage({
           <div className="border-t border-[#E2E8F0] bg-white p-3 space-y-2">
             {!user ? (
               <div className="flex items-center justify-between gap-2 text-xs text-[#475569]">
-                <span>Sign in with your verified account to send messages &amp; voice notes.</span>
+                <span>Sign in to send messages &amp; voice notes.</span>
                 <button
                   type="button"
                   onClick={onRequireLogin}
@@ -2082,21 +2225,17 @@ export function StudyChatPage({
                   Sign In
                 </button>
               </div>
-            ) : !isCloudSignedIn ? (
-              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
-                You are signed in as <strong>{user.fullName}</strong>. Live sessions &amp; competitions work directly here; to send chat messages and voice notes inside this room, open your Gmail verification link and sign in with your verified email.
-              </div>
-            ) : isRemovedFromActive ? (
+            ) : isCloudSignedIn && isRemovedFromActive ? (
               <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-900 flex items-center gap-2">
                 <Ban className="h-4 w-4 shrink-0" />
                 You were removed from this group by the group host. You can no longer send messages or join live lessons here.
               </div>
-            ) : isPendingMemberOfActive ? (
+            ) : isCloudSignedIn && isPendingMemberOfActive ? (
               <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-950 flex items-center gap-2">
                 <Clock className="h-4 w-4 shrink-0" />
                 Your request to join is waiting for the group host to accept you. Once accepted, you can chat and join voice lessons.
               </div>
-            ) : !isApprovedMemberOfActive ? (
+            ) : isCloudSignedIn && !isApprovedMemberOfActive ? (
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#475569]">
                 <span>Request to join this group. Once the group host accepts you, you can send messages &amp; voice notes.</span>
                 <button
@@ -3005,7 +3144,7 @@ export function StudyChatPage({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {isAdmin && user && (
+          {isOwnerAdmin && user && (
             <button
               type="button"
               onClick={() => {
@@ -3300,7 +3439,7 @@ export function StudyChatPage({
                     ? 'Open Official Updates'
                     : 'Open Group Chat'}
                 </button>
-                {!g.isLive && user && (isAdmin || g.creatorUid === user.uid) && (
+                {!g.isLive && user && (isOwnerAdmin || g.creatorUid === user.uid) && (
                   <button
                     type="button"
                     onClick={() => {

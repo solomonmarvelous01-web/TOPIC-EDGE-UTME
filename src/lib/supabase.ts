@@ -1,6 +1,7 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   CompetitionEntry,
+  GroupMessage,
   OptionKey,
   Question,
   SubjectId,
@@ -945,6 +946,155 @@ export function subscribeSupabaseCompetitionScores(
     )
     .subscribe();
   return () => {
+    void client.removeChannel(channel);
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Group Chat Messages & Voice Notes Sync (WhatsApp-style on Vercel / Supabase)
+// ---------------------------------------------------------------------------
+
+interface SupabaseGroupMessageRow {
+  id: string;
+  group_id: string;
+  sender_uid: string;
+  sender_name: string;
+  sender_photo_url: string | null;
+  sender_is_host: boolean;
+  sender_is_official: boolean;
+  type: 'text' | 'voice';
+  text: string;
+  audio_url: string | null;
+  audio_duration_sec: number | null;
+  created_at: string;
+}
+
+function mapGroupMsgRow(row: SupabaseGroupMessageRow): GroupMessage {
+  return {
+    id: row.id,
+    groupId: row.group_id,
+    senderUid: row.sender_uid,
+    senderName: row.sender_name,
+    senderPhotoUrl: row.sender_photo_url || undefined,
+    senderIsHost: Boolean(row.sender_is_host),
+    senderIsOfficial: Boolean(row.sender_is_official),
+    type: row.type === 'voice' ? 'voice' : 'text',
+    text: row.text || '',
+    audioUrl: row.audio_url || undefined,
+    audioDurationSec: row.audio_duration_sec ?? undefined,
+    createdAt: row.created_at ? Date.parse(row.created_at) || Date.now() : Date.now(),
+  };
+}
+
+export async function supabaseFetchGroupMessages(groupId: string): Promise<GroupMessage[]> {
+  if (!supabase || !groupId) return [];
+  try {
+    const { data, error } = await supabase
+      .from('group_messages')
+      .select('*')
+      .eq('group_id', groupId)
+      .order('created_at', { ascending: true })
+      .limit(200);
+    if (error || !Array.isArray(data)) return [];
+    return (data as SupabaseGroupMessageRow[]).map(mapGroupMsgRow);
+  } catch {
+    return [];
+  }
+}
+
+export async function supabaseSendGroupMessage(params: {
+  id?: string;
+  groupId: string;
+  sender: UserProfile;
+  senderIsHost: boolean;
+  senderIsOfficial?: boolean;
+  type: 'text' | 'voice';
+  text: string;
+  audioUrl?: string;
+  audioDurationSec?: number;
+}): Promise<{ ok: boolean; message?: GroupMessage; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  const id =
+    params.id ||
+    `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const nowIso = new Date().toISOString();
+  const row = {
+    id,
+    group_id: params.groupId,
+    sender_uid: params.sender.uid,
+    sender_name: params.senderIsOfficial ? 'TopicEdge UTME' : params.sender.fullName || 'Student',
+    sender_photo_url: params.sender.photoUrl || null,
+    sender_is_host: Boolean(params.senderIsHost),
+    sender_is_official: Boolean(params.senderIsOfficial),
+    type: params.type,
+    text: (params.text || '').trim().slice(0, 1200),
+    audio_url: params.audioUrl || null,
+    audio_duration_sec: params.audioDurationSec ?? null,
+    created_at: nowIso,
+  };
+  try {
+    const { error } = await supabase.from('group_messages').insert(row);
+    if (error) return { ok: false, error: error.message };
+    return { ok: true, message: mapGroupMsgRow(row as SupabaseGroupMessageRow) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not send message.',
+    };
+  }
+}
+
+export async function supabaseDeleteGroupMessage(messageId: string): Promise<{ ok: boolean }> {
+  if (!supabase || !messageId) return { ok: false };
+  try {
+    const { error } = await supabase.from('group_messages').delete().eq('id', messageId);
+    return { ok: !error };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export function subscribeSupabaseGroupMessages(
+  groupId: string,
+  onUpdate: (messages: GroupMessage[]) => void
+): () => void {
+  if (!supabase || !groupId) return () => {};
+  const client = supabase;
+  let cancelled = false;
+  const pull = () => {
+    if (cancelled || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+    void supabaseFetchGroupMessages(groupId).then((rows) => {
+      if (!cancelled) onUpdate(rows);
+    });
+  };
+  pull();
+  const channel = client
+    .channel(`topicedge-grp-msg-${groupId}`)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'group_messages',
+        filter: `group_id=eq.${groupId}`,
+      },
+      () => {
+        pull();
+      }
+    )
+    .subscribe();
+  const pollId = window.setInterval(() => {
+    if (document.visibilityState === 'visible') pull();
+  }, 4_000);
+  const onVis = () => {
+    if (document.visibilityState === 'visible') pull();
+  };
+  document.addEventListener('visibilitychange', onVis);
+
+  return () => {
+    cancelled = true;
+    window.clearInterval(pollId);
+    document.removeEventListener('visibilitychange', onVis);
     void client.removeChannel(channel);
   };
 }
