@@ -73,6 +73,7 @@ import {
   updateGroupMemberStatus,
 } from '../lib/firebase';
 import {
+  type SupabaseLiveSession,
   isSupabaseConfigured,
   subscribeSupabaseLiveSessions,
   supabaseEndLiveSession,
@@ -303,7 +304,9 @@ export function StudyChatPage({
   onGoPractice,
 }: StudyChatPageProps) {
   const isOnline = useOnlineStatus();
-  const [groups, setGroups] = useState<StudyGroup[]>([]);
+  const [rawGroups, setRawGroups] = useState<StudyGroup[]>([]);
+  const [supabaseLiveSessions, setSupabaseLiveSessions] = useState<SupabaseLiveSession[]>([]);
+  const [endedLiveIds, setEndedLiveIds] = useState<string[]>([]);
   const [activeGroupId, setActiveGroupId] = useState<string | null>(initialGroupId);
   const [subjectFilter, setSubjectFilter] = useState<'all' | StudyGroupSubject>('all');
   const [officialBusy, setOfficialBusy] = useState(false);
@@ -316,26 +319,68 @@ export function StudyChatPage({
   const [readStates, setReadStates] = useState<GroupReadState[]>([]);
   const [voiceParticipants, setVoiceParticipants] = useState<VoiceParticipant[]>([]);
 
-  // Mirror active Supabase live_sessions onto local groups so every student device sees live status
+  // Subscribe to active Supabase live_sessions so every student device/browser sees live status immediately
   useEffect(() => {
-    if (!isSupabaseConfigured) return;
+    if (!isSupabaseConfigured || !isOnline) return;
     return subscribeSupabaseLiveSessions((liveRows) => {
-      const liveByGroup = new Map(liveRows.map((s) => [s.groupId, s]));
-      setGroups((prev) =>
-        prev.map((g) => {
-          const live = liveByGroup.get(g.id);
-          if (!live) return g;
-          return {
-            ...g,
-            isLive: true,
-            liveTitle: live.title || g.liveTitle,
-            liveHostName: live.hostName || g.liveHostName,
-            liveStartedAt: live.startedAt || g.liveStartedAt,
-          };
-        })
-      );
+      setSupabaseLiveSessions(liveRows);
+      const liveSet = new Set(liveRows.map((s) => s.groupId));
+      setEndedLiveIds((prev) => prev.filter((id) => !liveSet.has(id)));
     });
-  }, []);
+  }, [isOnline]);
+
+  // Merge Firestore groups with Supabase live_sessions so Firestore snapshots never overwrite LIVE status
+  // and live sessions still show up even for Supabase-only sessions without Firestore group docs
+  const groups = useMemo<StudyGroup[]>(() => {
+    const liveByGroup = new Map(supabaseLiveSessions.map((s) => [s.groupId, s]));
+    const endedSet = new Set(endedLiveIds);
+    const existingIds = new Set<string>();
+    const merged = rawGroups.map((g) => {
+      existingIds.add(g.id);
+      const live = liveByGroup.get(g.id);
+      if (live) {
+        return {
+          ...g,
+          isLive: true,
+          liveTitle: live.title || g.liveTitle || 'Live Voice Lesson',
+          liveHostUid: live.hostUid || g.liveHostUid,
+          liveHostName: live.hostName || g.liveHostName,
+          liveHostPhotoUrl: live.hostPhotoUrl || g.liveHostPhotoUrl,
+          liveStartedAt: live.startedAt || g.liveStartedAt,
+        };
+      }
+      if (endedSet.has(g.id)) {
+        return { ...g, isLive: false };
+      }
+      return g;
+    });
+    for (const live of supabaseLiveSessions) {
+      if (existingIds.has(live.groupId)) continue;
+      merged.unshift({
+        id: live.groupId,
+        name: live.groupName || 'TopicEdge Live Session',
+        subject: 'all',
+        description: live.title || 'Live JAMB Voice Lesson in progress now.',
+        reason: 'Live study session broadcast',
+        plannedMembers: live.maxListeners || 200,
+        creatorUid: live.hostUid,
+        creatorName: live.hostName || OFFICIAL_BRAND_NAME,
+        creatorPhotoUrl: live.hostPhotoUrl,
+        status: 'approved',
+        isOfficial: live.hostName === OFFICIAL_BRAND_NAME || live.groupId.startsWith('official-'),
+        isLive: true,
+        liveTitle: live.title || 'Live Voice Lesson',
+        liveHostUid: live.hostUid,
+        liveHostName: live.hostName || OFFICIAL_BRAND_NAME,
+        liveHostPhotoUrl: live.hostPhotoUrl,
+        maxListeners: live.maxListeners || 200,
+        liveStartedAt: live.startedAt,
+        createdAt: live.startedAt,
+        updatedAt: live.updatedAt,
+      });
+    }
+    return merged;
+  }, [rawGroups, supabaseLiveSessions, endedLiveIds]);
   const [groupCounts, setGroupCounts] = useState<Record<string, number>>({});
   const [viewersModalMsg, setViewersModalMsg] = useState<GroupMessage | null>(null);
   const lastSeenWriteRef = useRef<number>(0);
@@ -466,7 +511,7 @@ export function StudyChatPage({
     const unsub = subscribeStudyGroups({
       uid: user?.uid || null,
       isAdmin,
-      onUpdate: setGroups,
+      onUpdate: setRawGroups,
     });
     return () => unsub();
   }, [isOnline, user?.uid, isAdmin]);
@@ -656,17 +701,26 @@ export function StudyChatPage({
     }
     const targetGroupId = groupId || activeGroup?.id;
     if (targetGroupId && user) {
-      await leaveVoiceParticipant(targetGroupId, user.uid);
+      if (isCloudSignedIn) {
+        await leaveVoiceParticipant(targetGroupId, user.uid);
+      }
       if (alsoEndLive) {
+        setEndedLiveIds((prev) => (prev.includes(targetGroupId) ? prev : [...prev, targetGroupId]));
+        setSupabaseLiveSessions((prev) => prev.filter((s) => s.groupId !== targetGroupId));
         if (isSupabaseConfigured) {
-          void supabaseEndLiveSession(targetGroupId);
+          const sbEnd = await supabaseEndLiveSession(targetGroupId);
+          if (!sbEnd.ok && sbEnd.error) {
+            showNotice('err', `Could not end live session in cloud: ${sbEnd.error}`);
+          }
         }
-        await setStudyGroupLiveState({
-          groupId: targetGroupId,
-          isLive: false,
-          liveTitle: '',
-          host: user,
-        });
+        if (isCloudSignedIn) {
+          await setStudyGroupLiveState({
+            groupId: targetGroupId,
+            isLive: false,
+            liveTitle: '',
+            host: user,
+          });
+        }
       }
     }
     setInVoiceRole(null);
@@ -833,30 +887,66 @@ export function StudyChatPage({
       hostMicStreamRef.current = stream;
 
       const title = goLiveTitle.trim() || `${SUBJECT_LABELS[activeGroup.subject]} Live Lesson`;
+      const hostDisplay = isAdmin || isOfficialGroup ? OFFICIAL_BRAND_NAME : user.fullName || 'Host';
+      let sbOk = false;
+      let sbError = '';
       if (isSupabaseConfigured) {
-        void supabaseStartLiveSession({
+        const sbRes = await supabaseStartLiveSession({
           groupId: activeGroup.id,
           groupName: activeGroup.name,
           hostUid: user.uid,
-          hostName: isAdmin || isOfficialGroup ? OFFICIAL_BRAND_NAME : user.fullName || 'Host',
+          hostName: hostDisplay,
           hostPhotoUrl: user.photoUrl,
           title,
         });
+        sbOk = sbRes.ok;
+        sbError = sbRes.error || '';
+        if (sbRes.ok) {
+          const nowTs = Date.now();
+          setEndedLiveIds((prev) => prev.filter((id) => id !== activeGroup.id));
+          setSupabaseLiveSessions((prev) => {
+            const next = prev.filter((s) => s.groupId !== activeGroup.id);
+            next.unshift({
+              id: `live-${activeGroup.id}`,
+              groupId: activeGroup.id,
+              groupName: activeGroup.name,
+              hostUid: user.uid,
+              hostName: hostDisplay,
+              hostPhotoUrl: user.photoUrl,
+              title,
+              isLive: true,
+              maxListeners: 200,
+              listenerCount: 0,
+              startedAt: nowTs,
+              updatedAt: nowTs,
+            });
+            return next;
+          });
+        }
       }
-      const res = await setStudyGroupLiveState({
-        groupId: activeGroup.id,
-        isLive: true,
-        liveTitle: title,
-        host: user,
-        isOfficialHost: isAdmin || isOfficialGroup,
-      });
-      if (!res.ok && !isSupabaseConfigured) {
+      const fbRes = isCloudSignedIn
+        ? await setStudyGroupLiveState({
+            groupId: activeGroup.id,
+            isLive: true,
+            liveTitle: title,
+            host: user,
+            isOfficialHost: isAdmin || isOfficialGroup,
+          })
+        : { ok: false, error: '' };
+      if (!sbOk && !fbRes.ok) {
         stream.getTracks().forEach((t) => t.stop());
         hostMicStreamRef.current = null;
-        setGoLiveError(res.error || 'Could not start live lesson. Check your connection and try again.');
+        setGoLiveError(
+          sbError ||
+            fbRes.error ||
+            'Could not start live lesson. Check your connection and try again.'
+        );
         setAudioStatusMsg('');
         setStartingLive(false);
         return;
+      }
+      if (isSupabaseConfigured && !sbOk && sbError) {
+        showNotice('err', `Started locally, but website live sync failed: ${sbError}`);
       }
 
       // Immediately open Live Stage — works cleanly even with 0 listeners joined!

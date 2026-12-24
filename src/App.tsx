@@ -82,8 +82,10 @@ import {
   updateCloudUserProfile,
 } from './lib/firebase';
 import {
+  type SupabaseLiveSession,
   getSupabaseConfigError,
   isSupabaseConfigured,
+  subscribeSupabaseLiveSessions,
   subscribeSupabaseQuestions,
   supabase,
   supabaseDeleteQuestion,
@@ -241,6 +243,7 @@ export default function App() {
   const [cloudUsers, setCloudUsers] = useState<UserProfile[]>([]);
   const [referrals, setReferrals] = useState<ReferralRecord[]>([]);
   const [studyGroups, setStudyGroups] = useState<StudyGroup[]>([]);
+  const [supabaseLiveSessions, setSupabaseLiveSessions] = useState<SupabaseLiveSession[]>([]);
   const [pendingRefCode, setPendingRefCode] = useState<string>(() => readInitialPendingRef());
   const [isAdmin, setIsAdmin] = useState(false);
   const [adminPinToken, setAdminPinToken] = useState<string | null>(null);
@@ -508,7 +511,7 @@ export default function App() {
     };
   }, [isCloudSignedIn, user?.uid, isAdmin, showSyncToast]);
 
-  // Subscribe to study groups for Admin verification queue
+  // Subscribe to study groups + Supabase live_sessions for Admin console reflection
   useEffect(() => {
     if (!isCloudSignedIn || !isAdmin || !user?.uid) {
       setStudyGroups([]);
@@ -521,6 +524,60 @@ export default function App() {
     });
     return () => unsub();
   }, [isCloudSignedIn, isAdmin, user?.uid]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !isAdmin) {
+      setSupabaseLiveSessions([]);
+      return;
+    }
+    return subscribeSupabaseLiveSessions(setSupabaseLiveSessions);
+  }, [isAdmin]);
+
+  const adminStudyGroups = useMemo<StudyGroup[]>(() => {
+    if (supabaseLiveSessions.length === 0) return studyGroups;
+    const liveByGroup = new Map(supabaseLiveSessions.map((s) => [s.groupId, s]));
+    const existingIds = new Set<string>();
+    const merged = studyGroups.map((g) => {
+      existingIds.add(g.id);
+      const live = liveByGroup.get(g.id);
+      if (!live) return g;
+      return {
+        ...g,
+        isLive: true,
+        liveTitle: live.title || g.liveTitle,
+        liveHostUid: live.hostUid || g.liveHostUid,
+        liveHostName: live.hostName || g.liveHostName,
+        liveHostPhotoUrl: live.hostPhotoUrl || g.liveHostPhotoUrl,
+        liveStartedAt: live.startedAt || g.liveStartedAt,
+      };
+    });
+    for (const live of supabaseLiveSessions) {
+      if (existingIds.has(live.groupId)) continue;
+      merged.unshift({
+        id: live.groupId,
+        name: live.groupName || 'TopicEdge Live Session',
+        subject: 'all',
+        description: live.title || 'Live Voice Study Session',
+        reason: 'Live study session broadcast',
+        plannedMembers: live.maxListeners || 200,
+        creatorUid: live.hostUid,
+        creatorName: live.hostName || 'TopicEdge UTME',
+        creatorPhotoUrl: live.hostPhotoUrl,
+        status: 'approved',
+        isOfficial: true,
+        isLive: true,
+        liveTitle: live.title || 'Live Voice Study Session',
+        liveHostUid: live.hostUid,
+        liveHostName: live.hostName || 'TopicEdge UTME',
+        liveHostPhotoUrl: live.hostPhotoUrl,
+        maxListeners: live.maxListeners || 200,
+        liveStartedAt: live.startedAt,
+        createdAt: live.startedAt,
+        updatedAt: live.updatedAt,
+      });
+    }
+    return merged;
+  }, [studyGroups, supabaseLiveSessions]);
 
   const navigate = (nextPage: AppPage) => {
     setAuthError(null);
@@ -611,11 +668,30 @@ export default function App() {
       page === 'cbt' ||
       page === 'possible' ||
       page === 'ai-practice' ||
-      page === 'full-mock'
+      page === 'full-mock' ||
+      page === 'admin'
     ) {
       void refreshCloudQuestions(false);
     }
   }, [page, refreshCloudQuestions]);
+
+  // Also refresh synced questions whenever the user returns to this browser tab
+  useEffect(() => {
+    const onFocus = () => {
+      void refreshCloudQuestions(false);
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshCloudQuestions(false);
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [refreshCloudQuestions]);
 
   const studentPayments = useMemo(() => {
     if (isAdmin) return payments;
@@ -773,7 +849,26 @@ export default function App() {
     }
 
     if (!isSupabaseConfigured) {
-      setAuthError(getSupabaseConfigError());
+      // Inside environments without Supabase env vars (e.g. AI Studio preview),
+      // use Firebase Email/Password auth while still enforcing the strict owner-only email gate.
+      try {
+        const cred = await signInWithEmailPassword(cleanedEmail, data.password);
+        const adminOk = await checkIsAdminCloud(
+          cred.user.uid,
+          cred.user.email,
+          cred.user.emailVerified
+        );
+        if (!adminOk) {
+          await signOutUser().catch(() => {});
+          setAuthError('Access Denied: Reserved for platform administrator only.');
+          return;
+        }
+        setNeedsEmailVerify(!cred.user.emailVerified);
+        showSyncToast('Signed in as Platform Administrator.');
+        navigate('admin');
+      } catch (err) {
+        setAuthError(formatFirebaseAuthError(err) || getSupabaseConfigError());
+      }
       return;
     }
 
@@ -808,10 +903,15 @@ export default function App() {
     navigate('admin');
   };
 
-  // Supabase Google OAuth strictly for the Administrator Login screen
+  // Google Sign-In strictly for the Administrator Login screen:
+  // Uses Supabase OAuth on Vercel (when configured), and seamlessly falls back to Firebase popup inside AI Studio preview.
   const handleSupabaseAdminGoogleSignIn = async () => {
     setAuthError(null);
     setAuthSuccess(null);
+    if (!isSupabaseConfigured) {
+      await handleGoogleSignIn(true);
+      return;
+    }
     try {
       sessionStorage.setItem('topicedge_admin_oauth_pending', '1');
     } catch {
@@ -1655,7 +1755,7 @@ export default function App() {
               students={allStudents}
               auditLogs={auditLogs}
               referrals={referrals}
-              studyGroups={studyGroups}
+              studyGroups={adminStudyGroups}
               settings={settings}
               onUpdatePayment={handleAdminUpdatePayment}
               onReviewStudyGroup={async (groupId, status, rejectionReason) => {
@@ -1817,7 +1917,11 @@ export default function App() {
                 if (isSupabaseConfigured) {
                   void supabaseUpsertQuestion(q).then((res) => {
                     if (res.ok) {
-                      showSyncToast('Question saved live to Supabase — visible to all students.');
+                      showSyncToast('Question saved live — visible to all students.');
+                    } else {
+                      showSyncToast(
+                        `Could not save to cloud database: ${res.error || 'Check Supabase setup.'}`
+                      );
                     }
                   });
                 }
@@ -1838,7 +1942,11 @@ export default function App() {
               onDeleteQuestion={(id) => {
                 setQuestions((prev) => prev.filter((x) => x.id !== id));
                 if (isSupabaseConfigured) {
-                  void supabaseDeleteQuestion(id);
+                  void supabaseDeleteQuestion(id).then((res) => {
+                    if (!res.ok) {
+                      showSyncToast('Could not delete question from cloud database. Please retry.');
+                    }
+                  });
                 }
                 if (isCloudSignedIn && isAdmin) {
                   deleteCloudQuestion(id).catch(() => {});
@@ -1848,7 +1956,11 @@ export default function App() {
                 const idSet = new Set(ids);
                 setQuestions((prev) => prev.filter((x) => !idSet.has(x.id)));
                 if (isSupabaseConfigured) {
-                  void supabaseDeleteQuestionsBatch(ids);
+                  void supabaseDeleteQuestionsBatch(ids).then((res) => {
+                    if (!res.ok) {
+                      showSyncToast('Could not delete all selected questions from cloud database.');
+                    }
+                  });
                 }
                 if (isCloudSignedIn && isAdmin) {
                   batchDeleteCloudQuestions(ids)
@@ -1877,7 +1989,11 @@ export default function App() {
                   void supabaseUpsertQuestionsBatch(approvedList).then((res) => {
                     if (res.ok) {
                       showSyncToast(
-                        `Approved ${res.count} question${res.count === 1 ? '' : 's'} live to Supabase!`
+                        `Approved ${res.count} question${res.count === 1 ? '' : 's'} live for all students!`
+                      );
+                    } else {
+                      showSyncToast(
+                        `Cloud approval error: ${res.error || 'Could not sync approved questions.'}`
                       );
                     }
                   });
@@ -1903,7 +2019,11 @@ export default function App() {
                 const map = new Map(updatedList.map((u) => [u.id, u]));
                 setQuestions((prev) => prev.map((q) => map.get(q.id) ?? q));
                 if (isSupabaseConfigured) {
-                  void supabaseUpsertQuestionsBatch(updatedList);
+                  void supabaseUpsertQuestionsBatch(updatedList).then((res) => {
+                    if (!res.ok) {
+                      showSyncToast(`Could not sync updates: ${res.error || 'Cloud error.'}`);
+                    }
+                  });
                 }
                 if (isCloudSignedIn && isAdmin) {
                   batchSaveCloudQuestions(updatedList).catch(() => {
@@ -1925,7 +2045,11 @@ export default function App() {
                   void supabaseUpsertQuestionsBatch(stamped).then((res) => {
                     if (res.ok) {
                       showSyncToast(
-                        `Saved ${res.count} uploaded question${res.count === 1 ? '' : 's'} live to Supabase!`
+                        `Saved ${res.count} uploaded question${res.count === 1 ? '' : 's'} live for all students!`
+                      );
+                    } else {
+                      showSyncToast(
+                        `Upload sync failed: ${res.error || 'Check Supabase questions table.'}`
                       );
                     }
                   });

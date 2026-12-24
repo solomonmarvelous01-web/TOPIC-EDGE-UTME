@@ -572,20 +572,36 @@ export async function supabaseDeleteQuestionsBatch(ids: string[]): Promise<{ ok:
 export function subscribeSupabaseQuestions(onChange: (questions: Question[]) => void): () => void {
   if (!supabase) return () => {};
   const client = supabase;
+  let cancelled = false;
+  const pull = () => {
+    if (cancelled || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+    void supabaseFetchAllQuestions().then((rows) => {
+      if (!cancelled && rows.length > 0) onChange(rows);
+    });
+  };
+  pull();
   const channel = client
     .channel('topicedge-questions-live')
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'questions' },
       () => {
-        void supabaseFetchAllQuestions().then((rows) => {
-          if (rows.length > 0) onChange(rows);
-        });
+        pull();
       }
     )
     .subscribe();
+  const pollId = window.setInterval(() => {
+    if (document.visibilityState === 'visible') pull();
+  }, 20_000);
+  const onVis = () => {
+    if (document.visibilityState === 'visible') pull();
+  };
+  document.addEventListener('visibilitychange', onVis);
 
   return () => {
+    cancelled = true;
+    window.clearInterval(pollId);
+    document.removeEventListener('visibilitychange', onVis);
     void client.removeChannel(channel);
   };
 }
@@ -649,9 +665,14 @@ export async function supabaseFetchLiveSessions(): Promise<SupabaseLiveSession[]
       .select('*')
       .eq('is_live', true)
       .order('updated_at', { ascending: false });
-    if (error || !Array.isArray(data)) return [];
+    if (error) {
+      console.warn('Supabase live_sessions fetch warning:', error.message);
+      return [];
+    }
+    if (!Array.isArray(data)) return [];
     return (data as SupabaseLiveSessionRow[]).map(mapLiveRow);
-  } catch {
+  } catch (err) {
+    console.warn('Supabase live_sessions fetch error:', err);
     return [];
   }
 }
@@ -663,8 +684,8 @@ export async function supabaseStartLiveSession(params: {
   hostName: string;
   hostPhotoUrl?: string;
   title: string;
-}): Promise<{ ok: boolean }> {
-  if (!supabase) return { ok: false };
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
   try {
     const now = new Date().toISOString();
     const { error } = await supabase.from('live_sessions').upsert(
@@ -684,22 +705,24 @@ export async function supabaseStartLiveSession(params: {
       },
       { onConflict: 'group_id' }
     );
-    return { ok: !error };
-  } catch {
-    return { ok: false };
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Could not save live session.' };
   }
 }
 
-export async function supabaseEndLiveSession(groupId: string): Promise<{ ok: boolean }> {
-  if (!supabase) return { ok: false };
+export async function supabaseEndLiveSession(groupId: string): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
   try {
     const { error } = await supabase
       .from('live_sessions')
       .update({ is_live: false, listener_count: 0, updated_at: new Date().toISOString() })
       .eq('group_id', groupId);
-    return { ok: !error };
-  } catch {
-    return { ok: false };
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Could not end live session.' };
   }
 }
 
@@ -726,18 +749,36 @@ export function subscribeSupabaseLiveSessions(
 ): () => void {
   if (!supabase) return () => {};
   const client = supabase;
-  void supabaseFetchLiveSessions().then(onUpdate);
+  let cancelled = false;
+  const pull = () => {
+    if (cancelled || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+    void supabaseFetchLiveSessions().then((rows) => {
+      if (!cancelled) onUpdate(rows);
+    });
+  };
+  pull();
   const channel = client
     .channel('topicedge-live-sessions')
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'live_sessions' },
       () => {
-        void supabaseFetchLiveSessions().then(onUpdate);
+        pull();
       }
     )
     .subscribe();
+  const pollId = window.setInterval(() => {
+    if (document.visibilityState === 'visible') pull();
+  }, 6_000);
+  const onVis = () => {
+    if (document.visibilityState === 'visible') pull();
+  };
+  document.addEventListener('visibilitychange', onVis);
+
   return () => {
+    cancelled = true;
+    window.clearInterval(pollId);
+    document.removeEventListener('visibilitychange', onVis);
     void client.removeChannel(channel);
   };
 }
