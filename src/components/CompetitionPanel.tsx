@@ -107,6 +107,7 @@ export function WinnerVoicePlayer({
   winnerName?: string;
 }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const preferredVoiceRef = useRef<SpeechSynthesisVoice | null>(null);
   const [playing, setPlaying] = useState(false);
   const [showTranscript, setShowTranscript] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -116,30 +117,44 @@ export function WinnerVoicePlayer({
     transcript ||
     `Congratulations${winnerName ? `, ${winnerName}` : ''}! You are the TopicEdge UTME Weekly Champion! Well done and keep studying hard for JAMB success!`;
 
+  // Pre-warm speech synthesis voices on mount so speaking starts instantaneously on click
   useEffect(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const pickVoice = () => {
+      const voices = window.speechSynthesis.getVoices();
+      if (!voices.length) return;
+      preferredVoiceRef.current =
+        voices.find((v) => v.lang.toLowerCase() === 'en-ng') ||
+        voices.find((v) => v.lang.toLowerCase().startsWith('en-gb')) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith('en')) ||
+        voices[0];
+    };
+    pickVoice();
+    window.speechSynthesis.addEventListener?.('voiceschanged', pickVoice);
     return () => {
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-      }
+      window.speechSynthesis.removeEventListener?.('voiceschanged', pickVoice);
+      window.speechSynthesis.cancel();
     };
   }, []);
 
-  const playSpokenFallback = () => {
-    soundEngine.playCash();
+  const playSpokenInstant = () => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      soundEngine.playCash();
       setPlaying(false);
       setProgress(100);
       return;
     }
     try {
-      window.speechSynthesis.cancel();
+      const synth = window.speechSynthesis;
+      if (synth.speaking || synth.pending) synth.cancel();
       const utter = new SpeechSynthesisUtterance(fallbackText);
-      utter.rate = 0.96;
+      if (preferredVoiceRef.current) utter.voice = preferredVoiceRef.current;
+      utter.rate = 1.0;
       utter.pitch = 1.0;
-      utter.lang = 'en-NG';
+      utter.lang = preferredVoiceRef.current?.lang || 'en-NG';
       utter.onstart = () => {
         setPlaying(true);
-        setProgress(25);
+        setProgress(20);
       };
       utter.onboundary = () => setProgress((p) => Math.min(92, p + 8));
       utter.onend = () => {
@@ -149,14 +164,17 @@ export function WinnerVoicePlayer({
       utter.onerror = () => {
         setPlaying(false);
       };
-      window.speechSynthesis.speak(utter);
+      // Speak synchronously inside the click gesture for zero lag
+      synth.speak(utter);
       setPlaying(true);
+      setProgress(15);
     } catch {
+      soundEngine.playCash();
       setPlaying(false);
     }
   };
 
-  const togglePlay = async () => {
+  const togglePlay = () => {
     if (playing) {
       if (audioRef.current) audioRef.current.pause();
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -165,17 +183,20 @@ export function WinnerVoicePlayer({
       setPlaying(false);
       return;
     }
-    if (voiceUrl && !audioFailed && audioRef.current) {
-      try {
-        soundEngine.playVipChord();
-        await audioRef.current.play();
-        setPlaying(true);
-        return;
-      } catch {
-        setAudioFailed(true);
+    // If real audio is already buffered, play it instantaneously; otherwise speak immediately!
+    if (voiceUrl && !audioFailed && audioRef.current && audioRef.current.readyState >= 2) {
+      audioRef.current.currentTime = 0;
+      const playPromise = audioRef.current.play();
+      setPlaying(true);
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => {
+          setAudioFailed(true);
+          playSpokenInstant();
+        });
       }
+      return;
     }
-    playSpokenFallback();
+    playSpokenInstant();
   };
 
   return (
@@ -184,7 +205,7 @@ export function WinnerVoicePlayer({
         <audio
           ref={audioRef}
           src={voiceUrl}
-          preload="metadata"
+          preload="auto"
           onError={() => setAudioFailed(true)}
           onTimeUpdate={(e) => {
             const el = e.currentTarget;

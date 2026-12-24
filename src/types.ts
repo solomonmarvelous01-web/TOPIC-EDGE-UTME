@@ -190,10 +190,14 @@ export interface GroupMessage {
   senderPhotoUrl?: string;
   senderIsHost: boolean;
   senderIsOfficial?: boolean;
-  type: 'text' | 'voice';
+  type: 'text' | 'voice' | 'image' | 'file';
   text: string;
   audioUrl?: string;
   audioDurationSec?: number;
+  mediaUrl?: string;
+  fileName?: string;
+  fileMime?: string;
+  fileSizeBytes?: number;
   createdAt: number;
 }
 

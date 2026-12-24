@@ -60,6 +60,8 @@ import {
   findCloudUserIdsByEmail,
   formatFirebaseAuthError,
   isBootstrappedAdminEmail,
+  joinStudyGroup,
+  leaveStudyGroup,
   makeStudentCode,
   refreshCurrentAuthUser,
   registerWithEmailPassword,
@@ -80,14 +82,20 @@ import {
   updateCloudPaymentProof,
   updateCloudUserPhoto,
   updateCloudUserProfile,
+  updateGroupMemberStatus,
 } from './lib/firebase';
 import {
+  type PendingJoinRequest,
   type SupabaseLiveSession,
   getSupabaseConfigError,
   isSupabaseConfigured,
+  subscribeSupabaseAllPendingGroupMembers,
+  subscribeSupabaseEntitlements,
   subscribeSupabaseLiveSessions,
+  subscribeSupabasePayments,
   subscribeSupabaseQuestions,
   supabase,
+  supabaseAddGroupMember,
   supabaseDeleteQuestion,
   supabaseDeleteQuestionsBatch,
   supabaseFetchAllQuestions,
@@ -95,7 +103,10 @@ import {
   supabaseRegisterUser,
   supabaseSignInWithGoogleAdmin,
   supabaseSignOutOAuth,
+  supabaseUpdateGroupMemberStatus,
   supabaseUpdateUserProfile,
+  supabaseUpsertEntitlementsBatch,
+  supabaseUpsertPayment,
   supabaseUpsertQuestion,
   supabaseUpsertQuestionsBatch,
 } from './lib/supabase';
@@ -122,6 +133,35 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 
 const STORAGE_KEY = 'topicedge_utme_state_v1';
 const PENDING_REF_KEY = 'topicedge_pending_ref';
+const PENDING_INVITE_KEY = 'topicedge_pending_invite';
+
+interface PendingInvite {
+  groupId: string;
+  invUid?: string;
+  invName?: string;
+}
+
+function readAndStoreInitialInvite(): PendingInvite | null {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const groupId = (params.get('group') || '').trim();
+    if (groupId) {
+      const invite: PendingInvite = {
+        groupId,
+        invUid: (params.get('invUid') || '').trim() || undefined,
+        invName: (params.get('invName') || '').trim() || undefined,
+      };
+      sessionStorage.setItem(PENDING_INVITE_KEY, JSON.stringify(invite));
+      return invite;
+    }
+    const saved = sessionStorage.getItem(PENDING_INVITE_KEY);
+    if (!saved) return null;
+    const parsed = JSON.parse(saved) as Partial<PendingInvite>;
+    return parsed?.groupId ? { groupId: parsed.groupId, invUid: parsed.invUid, invName: parsed.invName } : null;
+  } catch {
+    return null;
+  }
+}
 
 function readInitialPendingRef(): string {
   try {
@@ -215,16 +255,18 @@ function loadLocalState(): PersistedState {
 
 export default function App() {
   const initial = useMemo(() => loadLocalState(), []);
+  const initialInvite = useMemo(() => readAndStoreInitialInvite(), []);
   const [page, setPage] = useState<AppPage>(() => {
-    try {
-      return new URLSearchParams(window.location.search).has('group') ? 'chat' : 'home';
-    } catch {
-      return 'home';
+    if (initialInvite?.groupId) {
+      return initial.localUser ? 'chat' : 'register';
     }
+    return 'home';
   });
   const [selectedSubjectId, setSelectedSubjectId] = useState<SubjectId>('biology');
   const [learningSubjectId, setLearningSubjectId] = useState<SubjectId | null>(null);
-  const [initialChatGroupId, setInitialChatGroupId] = useState<string | null>(null);
+  const [initialChatGroupId, setInitialChatGroupId] = useState<string | null>(
+    () => (initial.localUser && initialInvite?.groupId ? initialInvite.groupId : null)
+  );
   const [practiceTopicId, setPracticeTopicId] = useState<string | null>(null);
   const [practiceSubtopic, setPracticeSubtopic] = useState<string | null>(null);
   const [retryIds, setRetryIds] = useState<string[] | null>(null);
@@ -243,6 +285,7 @@ export default function App() {
   const [cloudUsers, setCloudUsers] = useState<UserProfile[]>([]);
   const [referrals, setReferrals] = useState<ReferralRecord[]>([]);
   const [studyGroups, setStudyGroups] = useState<StudyGroup[]>([]);
+  const [pendingJoinRequests, setPendingJoinRequests] = useState<PendingJoinRequest[]>([]);
   const [supabaseLiveSessions, setSupabaseLiveSessions] = useState<SupabaseLiveSession[]>([]);
   const [pendingRefCode, setPendingRefCode] = useState<string>(() => readInitialPendingRef());
   const [isAdmin, setIsAdmin] = useState(false);
@@ -252,7 +295,11 @@ export default function App() {
   const [needsEmailVerify, setNeedsEmailVerify] = useState(false);
   const [verifyBusy, setVerifyBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [authSuccess, setAuthSuccess] = useState<string | null>(null);
+  const [authSuccess, setAuthSuccess] = useState<string | null>(() =>
+    initialInvite?.groupId && !initial.localUser
+      ? `You were invited${initialInvite.invName ? ` by ${initialInvite.invName}` : ''} to join a TopicEdge study group! Create your account below to send your join request right away.`
+      : null
+  );
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const syncToastTimerRef = useRef<number | null>(null);
 
@@ -510,6 +557,135 @@ export default function App() {
       unsubPay();
     };
   }, [isCloudSignedIn, user?.uid, isAdmin, showSyncToast]);
+
+  // Real-time Supabase payments & entitlements sync (instant proof visibility + instant 4-subject unlock across devices!)
+  const prevSbUnlockedRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!isSupabaseConfigured || !user) return;
+    if (isAdmin) {
+      const unsubSbAdminPay = subscribeSupabasePayments((sbPayments) => {
+        if (sbPayments.length === 0) return;
+        setPayments((prev) => {
+          const byId = new Map<string, PaymentRecord>();
+          for (const p of prev) byId.set(p.id, p);
+          for (const p of sbPayments) {
+            const existing = byId.get(p.id);
+            const existingTs = existing ? Math.max(existing.reviewedAt || 0, existing.submittedAt || 0, existing.createdAt || 0) : -1;
+            const nextTs = Math.max(p.reviewedAt || 0, p.submittedAt || 0, p.createdAt || 0);
+            if (!existing || nextTs >= existingTs) byId.set(p.id, p);
+          }
+          return Array.from(byId.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        });
+      });
+      return () => unsubSbAdminPay();
+    }
+
+    prevSbUnlockedRef.current = null;
+    const unsubSbPay = subscribeSupabasePayments((sbPayments) => {
+      if (sbPayments.length === 0) return;
+      setPayments((prev) => {
+        const byId = new Map<string, PaymentRecord>();
+        for (const p of prev) byId.set(p.id, p);
+        for (const p of sbPayments) {
+          const existing = byId.get(p.id);
+          const existingTs = existing ? Math.max(existing.reviewedAt || 0, existing.submittedAt || 0, existing.createdAt || 0) : -1;
+          const nextTs = Math.max(p.reviewedAt || 0, p.submittedAt || 0, p.createdAt || 0);
+          if (!existing || nextTs >= existingTs) byId.set(p.id, p);
+        }
+        return Array.from(byId.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      });
+    }, user.uid);
+
+    const unsubSbEnts = subscribeSupabaseEntitlements((sbEnts) => {
+      if (sbEnts.length === 0) {
+        prevSbUnlockedRef.current = 0;
+        return;
+      }
+      setEntitlements((prev) => {
+        const byId = new Map<string, Entitlement>();
+        for (const e of prev) byId.set(e.id, e);
+        for (const e of sbEnts) byId.set(e.id, e);
+        return Array.from(byId.values());
+      });
+      const activeIds = Array.from(
+        new Set(
+          sbEnts
+            .filter((e) => isEntitlementActive(e, Date.now()))
+            .map((e) => e.subjectId)
+        )
+      );
+      if (prevSbUnlockedRef.current !== null && activeIds.length > prevSbUnlockedRef.current) {
+        showSyncToast(
+          `Unlocked live! ${activeIds.length} subject${activeIds.length === 1 ? '' : 's'} now open on your account.`
+        );
+      }
+      prevSbUnlockedRef.current = activeIds.length;
+    }, user.uid);
+
+    return () => {
+      unsubSbPay();
+      unsubSbEnts();
+    };
+  }, [user?.uid, isAdmin, showSyncToast]);
+
+  // Live pending member join requests for Admin Portal (Realtime + 2s polling)
+  useEffect(() => {
+    if (!isSupabaseConfigured || !isAdmin) {
+      setPendingJoinRequests([]);
+      return;
+    }
+    return subscribeSupabaseAllPendingGroupMembers(setPendingJoinRequests);
+  }, [isAdmin]);
+
+  // Auto-consume pending group invite link once a student finishes creating/logging into their account
+  useEffect(() => {
+    if (!user) return;
+    let invite: PendingInvite | null = null;
+    try {
+      const raw = sessionStorage.getItem(PENDING_INVITE_KEY);
+      if (raw) invite = JSON.parse(raw) as PendingInvite;
+    } catch {
+      return;
+    }
+    if (!invite?.groupId) return;
+    try {
+      sessionStorage.removeItem(PENDING_INVITE_KEY);
+    } catch {
+      // ignore
+    }
+    const targetGroupId = invite.groupId;
+    const invUid = invite.invUid;
+    const invName = invite.invName;
+    void (async () => {
+      if (isSupabaseConfigured) {
+        await supabaseAddGroupMember({
+          groupId: targetGroupId,
+          uid: user.uid,
+          name: isAdmin ? 'TopicEdge UTME' : user.fullName || 'Student',
+          email: user.email || '',
+          photoUrl: user.photoUrl,
+          role: isAdmin ? 'host' : 'member',
+          status: isAdmin ? 'approved' : 'pending',
+        });
+      }
+      if (isCloudSignedIn) {
+        await joinStudyGroup({
+          groupId: targetGroupId,
+          user,
+          asHost: isAdmin,
+          approveDirectly: isAdmin,
+          invitedBy: invUid ? { uid: invUid, name: invName || 'Member' } : undefined,
+        }).catch(() => {});
+      }
+      setInitialChatGroupId(targetGroupId);
+      setPage('chat');
+      showSyncToast(
+        isAdmin
+          ? 'Opened invited study group.'
+          : 'Join request sent! Admin/host will accept you shortly.'
+      );
+    })();
+  }, [user, isAdmin, isCloudSignedIn, showSyncToast]);
 
   // Subscribe to study groups + Supabase live_sessions for Admin console reflection
   useEffect(() => {
@@ -1110,6 +1286,9 @@ export default function App() {
       expiresAt: now + BANK_DETAILS.paymentWindowMinutes * 60 * 1000,
     };
     setPayments((prev) => [record, ...prev]);
+    if (isSupabaseConfigured && user) {
+      void supabaseUpsertPayment(record);
+    }
     if (isCloudSignedIn && user) {
       await saveCloudPayment(record).catch((err) => {
         console.warn('Initial payment intent write deferred until proof submission:', err);
@@ -1129,24 +1308,53 @@ export default function App() {
     proofFileName: string;
   }) => {
     const existingRecord = payments.find((p) => p.id === params.paymentId);
+    const nowTs = Date.now();
+    const updatedRecord: PaymentRecord = existingRecord
+      ? {
+          ...existingRecord,
+          senderAccountName: params.senderAccountName,
+          studentEmail: params.studentEmail,
+          transactionRef: params.transactionRef,
+          narration: params.narration,
+          studentWhatsapp: params.studentWhatsapp,
+          proofUrl: params.proofUrl,
+          proofFileName: params.proofFileName,
+          status: 'proof_submitted',
+          submittedAt: nowTs,
+        }
+      : {
+          id: params.paymentId,
+          studentId: user?.uid || 'guest',
+          studentCode: user?.studentCode || 'TE-GUEST',
+          studentName: user?.fullName || params.senderAccountName || 'Student',
+          studentEmail: params.studentEmail,
+          studentWhatsapp: params.studentWhatsapp,
+          subjectId: selectedSubjectId,
+          subjectIds: [selectedSubjectId],
+          amount: 0,
+          senderAccountName: params.senderAccountName,
+          transactionRef: params.transactionRef,
+          narration: params.narration,
+          proofUrl: params.proofUrl,
+          proofFileName: params.proofFileName,
+          status: 'proof_submitted',
+          createdAt: nowTs,
+          expiresAt: nowTs + BANK_DETAILS.paymentWindowMinutes * 60 * 1000,
+          submittedAt: nowTs,
+        };
     setPayments((prev) =>
-      prev.map((p) =>
-        p.id === params.paymentId
-          ? {
-              ...p,
-              senderAccountName: params.senderAccountName,
-              studentEmail: params.studentEmail,
-              transactionRef: params.transactionRef,
-              narration: params.narration,
-              studentWhatsapp: params.studentWhatsapp,
-              proofUrl: params.proofUrl,
-              proofFileName: params.proofFileName,
-              status: 'proof_submitted',
-              submittedAt: Date.now(),
-            }
-          : p
-      )
+      prev.some((p) => p.id === params.paymentId)
+        ? prev.map((p) => (p.id === params.paymentId ? updatedRecord : p))
+        : [updatedRecord, ...prev]
     );
+    if (isSupabaseConfigured) {
+      const sbRes = await supabaseUpsertPayment(updatedRecord);
+      if (!sbRes.ok) {
+        showSyncToast(`Payment proof saved locally; cloud sync pending: ${sbRes.error || 'check Supabase SQL.'}`);
+      } else {
+        showSyncToast('Payment proof sent to Admin! Your subjects unlock immediately upon approval.');
+      }
+    }
     if (isCloudSignedIn) {
       await updateCloudPaymentProof({
         paymentId: params.paymentId,
@@ -1260,6 +1468,47 @@ export default function App() {
       ...prev,
     ]);
 
+    const updatedPaymentRecord: PaymentRecord = {
+      ...payment,
+      status,
+      rejectionReason: reason,
+      reviewedAt: now,
+      reviewedBy: user?.email,
+    };
+
+    let supabaseOk = false;
+    let supabaseError = '';
+    if (isSupabaseConfigured) {
+      const payRes = await supabaseUpsertPayment(updatedPaymentRecord);
+      supabaseOk = payRes.ok;
+      if (!payRes.ok) supabaseError = payRes.error || '';
+      if (status === 'approved') {
+        const entPayloads: Entitlement[] = [];
+        for (const targetUid of resolvedUids) {
+          for (const sid of targetIds) {
+            const sMeta = subjects.find((s) => s.id === sid) || subj;
+            entPayloads.push({
+              id: `${targetUid}_${sid}`,
+              studentId: targetUid,
+              subjectId: sid,
+              paymentId: payment.id,
+              approvedBy: user?.email || 'admin',
+              approvedAt: now,
+              expiresAt: now + sMeta.accessDays * 24 * 60 * 60 * 1000,
+              active: true,
+            });
+          }
+        }
+        if (entPayloads.length > 0) {
+          const entRes = await supabaseUpsertEntitlementsBatch(entPayloads);
+          if (!entRes.ok) {
+            supabaseOk = false;
+            supabaseError = entRes.error || supabaseError;
+          }
+        }
+      }
+    }
+
     if (isCloudSignedIn && isAdmin) {
       const result = await adminUpdateCloudPaymentStatus({
         payment,
@@ -1302,20 +1551,36 @@ export default function App() {
             );
           }
         }
-        if (result.entitlementsCreated > 0) {
+        if (result.entitlementsCreated > 0 || supabaseOk) {
           const msg = `Saved online — unlocked ${targetIds.length} subject${targetIds.length === 1 ? '' : 's'} live for ${payment.studentName}.`;
           showSyncToast(msg);
           return { ok: true, message: msg };
         }
         const errMsg =
+          supabaseError ||
           result.error ||
           `Cloud unlock could not finish. Please check connection and click Re-sync / Renew.`;
         showSyncToast(errMsg);
         return { ok: false, message: errMsg };
       }
-      if (result.error) {
+      if (result.error && !supabaseOk) {
         showSyncToast(result.error);
         return { ok: false, message: result.error };
+      }
+    } else if (isSupabaseConfigured) {
+      if (status === 'approved') {
+        if (supabaseOk) {
+          const msg = `Unlocked ${targetIds.length} subject${targetIds.length === 1 ? '' : 's'} live for ${payment.studentName}!`;
+          showSyncToast(msg);
+          return { ok: true, message: msg };
+        }
+        const errMsg = supabaseError || 'Could not sync unlock to Supabase. Check SQL setup.';
+        showSyncToast(errMsg);
+        return { ok: false, message: errMsg };
+      }
+      if (!supabaseOk && supabaseError) {
+        showSyncToast(supabaseError);
+        return { ok: false, message: supabaseError };
       }
     }
     return { ok: true };
@@ -1713,7 +1978,7 @@ export default function App() {
             mode={page}
             referralCode={page === 'register' ? pendingRefCode || undefined : undefined}
             errorMsg={authError}
-            successMsg={page === 'login' ? authSuccess : null}
+            successMsg={page === 'login' || page === 'register' ? authSuccess : null}
             onGoogleSignIn={handleSupabaseAdminGoogleSignIn}
             onEmailRegister={handleEmailRegister}
             onEmailLogin={handleEmailLogin}
@@ -1779,6 +2044,35 @@ export default function App() {
               auditLogs={auditLogs}
               referrals={referrals}
               studyGroups={adminStudyGroups}
+              pendingJoinRequests={pendingJoinRequests}
+              onAcceptJoinRequest={async (req) => {
+                setPendingJoinRequests((prev) => prev.filter((r) => r.id !== req.id));
+                if (isSupabaseConfigured) {
+                  const res = await supabaseUpdateGroupMemberStatus(req.groupId, req.uid, 'approved');
+                  if (!res.ok) {
+                    showSyncToast(res.error || 'Could not accept join request.');
+                    return;
+                  }
+                }
+                if (isCloudSignedIn) {
+                  await updateGroupMemberStatus({
+                    groupId: req.groupId,
+                    memberUid: req.uid,
+                    status: 'approved',
+                  }).catch(() => {});
+                }
+                showSyncToast(`Accepted ${req.name} into the group!`);
+              }}
+              onDeclineJoinRequest={async (req) => {
+                setPendingJoinRequests((prev) => prev.filter((r) => r.id !== req.id));
+                if (isSupabaseConfigured) {
+                  await supabaseUpdateGroupMemberStatus(req.groupId, req.uid, 'removed');
+                }
+                if (isCloudSignedIn) {
+                  await leaveStudyGroup(req.groupId, req.uid).catch(() => {});
+                }
+                showSyncToast(`Declined ${req.name}'s join request.`);
+              }}
               settings={settings}
               onUpdatePayment={handleAdminUpdatePayment}
               onReviewStudyGroup={async (groupId, status, rejectionReason) => {

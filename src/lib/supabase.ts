@@ -1,9 +1,11 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   CompetitionEntry,
+  Entitlement,
   GroupMember,
   GroupMessage,
   OptionKey,
+  PaymentRecord,
   Question,
   SubjectId,
   UserProfile,
@@ -963,14 +965,20 @@ interface SupabaseGroupMessageRow {
   sender_photo_url: string | null;
   sender_is_host: boolean;
   sender_is_official: boolean;
-  type: 'text' | 'voice';
+  type: 'text' | 'voice' | 'image' | 'file';
   text: string;
   audio_url: string | null;
   audio_duration_sec: number | null;
+  media_url?: string | null;
+  file_name?: string | null;
+  file_mime?: string | null;
+  file_size_bytes?: number | null;
   created_at: string;
 }
 
 function mapGroupMsgRow(row: SupabaseGroupMessageRow): GroupMessage {
+  const safeType: GroupMessage['type'] =
+    row.type === 'voice' || row.type === 'image' || row.type === 'file' ? row.type : 'text';
   return {
     id: row.id,
     groupId: row.group_id,
@@ -979,10 +987,14 @@ function mapGroupMsgRow(row: SupabaseGroupMessageRow): GroupMessage {
     senderPhotoUrl: row.sender_photo_url || undefined,
     senderIsHost: Boolean(row.sender_is_host),
     senderIsOfficial: Boolean(row.sender_is_official),
-    type: row.type === 'voice' ? 'voice' : 'text',
+    type: safeType,
     text: row.text || '',
     audioUrl: row.audio_url || undefined,
     audioDurationSec: row.audio_duration_sec ?? undefined,
+    mediaUrl: row.media_url || undefined,
+    fileName: row.file_name || undefined,
+    fileMime: row.file_mime || undefined,
+    fileSizeBytes: row.file_size_bytes ?? undefined,
     createdAt: row.created_at ? Date.parse(row.created_at) || Date.now() : Date.now(),
   };
 }
@@ -1003,7 +1015,43 @@ export async function supabaseFetchGroupMessages(groupId: string): Promise<Group
   }
 }
 
-// Keep active broadcast channels per group so texts & 1:30 voice notes arrive in <1s
+/**
+ * Uploads a voice note (up to 20 minutes), camera photo, gallery image, or PDF/document
+ * directly to the public Supabase Storage bucket `group-media`.
+ */
+export async function supabaseUploadGroupMedia(params: {
+  groupId: string;
+  blob: Blob;
+  fileName: string;
+  contentType?: string;
+}): Promise<{ ok: boolean; url?: string; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  try {
+    const safeName = (params.fileName || 'file')
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 80);
+    const path = `${params.groupId}/${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${safeName}`;
+    const { error } = await supabase.storage.from('group-media').upload(path, params.blob, {
+      contentType: params.contentType || params.blob.type || 'application/octet-stream',
+      upsert: true,
+    });
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+    const { data } = supabase.storage.from('group-media').getPublicUrl(path);
+    if (!data?.publicUrl) {
+      return { ok: false, error: 'Could not get public media URL.' };
+    }
+    return { ok: true, url: data.publicUrl };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Upload failed.',
+    };
+  }
+}
+
+// Keep active broadcast channels per group so texts, 20-min voice notes, images & files arrive in <1s
 const activeGroupMsgChannels = new Map<string, ReturnType<SupabaseClient['channel']>>();
 
 function broadcastGroupEvent(
@@ -1030,10 +1078,14 @@ export async function supabaseSendGroupMessage(params: {
   sender: UserProfile;
   senderIsHost: boolean;
   senderIsOfficial?: boolean;
-  type: 'text' | 'voice';
+  type: 'text' | 'voice' | 'image' | 'file';
   text: string;
   audioUrl?: string;
   audioDurationSec?: number;
+  mediaUrl?: string;
+  fileName?: string;
+  fileMime?: string;
+  fileSizeBytes?: number;
 }): Promise<{ ok: boolean; message?: GroupMessage; error?: string }> {
   if (!supabase) return { ok: false, error: getSupabaseConfigError() };
   const id =
@@ -1052,13 +1104,38 @@ export async function supabaseSendGroupMessage(params: {
     text: (params.text || '').trim().slice(0, 1200),
     audio_url: params.audioUrl || null,
     audio_duration_sec: params.audioDurationSec ?? null,
+    media_url: params.mediaUrl || null,
+    file_name: params.fileName || null,
+    file_mime: params.fileMime || null,
+    file_size_bytes: params.fileSizeBytes ?? null,
     created_at: nowIso,
   };
   const mapped = mapGroupMsgRow(row as SupabaseGroupMessageRow);
   try {
-    const { error } = await supabase.from('group_messages').insert(row);
+    let { error } = await supabase.from('group_messages').insert(row);
+    // Graceful fallback if the extra media columns haven't been added yet in SQL Editor
+    if (error && /media_url|file_name|file_mime|file_size_bytes/i.test(error.message || '')) {
+      const legacyRow = {
+        id: row.id,
+        group_id: row.group_id,
+        sender_uid: row.sender_uid,
+        sender_name: row.sender_name,
+        sender_photo_url: row.sender_photo_url,
+        sender_is_host: row.sender_is_host,
+        sender_is_official: row.sender_is_official,
+        type: row.type === 'image' || row.type === 'file' ? 'text' : row.type,
+        text:
+          row.type === 'image' || row.type === 'file'
+            ? row.text || row.file_name || 'Shared file'
+            : row.text,
+        audio_url: row.audio_url || row.media_url,
+        audio_duration_sec: row.audio_duration_sec,
+        created_at: row.created_at,
+      };
+      const retry = await supabase.from('group_messages').insert(legacyRow);
+      error = retry.error;
+    }
     if (error) return { ok: false, error: error.message };
-    // Push immediately to all connected students via Supabase Broadcast (<1s delivery)
     broadcastGroupEvent(params.groupId, 'new_msg', { message: mapped });
     return { ok: true, message: mapped };
   } catch (err) {
@@ -1299,6 +1376,71 @@ export async function supabaseRemoveGroupMember(
   }
 }
 
+export interface PendingJoinRequest {
+  id: string;
+  groupId: string;
+  uid: string;
+  name: string;
+  email: string;
+  photoUrl?: string;
+  joinedAt: number;
+}
+
+export async function supabaseFetchAllPendingGroupMembers(): Promise<PendingJoinRequest[]> {
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase
+      .from('group_members')
+      .select('*')
+      .eq('status', 'pending')
+      .order('joined_at', { ascending: false })
+      .limit(200);
+    if (error || !Array.isArray(data)) return [];
+    return (data as SupabaseGroupMemberRow[]).map((r) => ({
+      id: r.id,
+      groupId: r.group_id,
+      uid: r.uid,
+      name: r.name || 'Student',
+      email: r.email || '',
+      photoUrl: r.photo_url || undefined,
+      joinedAt: r.joined_at ? Date.parse(r.joined_at) || Date.now() : Date.now(),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function subscribeSupabaseAllPendingGroupMembers(
+  onUpdate: (pending: PendingJoinRequest[]) => void
+): () => void {
+  if (!supabase) return () => {};
+  const client = supabase;
+  let cancelled = false;
+  const pull = () => {
+    if (cancelled || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+    void supabaseFetchAllPendingGroupMembers().then((rows) => {
+      if (!cancelled) onUpdate(rows);
+    });
+  };
+  pull();
+  const channel = client
+    .channel('topicedge-all-pending-joins')
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'group_members' },
+      () => pull()
+    )
+    .subscribe();
+  const pollId = window.setInterval(() => {
+    if (document.visibilityState === 'visible') pull();
+  }, 2_000);
+  return () => {
+    cancelled = true;
+    window.clearInterval(pollId);
+    void client.removeChannel(channel);
+  };
+}
+
 export function subscribeSupabaseGroupMembers(
   groupId: string,
   onUpdate: (members: GroupMember[]) => void
@@ -1328,9 +1470,10 @@ export function subscribeSupabaseGroupMembers(
       }
     )
     .subscribe();
+  // Fast 2-second poll so Admin sees join requests & removals immediately everywhere
   const pollId = window.setInterval(() => {
     if (document.visibilityState === 'visible') pull();
-  }, 5_000);
+  }, 2_000);
   return () => {
     cancelled = true;
     window.clearInterval(pollId);
@@ -1378,4 +1521,234 @@ export async function supabaseFetchUsersDirectory(): Promise<SupabaseDirectoryUs
     return [];
   }
 }
+
+// ---------------------------------------------------------------------------
+// Payments & Entitlements Cloud Sync (Instant 4-subject unlock on approval)
+// ---------------------------------------------------------------------------
+
+interface SupabasePaymentRow {
+  id: string;
+  student_id: string;
+  student_code: string;
+  student_name: string;
+  student_email: string;
+  student_whatsapp: string;
+  subject_id: SubjectId;
+  subject_ids: SubjectId[] | null;
+  amount: number;
+  sender_account_name: string;
+  transaction_ref: string;
+  narration: string;
+  proof_url: string | null;
+  proof_file_name: string | null;
+  status: PaymentRecord['status'];
+  rejection_reason: string | null;
+  created_at: string;
+  expires_at: string;
+  submitted_at: string | null;
+  reviewed_at: string | null;
+  reviewed_by: string | null;
+}
+
+function mapPaymentRow(r: SupabasePaymentRow): PaymentRecord {
+  return {
+    id: r.id,
+    studentId: r.student_id,
+    studentCode: r.student_code || '',
+    studentName: r.student_name || '',
+    studentEmail: r.student_email || '',
+    studentWhatsapp: r.student_whatsapp || '',
+    subjectId: r.subject_id,
+    subjectIds: Array.isArray(r.subject_ids) && r.subject_ids.length > 0 ? r.subject_ids : [r.subject_id],
+    amount: r.amount || 0,
+    senderAccountName: r.sender_account_name || '',
+    transactionRef: r.transaction_ref || '',
+    narration: r.narration || '',
+    proofUrl: r.proof_url || undefined,
+    proofFileName: r.proof_file_name || undefined,
+    status: r.status || 'awaiting_payment',
+    rejectionReason: r.rejection_reason || undefined,
+    createdAt: r.created_at ? Date.parse(r.created_at) || Date.now() : Date.now(),
+    expiresAt: r.expires_at ? Date.parse(r.expires_at) || Date.now() : Date.now(),
+    submittedAt: r.submitted_at ? Date.parse(r.submitted_at) || undefined : undefined,
+    reviewedAt: r.reviewed_at ? Date.parse(r.reviewed_at) || undefined : undefined,
+    reviewedBy: r.reviewed_by || undefined,
+  };
+}
+
+export async function supabaseUpsertPayment(
+  p: PaymentRecord
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  try {
+    const { error } = await supabase.from('payments').upsert(
+      {
+        id: p.id,
+        student_id: p.studentId,
+        student_code: p.studentCode || '',
+        student_name: p.studentName || '',
+        student_email: p.studentEmail || '',
+        student_whatsapp: p.studentWhatsapp || '',
+        subject_id: p.subjectId,
+        subject_ids: p.subjectIds && p.subjectIds.length > 0 ? p.subjectIds : [p.subjectId],
+        amount: p.amount || 0,
+        sender_account_name: p.senderAccountName || '',
+        transaction_ref: p.transactionRef || '',
+        narration: p.narration || '',
+        proof_url: p.proofUrl || null,
+        proof_file_name: p.proofFileName || null,
+        status: p.status,
+        rejection_reason: p.rejectionReason || null,
+        created_at: new Date(p.createdAt || Date.now()).toISOString(),
+        expires_at: new Date(p.expiresAt || Date.now() + 3600_000).toISOString(),
+        submitted_at: p.submittedAt ? new Date(p.submittedAt).toISOString() : null,
+        reviewed_at: p.reviewedAt ? new Date(p.reviewedAt).toISOString() : null,
+        reviewed_by: p.reviewedBy || null,
+      },
+      { onConflict: 'id' }
+    );
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Payment sync failed.' };
+  }
+}
+
+export async function supabaseFetchPayments(studentId?: string): Promise<PaymentRecord[]> {
+  if (!supabase) return [];
+  try {
+    let q = supabase.from('payments').select('*').order('created_at', { ascending: false }).limit(200);
+    if (studentId) q = q.eq('student_id', studentId);
+    const { data, error } = await q;
+    if (error || !Array.isArray(data)) return [];
+    return (data as SupabasePaymentRow[]).map(mapPaymentRow);
+  } catch {
+    return [];
+  }
+}
+
+export function subscribeSupabasePayments(
+  onUpdate: (payments: PaymentRecord[]) => void,
+  studentId?: string
+): () => void {
+  if (!supabase) return () => {};
+  const client = supabase;
+  let cancelled = false;
+  const pull = () => {
+    if (cancelled || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+    void supabaseFetchPayments(studentId).then((rows) => {
+      if (!cancelled) onUpdate(rows);
+    });
+  };
+  pull();
+  const channel = client
+    .channel(`topicedge-payments-${studentId || 'admin'}`)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'payments' },
+      () => pull()
+    )
+    .subscribe();
+  const pollId = window.setInterval(() => {
+    if (document.visibilityState === 'visible') pull();
+  }, 3_000);
+  return () => {
+    cancelled = true;
+    window.clearInterval(pollId);
+    void client.removeChannel(channel);
+  };
+}
+
+interface SupabaseEntitlementRow {
+  id: string;
+  student_id: string;
+  subject_id: SubjectId;
+  payment_id: string;
+  approved_by: string;
+  approved_at: string;
+  expires_at: string;
+  active: boolean;
+}
+
+function mapEntitlementRow(r: SupabaseEntitlementRow): Entitlement {
+  return {
+    id: r.id,
+    studentId: r.student_id,
+    subjectId: r.subject_id,
+    paymentId: r.payment_id || '',
+    approvedBy: r.approved_by || 'admin',
+    approvedAt: r.approved_at ? Date.parse(r.approved_at) || Date.now() : Date.now(),
+    expiresAt: r.expires_at ? Date.parse(r.expires_at) || Date.now() : Date.now(),
+    active: Boolean(r.active),
+  };
+}
+
+export async function supabaseUpsertEntitlementsBatch(
+  ents: Entitlement[]
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase || ents.length === 0) return { ok: false };
+  try {
+    const rows = ents.map((e) => ({
+      id: e.id,
+      student_id: e.studentId,
+      subject_id: e.subjectId,
+      payment_id: e.paymentId || '',
+      approved_by: e.approvedBy || 'admin',
+      approved_at: new Date(e.approvedAt || Date.now()).toISOString(),
+      expires_at: new Date(e.expiresAt || Date.now() + 90 * 86400_000).toISOString(),
+      active: Boolean(e.active),
+    }));
+    const { error } = await supabase.from('entitlements').upsert(rows, { onConflict: 'id' });
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Entitlement sync failed.' };
+  }
+}
+
+export async function supabaseFetchEntitlements(studentId?: string): Promise<Entitlement[]> {
+  if (!supabase) return [];
+  try {
+    let q = supabase.from('entitlements').select('*').limit(500);
+    if (studentId) q = q.eq('student_id', studentId);
+    const { data, error } = await q;
+    if (error || !Array.isArray(data)) return [];
+    return (data as SupabaseEntitlementRow[]).map(mapEntitlementRow);
+  } catch {
+    return [];
+  }
+}
+
+export function subscribeSupabaseEntitlements(
+  onUpdate: (entitlements: Entitlement[]) => void,
+  studentId?: string
+): () => void {
+  if (!supabase) return () => {};
+  const client = supabase;
+  let cancelled = false;
+  const pull = () => {
+    if (cancelled || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+    void supabaseFetchEntitlements(studentId).then((rows) => {
+      if (!cancelled) onUpdate(rows);
+    });
+  };
+  pull();
+  const channel = client
+    .channel(`topicedge-ents-${studentId || 'admin'}`)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'entitlements' },
+      () => pull()
+    )
+    .subscribe();
+  const pollId = window.setInterval(() => {
+    if (document.visibilityState === 'visible') pull();
+  }, 2_500);
+  return () => {
+    cancelled = true;
+    window.clearInterval(pollId);
+    void client.removeChannel(channel);
+  };
+}
+
 

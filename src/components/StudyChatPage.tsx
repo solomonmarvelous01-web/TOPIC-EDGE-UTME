@@ -2,19 +2,24 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Ban,
+  Camera,
   Check,
   CheckCheck,
   CheckCircle2,
   Clock,
   Copy,
   Crown,
+  Download,
   Eye,
+  FileText,
   Headphones,
+  Image as ImageIcon,
   LogOut,
   Megaphone,
   MessageCircle,
   Mic,
   MicOff,
+  Paperclip,
   PhoneOff,
   Play,
   Plus,
@@ -36,6 +41,8 @@ import {
   Volume2,
   WifiOff,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   CompetitionRound,
@@ -88,6 +95,7 @@ import {
   supabaseStartLiveSession,
   supabaseUpdateGroupMemberStatus,
   supabaseUpdateLiveListeners,
+  supabaseUploadGroupMedia,
 } from '../lib/supabase';
 import { useOnlineStatus } from '../hooks/usePWA';
 import { getInitials } from '../utils/profileImage';
@@ -122,9 +130,40 @@ const SUBJECT_LABELS: Record<StudyGroupSubject, string> = {
   mathematics: 'Mathematics',
 };
 
-const MAX_VOICE_NOTE_SECONDS = 90;
+const MAX_VOICE_NOTE_SECONDS = 20 * 60; // 20 minutes maximum per voice note
 const MAX_LISTENERS = 200;
 const OWNER_ADMIN_EMAIL = 'solomonmarvelous01@gmail.com';
+
+function formatBytesShort(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function downloadMediaFile(url: string, filename: string): Promise<void> {
+  try {
+    const res = await fetch(url);
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = filename || 'topicedge-file';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+  } catch {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename || 'topicedge-file';
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+}
 
 function StarIcons({ count, className = 'h-2.5 w-2.5' }: { count: number; className?: string }) {
   if (count <= 0) return null;
@@ -442,8 +481,7 @@ export function StudyChatPage({
         id: OFFICIAL_GROUP_ID,
         name: OFFICIAL_BRAND_NAME,
         subject: 'all',
-        description:
-          'Official TopicEdge UTME updates, study chat, and voice notes (up to 1:30).',
+        description: 'Official TopicEdge UTME updates, study chat, and voice notes.',
         reason: 'Official platform hub',
         plannedMembers: 500,
         creatorUid: user?.uid || 'owner',
@@ -507,13 +545,29 @@ export function StudyChatPage({
   const [recSeconds, setRecSeconds] = useState(0);
   const [recordedAudioUrl, setRecordedAudioUrl] = useState<string | null>(null);
   const [recordedDuration, setRecordedDuration] = useState(0);
+  const recordedAudioBlobRef = useRef<Blob | null>(null);
   const mediaRecRef = useRef<MediaRecorder | null>(null);
   const recStreamRef = useRef<MediaStream | null>(null);
   const recChunksRef = useRef<Blob[]>([]);
   const recTimerRef = useRef<number | null>(null);
   const micCancelledRef = useRef(false);
   const audioFileInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const galleryInputRef = useRef<HTMLInputElement | null>(null);
+  const docFileInputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+
+  // Camera / Gallery / File attachment & Zoom Lightbox state
+  const [showMediaMenu, setShowMediaMenu] = useState(false);
+  const [pendingAttachment, setPendingAttachment] = useState<{
+    kind: 'image' | 'file';
+    file: File;
+    previewUrl: string;
+    caption: string;
+  } | null>(null);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [lightboxImg, setLightboxImg] = useState<{ url: string; fileName: string } | null>(null);
+  const [lightboxZoom, setLightboxZoom] = useState(1);
 
   // Owner-only Nigerian Male AI Voice Studio state
   const [showAiVoicePanel, setShowAiVoicePanel] = useState(false);
@@ -1167,30 +1221,60 @@ export function StudyChatPage({
   };
 
   const handleRequestJoinGroup = async () => {
-    if (!activeGroup || !user || !isCloudSignedIn) {
+    if (!activeGroup || !user) {
       onRequireLogin();
       return;
     }
-    const invitedBy =
-      urlInviteMeta && urlInviteMeta.groupId === activeGroup.id && urlInviteMeta.uid !== user.uid
-        ? { uid: urlInviteMeta.uid, name: urlInviteMeta.name }
-        : undefined;
-    const res = await joinStudyGroup({
-      groupId: activeGroup.id,
-      user,
-      approveDirectly: isHostOfActive,
-      asOfficial: isAdmin,
-      invitedBy,
-    });
-    if (res.ok) {
+    const desiredStatus: 'approved' | 'pending' = isHostOfActive ? 'approved' : 'pending';
+    let okAny = false;
+    let errMsg = '';
+
+    if (isSupabaseConfigured) {
+      const sbRes = await supabaseAddGroupMember({
+        groupId: activeGroup.id,
+        uid: user.uid,
+        name: user.fullName || 'Student',
+        email: user.email || '',
+        photoUrl: user.photoUrl,
+        role: isHostOfActive ? 'host' : 'member',
+        status: desiredStatus,
+      });
+      if (sbRes.ok && sbRes.member) {
+        okAny = true;
+        setSbMembers((prev) => {
+          const rest = prev.filter((m) => m.uid !== user.uid);
+          return [...rest, sbRes.member!];
+        });
+      } else {
+        errMsg = sbRes.error || 'Could not send join request.';
+      }
+    }
+
+    if (isCloudSignedIn) {
+      const invitedBy =
+        urlInviteMeta && urlInviteMeta.groupId === activeGroup.id && urlInviteMeta.uid !== user.uid
+          ? { uid: urlInviteMeta.uid, name: urlInviteMeta.name }
+          : undefined;
+      const res = await joinStudyGroup({
+        groupId: activeGroup.id,
+        user,
+        approveDirectly: isHostOfActive,
+        asOfficial: isAdmin,
+        invitedBy,
+      });
+      if (res.ok) okAny = true;
+      else if (!errMsg) errMsg = res.error || 'Could not send join request.';
+    }
+
+    if (okAny) {
       showNotice(
         'ok',
-        res.status === 'approved'
+        desiredStatus === 'approved'
           ? 'You joined the group.'
-          : 'Join request sent! Waiting for the group host to accept you.'
+          : 'Join request sent! The Admin/host will see it immediately.'
       );
     } else {
-      showNotice('err', res.error || 'Could not send join request. Make sure your email is verified.');
+      showNotice('err', errMsg || 'Could not send join request. Please try again.');
     }
   };
 
@@ -1393,6 +1477,7 @@ export function StudyChatPage({
       );
       return;
     }
+    recordedAudioBlobRef.current = file;
     const reader = new FileReader();
     reader.onload = () => {
       const url = String(reader.result || '');
@@ -1407,6 +1492,108 @@ export function StudyChatPage({
       setMicError('Could not read that audio file. Please try another clip.');
     };
     reader.readAsDataURL(file);
+  };
+
+  const handlePickMediaFile = (
+    e: React.ChangeEvent<HTMLInputElement>,
+    kind: 'image' | 'file'
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    setShowMediaMenu(false);
+    if (!file) return;
+    const maxBytes = kind === 'image' ? 12 * 1024 * 1024 : 25 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      showNotice(
+        'err',
+        kind === 'image'
+          ? 'Image is too large (max 12 MB).'
+          : 'File is too large (max 25 MB).'
+      );
+      return;
+    }
+    const previewUrl = kind === 'image' ? URL.createObjectURL(file) : '';
+    setPendingAttachment({
+      kind,
+      file,
+      previewUrl,
+      caption: '',
+    });
+  };
+
+  const handleSendPendingAttachment = async () => {
+    if (!activeGroup || !user || !pendingAttachment) return;
+    const att = pendingAttachment;
+    setUploadingMedia(true);
+    setSending(true);
+    let mediaUrl = '';
+    let uploadErr = '';
+
+    if (isSupabaseConfigured) {
+      const up = await supabaseUploadGroupMedia({
+        groupId: activeGroup.id,
+        blob: att.file,
+        fileName: att.file.name,
+        contentType: att.file.type || undefined,
+      });
+      if (up.ok && up.url) {
+        mediaUrl = up.url;
+      } else {
+        uploadErr = up.error || '';
+      }
+    }
+
+    // Fallback for small images if Storage bucket hasn't been created yet
+    if (!mediaUrl && att.kind === 'image' && att.file.size <= 350_000) {
+      mediaUrl = await new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => resolve('');
+        reader.readAsDataURL(att.file);
+      });
+    }
+
+    if (!mediaUrl) {
+      setUploadingMedia(false);
+      setSending(false);
+      showNotice(
+        'err',
+        uploadErr
+          ? `Upload failed (${uploadErr}). Run the latest SQL in Supabase to enable the group-media storage bucket.`
+          : 'Could not upload file. Run the latest SQL in Supabase to enable media sharing.'
+      );
+      return;
+    }
+
+    const msgText = att.caption.trim() || (att.kind === 'image' ? 'Photo' : att.file.name);
+    if (isSupabaseConfigured) {
+      const sbRes = await supabaseSendGroupMessage({
+        groupId: activeGroup.id,
+        sender: user,
+        senderIsHost: isHostOfActive,
+        senderIsOfficial: isOwnerAdmin,
+        type: att.kind,
+        text: msgText,
+        mediaUrl,
+        fileName: att.file.name,
+        fileMime: att.file.type || 'application/octet-stream',
+        fileSizeBytes: att.file.size,
+      });
+      if (sbRes.ok && sbRes.message) {
+        setSbMessages((prev) =>
+          prev.some((x) => x.id === sbRes.message!.id) ? prev : [...prev, sbRes.message!]
+        );
+      } else {
+        showNotice('err', sbRes.error || 'Could not send attachment.');
+      }
+    } else {
+      showNotice('err', 'Connect Supabase Storage to share photos and files.');
+    }
+
+    if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+    setPendingAttachment(null);
+    setUploadingMedia(false);
+    setSending(false);
   };
 
   const startVoiceNoteRecording = async () => {
@@ -1438,10 +1625,12 @@ export function StudyChatPage({
       }
       recStreamRef.current = stream;
       recChunksRef.current = [];
+      recordedAudioBlobRef.current = null;
       setRecordedAudioUrl(null);
       setRecSeconds(0);
 
-      const rec = createSafeMediaRecorder(stream, isAdmin ? 24000 : 16000);
+      // Clear low-bandwidth bitrate so even a full 20-minute teaching voice note stays lightweight (~3-4 MB)
+      const rec = createSafeMediaRecorder(stream, isAdmin ? 24000 : 18000);
       mediaRecRef.current = rec;
 
       const startedAt = Date.now();
@@ -1457,39 +1646,32 @@ export function StudyChatPage({
         setRecordedDuration(Math.min(MAX_VOICE_NOTE_SECONDS, dur));
         const chunkType = rec.mimeType || pickSupportedAudioMime() || 'audio/webm';
         const blob = new Blob(recChunksRef.current, { type: chunkType });
+        recordedAudioBlobRef.current = blob;
         stream.getTracks().forEach((t) => t.stop());
         recStreamRef.current = null;
         if (blob.size < 200) {
           setMicError('Voice note was too short. Tap the mic, speak clearly, then tap Stop.');
           setRecordedAudioUrl(null);
+          recordedAudioBlobRef.current = null;
           return;
         }
-        const reader = new FileReader();
-        reader.onload = () => {
-          const url = String(reader.result || '');
-          // Owner can record slightly longer when converting to Nigerian male AI voice (saved on server disk)
-          const maxDataUrlLen = isAdmin ? 6_000_000 : 440000;
-          if (url.length > maxDataUrlLen) {
-            setMicError('Voice note is too long. Please keep it under 1 minute 30 seconds.');
-            setRecordedAudioUrl(null);
-          } else {
-            setRecordedAudioUrl(url);
-          }
-        };
-        reader.onerror = () => {
-          setMicError('Could not read your voice recording. Please try again.');
-        };
-        reader.readAsDataURL(blob);
+        // Use fast object URL for instant preview even on 20-minute recordings!
+        const objUrl = URL.createObjectURL(blob);
+        setRecordedAudioUrl(objUrl);
       };
 
-      // Timeslice 250ms flushes audio immediately so short voice notes always work cleanly
-      rec.start(250);
+      // Timeslice 1000ms keeps memory smooth during long 20-minute voice lessons
+      rec.start(1000);
       setStartingRec(false);
       setRecording(true);
       recTimerRef.current = window.setInterval(() => {
         setRecSeconds((s) => {
           if (s + 1 >= MAX_VOICE_NOTE_SECONDS) {
             stopVoiceNoteRecording();
+            showNotice(
+              'ok',
+              'Maximum voice note length of 20 minutes reached. Recording stopped automatically — tap Send to share it.'
+            );
             return MAX_VOICE_NOTE_SECONDS;
           }
           return s + 1;
@@ -1668,71 +1850,59 @@ export function StudyChatPage({
 
   const handleSendVoiceNote = async () => {
     if (!activeGroup || !user || !recordedAudioUrl) return;
-    if (recordedAudioUrl.length > 445000) {
+    setModerationError(null);
+    setSending(true);
+    setUploadingMedia(true);
+
+    let finalAudioUrl = '';
+    const rawBlob = recordedAudioBlobRef.current;
+
+    // Upload directly to Supabase Storage `group-media` so even 20-minute voice notes stream smoothly!
+    if (isSupabaseConfigured && rawBlob) {
+      const ext = rawBlob.type.includes('mp4')
+        ? 'm4a'
+        : rawBlob.type.includes('ogg')
+        ? 'ogg'
+        : rawBlob.type.includes('mpeg')
+        ? 'mp3'
+        : 'webm';
+      const up = await supabaseUploadGroupMedia({
+        groupId: activeGroup.id,
+        blob: rawBlob,
+        fileName: `voice-note-${Date.now()}.${ext}`,
+        contentType: rawBlob.type || 'audio/webm',
+      });
+      if (up.ok && up.url) {
+        finalAudioUrl = up.url;
+      }
+    }
+
+    // Fallback to inline base64 data URL only for short recordings if Storage bucket isn't ready
+    if (!finalAudioUrl) {
+      if (recordedAudioUrl.startsWith('data:audio/')) {
+        finalAudioUrl = recordedAudioUrl;
+      } else if (rawBlob && rawBlob.size <= 320_000) {
+        finalAudioUrl = await new Promise<string>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => resolve('');
+          reader.readAsDataURL(rawBlob);
+        });
+      }
+    }
+
+    if (!finalAudioUrl) {
+      setUploadingMedia(false);
+      setSending(false);
       showNotice(
         'err',
-        isAdmin
-          ? 'This recording is long — tap "Nigerian AI Voice" to convert it cleanly before sending.'
-          : 'Voice note is too long. Please keep it under 1 minute 30 seconds.'
+        'Could not upload this long voice note. Please run the latest SQL in Supabase to enable the group-media storage bucket.'
       );
       return;
     }
-    setModerationError(null);
-    setSending(true);
-    if (isCloudSignedIn) {
-      setCheckingModeration(true);
-      const serverCheck = await runServerModeration({
-        type: 'voice',
-        audioUrl: recordedAudioUrl,
-      });
-      setCheckingModeration(false);
-      if (!serverCheck.allowed) {
-        setSending(false);
-        setModerationError({
-          reason:
-            serverCheck.reason ||
-            'Denied: Voice notes must use pure standard English (no Pidgin English or insults).',
-          suggestion: 'Re-record your voice note speaking clearly in standard English.',
-        });
-        return;
-      }
 
-      const res = await sendGroupMessage({
-        groupId: activeGroup.id,
-        sender: user,
-        senderIsHost: isHostOfActive,
-        senderIsOfficial: isOwnerAdmin,
-        type: 'voice',
-        text: 'Voice note',
-        audioUrl: recordedAudioUrl,
-        audioDurationSec: recordedDuration,
-      });
-      if (isSupabaseConfigured) {
-        void supabaseSendGroupMessage({
-          groupId: activeGroup.id,
-          sender: user,
-          senderIsHost: isHostOfActive,
-          senderIsOfficial: isOwnerAdmin,
-          type: 'voice',
-          text: 'Voice note',
-          audioUrl: recordedAudioUrl,
-          audioDurationSec: recordedDuration,
-        }).then((sbRes) => {
-          if (sbRes.ok && sbRes.message) {
-            setSbMessages((prev) => [...prev, sbRes.message!]);
-          }
-        });
-      }
-      setSending(false);
-      if (res.ok) {
-        setRecordedAudioUrl(null);
-        setRecordedDuration(0);
-        setModerationError(null);
-      } else {
-        showNotice('err', res.error || 'Could not send voice note.');
-      }
-      return;
-    }
+    let okAny = false;
+    let errMsg = '';
 
     if (isSupabaseConfigured) {
       const sbRes = await supabaseSendGroupMessage({
@@ -1742,30 +1912,46 @@ export function StudyChatPage({
         senderIsOfficial: isOwnerAdmin,
         type: 'voice',
         text: 'Voice note',
-        audioUrl: recordedAudioUrl,
+        audioUrl: finalAudioUrl,
         audioDurationSec: recordedDuration,
       });
-      setSending(false);
       if (sbRes.ok && sbRes.message) {
+        okAny = true;
         setSbMessages((prev) =>
           prev.some((x) => x.id === sbRes.message!.id) ? prev : [...prev, sbRes.message!]
         );
-        setRecordedAudioUrl(null);
-        setRecordedDuration(0);
-        setModerationError(null);
       } else {
-        showNotice(
-          'err',
-          sbRes.error
-            ? `Could not send voice note: ${sbRes.error}`
-            : 'Could not send voice note. Make sure group_messages is added in Supabase.'
-        );
+        errMsg = sbRes.error || 'Could not send voice note.';
       }
-      return;
     }
 
+    if (isCloudSignedIn && finalAudioUrl.length <= 445000) {
+      const res = await sendGroupMessage({
+        groupId: activeGroup.id,
+        sender: user,
+        senderIsHost: isHostOfActive,
+        senderIsOfficial: isOwnerAdmin,
+        type: 'voice',
+        text: 'Voice note',
+        audioUrl: finalAudioUrl,
+        audioDurationSec: recordedDuration,
+      });
+      if (res.ok) okAny = true;
+      else if (!errMsg) errMsg = res.error || 'Could not send voice note.';
+    }
+
+    setUploadingMedia(false);
     setSending(false);
-    showNotice('err', 'Please check your internet connection and try again.');
+
+    if (okAny) {
+      if (recordedAudioUrl.startsWith('blob:')) URL.revokeObjectURL(recordedAudioUrl);
+      recordedAudioBlobRef.current = null;
+      setRecordedAudioUrl(null);
+      setRecordedDuration(0);
+      setModerationError(null);
+    } else {
+      showNotice('err', errMsg || 'Could not send voice note. Check your connection and try again.');
+    }
   };
 
   // Owner-only: Convert recorded voice note OR typed script into clear Nigerian male AI voice
@@ -2248,14 +2434,108 @@ export function StudyChatPage({
                       </div>
                       {m.type === 'voice' && m.audioUrl ? (
                         <div className="space-y-1">
-                          <div className="text-[11px] opacity-80 inline-flex items-center gap-1">
-                            <Play className="h-3 w-3" /> Voice Note ({m.audioDurationSec || 0}s)
+                          <div className="text-[11px] opacity-80 inline-flex items-center gap-1 tabular-nums">
+                            <Play className="h-3 w-3" /> Voice Note ({formatDuration(m.audioDurationSec || 0)})
                           </div>
-                          <audio controls src={m.audioUrl} className="w-56 sm:w-64 h-8" />
+                          <audio controls preload="metadata" src={m.audioUrl} className="w-56 sm:w-64 h-8" />
                           {m.text && m.text !== 'Voice note' && (
                             <p className={`text-[11px] leading-snug pt-0.5 ${isMine ? 'text-slate-200' : 'text-[#475569]'}`}>
                               {m.text}
                             </p>
+                          )}
+                        </div>
+                      ) : m.type === 'image' && (m.mediaUrl || m.audioUrl) ? (
+                        <div className="space-y-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLightboxZoom(1);
+                              setLightboxImg({
+                                url: m.mediaUrl || m.audioUrl || '',
+                                fileName: m.fileName || 'topicedge-photo.jpg',
+                              });
+                            }}
+                            className="group relative block overflow-hidden rounded-xl border border-black/10"
+                            title="Tap to zoom or save"
+                          >
+                            <img
+                              src={m.mediaUrl || m.audioUrl}
+                              alt={m.text || m.fileName || 'Shared image'}
+                              className="max-h-72 w-auto rounded-xl object-cover transition group-hover:scale-[1.02]"
+                            />
+                            <span className="absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-full bg-black/60 px-2 py-0.5 text-[10px] font-bold text-white">
+                              <ZoomIn className="h-3 w-3" /> Zoom
+                            </span>
+                          </button>
+                          <div className="flex items-center justify-between gap-2">
+                            {m.text && m.text !== 'Photo' ? (
+                              <p className="text-xs leading-snug break-words">{m.text}</p>
+                            ) : (
+                              <span />
+                            )}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void downloadMediaFile(
+                                  m.mediaUrl || m.audioUrl || '',
+                                  m.fileName || 'topicedge-photo.jpg'
+                                )
+                              }
+                              className={`shrink-0 inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-bold ${
+                                isMine
+                                  ? 'bg-white/15 text-[#FDE047] hover:bg-white/25'
+                                  : 'bg-slate-100 text-[#0B1F3A] hover:bg-slate-200'
+                              }`}
+                            >
+                              <Download className="h-3 w-3" /> Save
+                            </button>
+                          </div>
+                        </div>
+                      ) : m.type === 'file' && (m.mediaUrl || m.audioUrl) ? (
+                        <div className="space-y-1.5">
+                          <div
+                            className={`flex items-center gap-2.5 rounded-xl border p-2.5 ${
+                              isMine
+                                ? 'border-white/15 bg-white/10'
+                                : 'border-[#E2E8F0] bg-[#F8FAFC]'
+                            }`}
+                          >
+                            <div
+                              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
+                                isMine ? 'bg-[#D4A017] text-[#0B1F3A]' : 'bg-[#0B1F3A] text-[#FDE047]'
+                              }`}
+                            >
+                              <FileText className="h-4 w-4" />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-xs font-bold">
+                                {m.fileName || m.text || 'Shared document'}
+                              </div>
+                              {m.fileSizeBytes ? (
+                                <div className="text-[10px] opacity-75 tabular-nums">
+                                  {formatBytesShort(m.fileSizeBytes)}
+                                </div>
+                              ) : null}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void downloadMediaFile(
+                                  m.mediaUrl || m.audioUrl || '',
+                                  m.fileName || 'topicedge-document'
+                                )
+                              }
+                              className={`shrink-0 inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[10px] font-bold ${
+                                isMine
+                                  ? 'bg-[#FDE047] text-[#0B1F3A] hover:bg-amber-300'
+                                  : 'bg-[#0B1F3A] text-[#FDE047] hover:bg-[#132E54]'
+                              }`}
+                            >
+                              <Download className="h-3 w-3" /> Save
+                            </button>
+                          </div>
+                          {m.text && m.text !== m.fileName && (
+                            <p className="text-xs leading-snug break-words">{m.text}</p>
                           )}
                         </div>
                       ) : (
@@ -2577,6 +2857,118 @@ export function StudyChatPage({
                   className="hidden"
                   onChange={handleAudioFilePick}
                 />
+                <input
+                  ref={cameraInputRef}
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  className="hidden"
+                  onChange={(e) => handlePickMediaFile(e, 'image')}
+                />
+                <input
+                  ref={galleryInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => handlePickMediaFile(e, 'image')}
+                />
+                <input
+                  ref={docFileInputRef}
+                  type="file"
+                  accept=".pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt,.csv,.zip,application/pdf"
+                  className="hidden"
+                  onChange={(e) => handlePickMediaFile(e, 'file')}
+                />
+
+                {pendingAttachment && (
+                  <div className="rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] p-2.5 space-y-2">
+                    <div className="flex items-start gap-2.5">
+                      {pendingAttachment.kind === 'image' && pendingAttachment.previewUrl ? (
+                        <img
+                          src={pendingAttachment.previewUrl}
+                          alt="Preview"
+                          className="h-16 w-16 shrink-0 rounded-lg border border-[#CBD5E1] object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-lg bg-[#0B1F3A] text-[#FDE047]">
+                          <FileText className="h-5 w-5" />
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="truncate text-xs font-bold text-[#0B1F3A]">
+                          {pendingAttachment.file.name}
+                        </div>
+                        <div className="text-[10px] text-[#64748B] tabular-nums">
+                          {formatBytesShort(pendingAttachment.file.size)}
+                        </div>
+                        <input
+                          type="text"
+                          value={pendingAttachment.caption}
+                          onChange={(e) =>
+                            setPendingAttachment((prev) =>
+                              prev ? { ...prev, caption: e.target.value } : null
+                            )
+                          }
+                          placeholder="Add an optional caption..."
+                          className="w-full rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1 text-xs focus:border-[#0B1F3A] focus:outline-none"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (pendingAttachment.previewUrl) URL.revokeObjectURL(pendingAttachment.previewUrl);
+                          setPendingAttachment(null);
+                        }}
+                        className="p-1 text-[#64748B] hover:text-red-600"
+                        aria-label="Cancel attachment"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={uploadingMedia}
+                      onClick={() => void handleSendPendingAttachment()}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#0B1F3A] py-2 text-xs font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      {uploadingMedia
+                        ? 'Uploading & Sending...'
+                        : pendingAttachment.kind === 'image'
+                        ? 'Send Photo to Group'
+                        : 'Send File to Group'}
+                    </button>
+                  </div>
+                )}
+
+                {showMediaMenu && (
+                  <div className="grid grid-cols-3 gap-2 rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] p-2">
+                    <button
+                      type="button"
+                      onClick={() => cameraInputRef.current?.click()}
+                      className="flex flex-col items-center gap-1 rounded-lg bg-white border border-[#E2E8F0] py-2.5 text-[11px] font-bold text-[#0B1F3A] hover:border-[#0B1F3A]"
+                    >
+                      <Camera className="h-4 w-4 text-emerald-700" />
+                      Open Camera
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => galleryInputRef.current?.click()}
+                      className="flex flex-col items-center gap-1 rounded-lg bg-white border border-[#E2E8F0] py-2.5 text-[11px] font-bold text-[#0B1F3A] hover:border-[#0B1F3A]"
+                    >
+                      <ImageIcon className="h-4 w-4 text-blue-700" />
+                      Gallery
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => docFileInputRef.current?.click()}
+                      className="flex flex-col items-center gap-1 rounded-lg bg-white border border-[#E2E8F0] py-2.5 text-[11px] font-bold text-[#0B1F3A] hover:border-[#0B1F3A]"
+                    >
+                      <Paperclip className="h-4 w-4 text-amber-700" />
+                      Book / File
+                    </button>
+                  </div>
+                )}
 
                 {startingRec && (
                   <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-950">
@@ -2628,7 +3020,7 @@ export function StudyChatPage({
 
                 {recording && (
                   <div className="flex items-center justify-between rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-bold text-red-900">
-                    <span className="inline-flex items-center gap-2">
+                    <span className="inline-flex items-center gap-2 tabular-nums">
                       <span className="h-2.5 w-2.5 rounded-full bg-red-600 animate-pulse" />
                       Recording voice note… {formatDuration(recSeconds)} / {formatDuration(MAX_VOICE_NOTE_SECONDS)}
                     </span>
@@ -2642,7 +3034,7 @@ export function StudyChatPage({
                   </div>
                 )}
 
-                <form onSubmit={handleSendText} className="flex items-center gap-2">
+                <form onSubmit={handleSendText} className="flex items-center gap-1.5 sm:gap-2">
                   <button
                     type="button"
                     disabled={sending}
@@ -2661,10 +3053,24 @@ export function StudyChatPage({
                         ? 'Stop recording'
                         : startingRec
                         ? 'Cancel connecting mic'
-                        : 'Record voice note (standard English)'
+                        : 'Record voice note'
                     }
                   >
                     {recording ? <Square className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={sending}
+                    onClick={() => setShowMediaMenu((v) => !v)}
+                    className={`shrink-0 flex h-10 w-10 items-center justify-center rounded-xl border transition ${
+                      showMediaMenu
+                        ? 'border-[#0B1F3A] bg-[#0B1F3A] text-[#FDE047]'
+                        : 'border-[#CBD5E1] bg-[#F8FAFC] text-[#0B1F3A] hover:bg-[#EEF2F7]'
+                    }`}
+                    title="Camera, Gallery, or Send File / Book"
+                    aria-label="Open Camera, Gallery, or Send File"
+                  >
+                    <Camera className="h-4 w-4" />
                   </button>
                   {isAdmin && (
                     <button
@@ -2687,17 +3093,17 @@ export function StudyChatPage({
                       setDraftText(e.target.value);
                       if (moderationError) setModerationError(null);
                     }}
-                    placeholder="Write in full, standard English (e.g. 'How are you?')..."
+                    placeholder="Write in full, standard English..."
                     maxLength={1200}
                     className="flex-1 min-w-0 rounded-xl border border-[#CBD5E1] px-3.5 py-2.5 text-sm focus:border-[#0B1F3A] focus:outline-none"
                   />
                   <button
                     type="submit"
                     disabled={sending || !draftText.trim()}
-                    className="shrink-0 flex h-10 items-center gap-1.5 rounded-xl bg-[#0B1F3A] px-4 text-xs font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
+                    className="shrink-0 flex h-10 items-center gap-1.5 rounded-xl bg-[#0B1F3A] px-3.5 sm:px-4 text-xs font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
                   >
                     <Send className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">{sending ? 'Checking' : 'Send'}</span>
+                    <span className="hidden sm:inline">{sending ? 'Sending' : 'Send'}</span>
                   </button>
                 </form>
               </>
@@ -2706,7 +3112,70 @@ export function StudyChatPage({
         </div>
         )}
 
-        {/* Live Voice broadcast modal removed — voice notes (up to 1:30) remain active in chat */}
+        {/* Image Zoom & Save to Gallery Lightbox */}
+        {lightboxImg && (
+          <div
+            className="fixed inset-0 z-[70] flex flex-col bg-slate-950/95 p-4 backdrop-blur-sm"
+            onClick={() => setLightboxImg(null)}
+          >
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 pb-3"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="truncate text-xs font-bold text-white max-w-[45%]">
+                {lightboxImg.fileName}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setLightboxZoom((z) => Math.max(1, Number((z - 0.5).toFixed(1))))}
+                  className="rounded-lg bg-white/15 p-2 text-white hover:bg-white/25"
+                  aria-label="Zoom out"
+                >
+                  <ZoomOut className="h-4 w-4" />
+                </button>
+                <span className="min-w-[44px] text-center text-xs font-bold text-white tabular-nums">
+                  {Math.round(lightboxZoom * 100)}%
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setLightboxZoom((z) => Math.min(4, Number((z + 0.5).toFixed(1))))}
+                  className="rounded-lg bg-white/15 p-2 text-white hover:bg-white/25"
+                  aria-label="Zoom in"
+                >
+                  <ZoomIn className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void downloadMediaFile(lightboxImg.url, lightboxImg.fileName)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#D4A017] px-3 py-2 text-xs font-extrabold text-[#0B1F3A] hover:bg-[#FDE047]"
+                >
+                  <Download className="h-3.5 w-3.5" /> Save to Gallery
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLightboxImg(null)}
+                  className="rounded-lg bg-white/15 p-2 text-white hover:bg-white/25"
+                  aria-label="Close viewer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div
+              className="flex-1 overflow-auto flex items-center justify-center"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <img
+                src={lightboxImg.url}
+                alt={lightboxImg.fileName}
+                style={{ transform: `scale(${lightboxZoom})`, transformOrigin: 'center center' }}
+                className="max-h-[82vh] max-w-full rounded-lg object-contain transition-transform duration-150"
+                onClick={() => setLightboxZoom((z) => (z >= 2.5 ? 1 : Number((z + 0.75).toFixed(2))))}
+              />
+            </div>
+          </div>
+        )}
 
         {/* Live Voice Lesson Stage Modal — Big Host Circle + Clean Joinable Space (up to 200 listeners) */}
         {voiceModalOpen && (
@@ -3270,13 +3739,13 @@ export function StudyChatPage({
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <p className="text-xs font-bold uppercase tracking-wider text-emerald-700">
-            Online Community · Text Chat &amp; 1:30 Voice Notes
+            Online Community · Text and Chat
           </p>
           <h1 className="mt-1 font-display text-3xl font-extrabold text-[#0B1F3A]">
             Verified Study Groups
           </h1>
           <p className="mt-1 text-sm text-[#475569] max-w-2xl">
-            Chat with fellow JAMB students, send crisp voice notes (up to 1 minute 30 seconds), and
+            Chat with fellow JAMB students, share voice notes, photos, and study books, and
             compete every Saturday (12:00 AM – 11:59 PM WAT).
           </p>
         </div>
@@ -3478,7 +3947,7 @@ export function StudyChatPage({
           <p className="text-xs text-[#64748B] max-w-md mx-auto">
             {channelSearch.trim()
               ? `No channels match "${channelSearch.trim()}". Try a different name.`
-              : 'Apply to start the first verified study group (50+ planned members required). Once the Admin verifies your request, students can chat and send voice notes up to 1:30!'}
+              : 'Apply to start the first verified study group (50+ planned members required). Once the Admin verifies your request, students can chat, share photos, books, and voice notes!'}
           </p>
         </div>
       ) : (

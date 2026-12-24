@@ -112,6 +112,15 @@ create table if not exists public.group_messages (
 create index if not exists idx_group_messages_group_created
   on public.group_messages (group_id, created_at asc);
 
+-- Upgrade existing group_messages table to support images, files & 20-minute voice notes
+alter table public.group_messages drop constraint if exists group_messages_type_check;
+alter table public.group_messages
+  add constraint group_messages_type_check check (type in ('text', 'voice', 'image', 'file'));
+alter table public.group_messages add column if not exists media_url text;
+alter table public.group_messages add column if not exists file_name text;
+alter table public.group_messages add column if not exists file_mime text;
+alter table public.group_messages add column if not exists file_size_bytes bigint;
+
 -- 6. Group Members table (Admin can add, approve, remove & restore members across devices)
 create table if not exists public.group_members (
   id text primary key,
@@ -129,6 +138,48 @@ create table if not exists public.group_members (
 create index if not exists idx_group_members_group_status
   on public.group_members (group_id, status);
 
+-- 7. Payments table (Submission proofs sync instantly to Admin Portal)
+create table if not exists public.payments (
+  id text primary key,
+  student_id text not null,
+  student_code text not null default '',
+  student_name text not null default '',
+  student_email text not null default '',
+  student_whatsapp text not null default '',
+  subject_id text not null,
+  subject_ids text[] not null default '{}',
+  amount integer not null default 0,
+  sender_account_name text not null default '',
+  transaction_ref text not null default '',
+  narration text not null default '',
+  proof_url text,
+  proof_file_name text,
+  status text not null default 'awaiting_payment',
+  rejection_reason text,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null default (now() + interval '60 minutes'),
+  submitted_at timestamptz,
+  reviewed_at timestamptz,
+  reviewed_by text
+);
+
+create index if not exists idx_payments_student on public.payments (student_id, created_at desc);
+create index if not exists idx_payments_status on public.payments (status, created_at desc);
+
+-- 8. Entitlements table (Unlocks the student's 4 purchased subjects INSTANTLY on approval)
+create table if not exists public.entitlements (
+  id text primary key,
+  student_id text not null,
+  subject_id text not null,
+  payment_id text not null default '',
+  approved_by text not null default 'admin',
+  approved_at timestamptz not null default now(),
+  expires_at timestamptz not null default (now() + interval '90 days'),
+  active boolean not null default true
+);
+
+create index if not exists idx_entitlements_student on public.entitlements (student_id, active);
+
 -- Enable Row Level Security (RLS)
 alter table public.users enable row level security;
 alter table public.questions enable row level security;
@@ -136,6 +187,8 @@ alter table public.live_sessions enable row level security;
 alter table public.competition_scores enable row level security;
 alter table public.group_messages enable row level security;
 alter table public.group_members enable row level security;
+alter table public.payments enable row level security;
+alter table public.entitlements enable row level security;
 
 -- Open read/write policies for client anon key (zero RLS / permission errors)
 -- NOTE: Passwords in public.users are stored strictly as salted PBKDF2 hashes (never plaintext).
@@ -157,7 +210,34 @@ create policy "group_messages_open_all" on public.group_messages for all using (
 drop policy if exists "group_members_open_all" on public.group_members;
 create policy "group_members_open_all" on public.group_members for all using (true) with check (true);
 
--- Enable Realtime subscriptions so questions, live sessions, chat, members & leaderboard sync instantly across devices
+drop policy if exists "payments_open_all" on public.payments;
+create policy "payments_open_all" on public.payments for all using (true) with check (true);
+
+drop policy if exists "entitlements_open_all" on public.entitlements;
+create policy "entitlements_open_all" on public.entitlements for all using (true) with check (true);
+
+-- Storage bucket for 20-minute voice notes, camera photos, gallery pictures & PDF books/files
+insert into storage.buckets (id, name, public)
+values ('group-media', 'group-media', true)
+on conflict (id) do update set public = true;
+
+drop policy if exists "group_media_read" on storage.objects;
+create policy "group_media_read" on storage.objects
+  for select using (bucket_id = 'group-media');
+
+drop policy if exists "group_media_insert" on storage.objects;
+create policy "group_media_insert" on storage.objects
+  for insert with check (bucket_id = 'group-media');
+
+drop policy if exists "group_media_update" on storage.objects;
+create policy "group_media_update" on storage.objects
+  for update using (bucket_id = 'group-media');
+
+drop policy if exists "group_media_delete" on storage.objects;
+create policy "group_media_delete" on storage.objects
+  for delete using (bucket_id = 'group-media');
+
+-- Enable Realtime subscriptions so questions, chat, members, payments & unlocks sync instantly across devices
 do $$
 begin
   begin
@@ -178,6 +258,14 @@ begin
   end;
   begin
     alter publication supabase_realtime add table public.group_members;
+  exception when duplicate_object then null;
+  end;
+  begin
+    alter publication supabase_realtime add table public.payments;
+  exception when duplicate_object then null;
+  end;
+  begin
+    alter publication supabase_realtime add table public.entitlements;
   exception when duplicate_object then null;
   end;
 end $$;

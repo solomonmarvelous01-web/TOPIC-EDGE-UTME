@@ -54,6 +54,7 @@ import {
   Topic,
   UserProfile,
 } from '../types';
+import type { PendingJoinRequest } from '../lib/supabase';
 import {
   BANK_DETAILS,
   BULK_COLUMNS,
@@ -96,6 +97,9 @@ interface AdminDashboardProps {
   auditLogs: AuditLogEntry[];
   referrals?: ReferralRecord[];
   studyGroups?: StudyGroup[];
+  pendingJoinRequests?: PendingJoinRequest[];
+  onAcceptJoinRequest?: (req: PendingJoinRequest) => Promise<void> | void;
+  onDeclineJoinRequest?: (req: PendingJoinRequest) => Promise<void> | void;
   settings: PlatformSettings;
   onUpdatePayment: (
     payment: PaymentRecord,
@@ -157,6 +161,9 @@ export function AdminDashboard({
   auditLogs,
   referrals = [],
   studyGroups = [],
+  pendingJoinRequests = [],
+  onAcceptJoinRequest,
+  onDeclineJoinRequest,
   settings,
   onUpdatePayment,
   onDeletePayment,
@@ -1284,8 +1291,9 @@ export function AdminDashboard({
               id: 'groups',
               label: (() => {
                 const pendingGroups = studyGroups.filter((g) => g.status === 'pending').length;
-                return pendingGroups > 0
-                  ? `Study Groups (${pendingGroups} pending)`
+                const totalPending = pendingGroups + pendingJoinRequests.length;
+                return totalPending > 0
+                  ? `Study Groups (${totalPending} pending)`
                   : `Study Groups (${studyGroups.length})`;
               })(),
             },
@@ -4172,6 +4180,99 @@ export function AdminDashboard({
                 )}
               </div>
             </div>
+
+            {/* Live Pending Member Join Requests (Instant Admin Accept / Decline) */}
+            {pendingJoinRequests.length > 0 && (
+              <div className="rounded-2xl border-2 border-emerald-400 bg-emerald-50/70 p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="inline-flex items-center gap-2 font-display text-lg font-extrabold text-[#0B1F3A]">
+                      <Users className="h-5 w-5 text-emerald-700" />
+                      Pending Member Join Requests
+                      <span className="rounded-full bg-emerald-600 px-2 py-0.5 text-[11px] font-extrabold text-white">
+                        {pendingJoinRequests.length}
+                      </span>
+                    </h2>
+                    <p className="mt-0.5 text-xs text-emerald-950/80">
+                      New students requesting to join your study groups appear here instantly. Accept to let them start chatting right away.
+                    </p>
+                  </div>
+                </div>
+                <div className="grid gap-2.5 md:grid-cols-2">
+                  {pendingJoinRequests.map((req) => {
+                    const matchedGroup = studyGroups.find((g) => g.id === req.groupId);
+                    const groupLabel =
+                      matchedGroup?.name ||
+                      (req.groupId.includes('competition')
+                        ? 'TopicEdge Competition'
+                        : req.groupId.includes('official')
+                        ? 'TopicEdge UTME'
+                        : req.groupId);
+                    const busy = groupBusyId === `join-${req.id}`;
+                    return (
+                      <div
+                        key={req.id}
+                        className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-white p-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-extrabold text-[#0B1F3A]">
+                            {req.name}
+                          </div>
+                          {req.email && (
+                            <div className="truncate text-[11px] text-[#475569]">
+                              {req.email}
+                            </div>
+                          )}
+                          <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px] font-semibold text-emerald-800">
+                            <span className="rounded-md bg-emerald-100 px-1.5 py-0.5">
+                              {groupLabel}
+                            </span>
+                            <span className="text-[#64748B]">
+                              {new Date(req.joinedAt).toLocaleString([], {
+                                month: 'short',
+                                day: 'numeric',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              if (!onAcceptJoinRequest) return;
+                              setGroupBusyId(`join-${req.id}`);
+                              await onAcceptJoinRequest(req);
+                              setGroupBusyId(null);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            Accept
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              if (!onDeclineJoinRequest) return;
+                              setGroupBusyId(`join-${req.id}`);
+                              await onDeclineJoinRequest(req);
+                              setGroupBusyId(null);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] font-bold text-red-700 hover:bg-red-100 disabled:opacity-50"
+                          >
+                            <XCircle className="h-3.5 w-3.5" />
+                            Decline
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="rounded-2xl border border-[#CBD5E1] bg-white p-5 space-y-4">
               <div className="flex flex-wrap items-start justify-between gap-3">
