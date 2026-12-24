@@ -22,10 +22,13 @@ interface AuthPageProps {
     password: string;
   }) => Promise<void>;
   onEmailLogin: (data: { email: string; password: string }) => Promise<void>;
+  onAdminLogin?: (data: { email: string; password: string }) => Promise<void>;
   onNavigate: (page: AppPage) => void;
   errorMsg?: string | null;
   successMsg?: string | null;
 }
+
+const ADMIN_DENIED_MESSAGE = 'Access Denied: Reserved for platform administrator only.';
 
 export function AuthPage({
   mode,
@@ -33,6 +36,7 @@ export function AuthPage({
   onGoogleSignIn,
   onEmailRegister,
   onEmailLogin,
+  onAdminLogin,
   onNavigate,
   errorMsg,
   successMsg,
@@ -141,6 +145,36 @@ export function AuthPage({
   };
 
   if (mode === 'admin-login') {
+    const adminDisplayedError = formError || errorMsg;
+
+    const handleAdminSubmit = async (e: React.FormEvent) => {
+      e.preventDefault();
+      setFormError('');
+      const cleanedEmail = email.trim().toLowerCase();
+      if (!cleanedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanedEmail)) {
+        setFormError('Please enter a valid administrator email address.');
+        return;
+      }
+      if (cleanedEmail !== ADMIN_EMAIL.toLowerCase()) {
+        setFormError(ADMIN_DENIED_MESSAGE);
+        return;
+      }
+      if (!password) {
+        setFormError('Please enter your administrator password.');
+        return;
+      }
+      setBusy(true);
+      try {
+        if (onAdminLogin) {
+          await onAdminLogin({ email: cleanedEmail, password });
+        } else {
+          await onEmailLogin({ email: cleanedEmail, password });
+        }
+      } finally {
+        setBusy(false);
+      }
+    };
+
     return (
       <div className="mx-auto max-w-md px-4 py-12 sm:px-6">
         <div className="rounded-2xl border border-[#CBD5E1] bg-white p-6 sm:p-7 shadow-sm">
@@ -148,37 +182,108 @@ export function AuthPage({
             <ShieldCheck className="h-6 w-6" />
           </div>
           <h1 className="mt-4 font-display text-2xl font-bold text-[#0B1F3A]">
-            Restricted Area
+            Administrator Login
           </h1>
           <p className="mt-2 text-sm text-[#475569]">
-            This section is strictly reserved for the platform administrator. Only the
-            verified owner account can sign in and access management tools.
+            Restricted area. Sign in with the verified platform administrator email and password
+            to access the Admin Dashboard.
           </p>
-          {errorMsg && (
-            <div className="mt-4 rounded-lg border border-red-200 bg-red-50 p-3 text-xs font-medium text-red-800">
-              {errorMsg}
+
+          {!isOnline && (
+            <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs leading-relaxed text-amber-950">
+              <WifiOff className="h-4 w-4 shrink-0 text-amber-700 mt-0.5" />
+              <span>Connect to mobile data or Wi-Fi to verify your administrator login.</span>
             </div>
           )}
-          <button
-            type="button"
-            disabled={busy}
-            onClick={handleGoogle}
-            className="mt-6 flex w-full items-center justify-center gap-2 rounded-lg bg-[#0B1F3A] py-3 text-sm font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
-          >
-            <Lock className="h-4 w-4" />
-            {busy ? 'Verifying...' : 'Owner Sign In with Google'}
-          </button>
+
+          {adminDisplayedError && (
+            <div className="mt-4 rounded-lg border border-red-200 bg-red-50 p-3 text-xs font-semibold text-red-800">
+              {adminDisplayedError}
+            </div>
+          )}
+
+          <form onSubmit={handleAdminSubmit} className="mt-5 space-y-4">
+            <div>
+              <label
+                htmlFor="admin-email"
+                className="block text-xs font-bold text-[#475569] mb-1"
+              >
+                Administrator Email <span className="text-red-600">*</span>
+              </label>
+              <input
+                id="admin-email"
+                type="email"
+                required
+                autoComplete="email"
+                value={email}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  if (formError) setFormError('');
+                }}
+                placeholder={ADMIN_EMAIL}
+                className="w-full rounded-xl border border-[#CBD5E1] px-3.5 py-3 text-sm focus:border-[#0B1F3A] focus:outline-none focus:ring-2 focus:ring-[#0B1F3A]/10"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="admin-password"
+                className="block text-xs font-bold text-[#475569] mb-1"
+              >
+                Password <span className="text-red-600">*</span>
+              </label>
+              <div className="relative">
+                <input
+                  id="admin-password"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (formError) setFormError('');
+                  }}
+                  placeholder="Enter your password"
+                  className="w-full rounded-xl border border-[#CBD5E1] py-3 pl-3.5 pr-11 text-sm focus:border-[#0B1F3A] focus:outline-none focus:ring-2 focus:ring-[#0B1F3A]/10"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  className="absolute inset-y-0 right-0 flex items-center px-3 text-[#64748B] hover:text-[#0B1F3A]"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                >
+                  {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={busy}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#0B1F3A] py-3 text-sm font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
+            >
+              <Lock className="h-4 w-4" />
+              {busy ? 'Verifying...' : 'Sign In to Admin Dashboard'}
+            </button>
+          </form>
+
           <div className="mt-5 grid grid-cols-2 gap-2">
             <button
               type="button"
-              onClick={() => onNavigate('login')}
+              onClick={() => {
+                setFormError('');
+                onNavigate('login');
+              }}
               className="rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] py-2.5 text-xs font-semibold text-[#0B1F3A] hover:bg-[#EEF2F7]"
             >
               Student Login
             </button>
             <button
               type="button"
-              onClick={() => onNavigate('home')}
+              onClick={() => {
+                setFormError('');
+                onNavigate('home');
+              }}
               className="rounded-lg border border-[#CBD5E1] bg-white py-2.5 text-xs font-semibold text-[#475569] hover:bg-[#F8FAFC] hover:text-[#0B1F3A]"
             >
               Back to Home

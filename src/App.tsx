@@ -37,6 +37,7 @@ import {
   isEntitlementActive,
 } from './utils/topicEdgeLogic';
 import {
+  ADMIN_EMAIL,
   adminDeleteCloudPayment,
   adminDeleteStudyGroup,
   adminGrantManualEntitlementCloud,
@@ -730,8 +731,9 @@ export default function App() {
         setAuthError(sbRes.error || 'Invalid email/phone or password.');
         return;
       }
-      setUser(sbRes.user);
-      setIsAdmin(sbRes.user.role === 'admin' && isBootstrappedAdminEmail(sbRes.user.email));
+      const isOwner = sbRes.user.email.toLowerCase() === ADMIN_EMAIL.toLowerCase();
+      setUser(isOwner ? { ...sbRes.user, role: 'admin' } : { ...sbRes.user, role: 'student' });
+      setIsAdmin(isOwner);
       setNeedsEmailVerify(false);
       setIsCloudSignedIn(false);
       showSyncToast(`Welcome back, ${sbRes.user.fullName}!`);
@@ -753,6 +755,55 @@ export default function App() {
     } catch (err) {
       setAuthError(formatFirebaseAuthError(err));
     }
+  };
+
+  const handleAdminLogin = async (data: { email: string; password: string }) => {
+    setAuthError(null);
+    setAuthSuccess(null);
+    const cleanedEmail = data.email.trim().toLowerCase();
+
+    // Strict owner-only gate: reject every non-administrator email immediately
+    if (cleanedEmail !== ADMIN_EMAIL.toLowerCase()) {
+      setAuthError('Access Denied: Reserved for platform administrator only.');
+      return;
+    }
+
+    if (!isSupabaseConfigured) {
+      setAuthError(
+        'Supabase is not connected yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in your environment variables and redeploy.'
+      );
+      return;
+    }
+
+    const sbRes = await supabaseLoginUser({
+      identifier: cleanedEmail,
+      password: data.password,
+    });
+
+    if (!sbRes.ok || !sbRes.user) {
+      const errMsg = String(sbRes.error || '');
+      if (errMsg.toLowerCase().includes('no account found')) {
+        setAuthError(
+          `No account found for ${ADMIN_EMAIL} yet. First create your account on the Sign-Up page using ${ADMIN_EMAIL} and your chosen password, then log in here.`
+        );
+      } else {
+        setAuthError(errMsg || 'Incorrect administrator email or password.');
+      }
+      return;
+    }
+
+    if (sbRes.user.email.toLowerCase() !== ADMIN_EMAIL.toLowerCase()) {
+      setAuthError('Access Denied: Reserved for platform administrator only.');
+      return;
+    }
+
+    setUser({ ...sbRes.user, role: 'admin' });
+    setIsAdmin(true);
+    setIsCloudSignedIn(false);
+    setNeedsEmailVerify(false);
+    setAdminPinToken(null);
+    showSyncToast('Signed in as Platform Administrator.');
+    navigate('admin');
   };
 
   const handleSignOut = async () => {
@@ -1408,9 +1459,10 @@ export default function App() {
             referralCode={page === 'register' ? pendingRefCode || undefined : undefined}
             errorMsg={authError}
             successMsg={page === 'login' ? authSuccess : null}
-            onGoogleSignIn={() => handleGoogleSignIn(page === 'admin-login')}
+            onGoogleSignIn={() => handleGoogleSignIn(false)}
             onEmailRegister={handleEmailRegister}
             onEmailLogin={handleEmailLogin}
+            onAdminLogin={handleAdminLogin}
             onNavigate={navigate}
           />
         )}
@@ -1437,16 +1489,17 @@ export default function App() {
         )}
 
         {page === 'admin' &&
-          (!isAdmin ? (
+          (!isAdmin || !user || user.email.toLowerCase() !== ADMIN_EMAIL.toLowerCase() ? (
             <AuthPage
               mode="admin-login"
               errorMsg={authError || undefined}
-              onGoogleSignIn={() => handleGoogleSignIn(true)}
+              onGoogleSignIn={() => handleGoogleSignIn(false)}
               onEmailRegister={handleEmailRegister}
               onEmailLogin={handleEmailLogin}
+              onAdminLogin={handleAdminLogin}
               onNavigate={navigate}
             />
-          ) : !adminPinToken ? (
+          ) : isCloudSignedIn && !adminPinToken ? (
             <AdminPinGate
               onUnlocked={(token, src) => {
                 setAdminPinToken(token);
@@ -1457,8 +1510,8 @@ export default function App() {
             />
           ) : (
             <AdminDashboard
-              actorEmail={user?.email || 'admin'}
-              adminPinToken={adminPinToken}
+              actorEmail={user?.email || ADMIN_EMAIL}
+              adminPinToken={adminPinToken || undefined}
               adminPinSource={adminPinSource}
               onPinTokenUpdated={(nextToken) => setAdminPinToken(nextToken)}
               onLockConsole={() => setAdminPinToken(null)}
