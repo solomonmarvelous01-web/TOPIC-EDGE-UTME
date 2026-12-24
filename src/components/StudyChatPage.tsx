@@ -113,7 +113,7 @@ const SUBJECT_LABELS: Record<StudyGroupSubject, string> = {
   mathematics: 'Mathematics',
 };
 
-const MAX_VOICE_NOTE_SECONDS = 45;
+const MAX_VOICE_NOTE_SECONDS = 90;
 const MAX_LISTENERS = 200;
 
 function StarIcons({ count, className = 'h-2.5 w-2.5' }: { count: number; className?: string }) {
@@ -619,7 +619,9 @@ export function StudyChatPage({
   );
 
   const isHostOfActive = Boolean(
-    activeGroup && user && (isAdmin || activeGroup.creatorUid === user.uid)
+    activeGroup &&
+      user &&
+      (isAdmin || activeGroup.creatorUid === user.uid || activeGroup.liveHostUid === user.uid)
   );
   const myMemberRecord = useMemo(
     () => (user ? members.find((m) => m.uid === user.uid) || null : null),
@@ -1180,8 +1182,12 @@ export function StudyChatPage({
   };
 
   const startVoiceNoteRecording = async () => {
-    if (!user || !isCloudSignedIn) {
+    if (!user) {
       onRequireLogin();
+      return;
+    }
+    if (!isCloudSignedIn) {
+      setMicError('Please verify your Gmail address (check your inbox link) to send voice notes inside group chat.');
       return;
     }
     if (startingRec) {
@@ -1211,7 +1217,7 @@ export function StudyChatPage({
       setRecordedAudioUrl(null);
       setRecSeconds(0);
 
-      const rec = createSafeMediaRecorder(stream, isAdmin ? 32000 : 20000);
+      const rec = createSafeMediaRecorder(stream, isAdmin ? 24000 : 16000);
       mediaRecRef.current = rec;
 
       const startedAt = Date.now();
@@ -1240,7 +1246,7 @@ export function StudyChatPage({
           // Owner can record slightly longer when converting to Nigerian male AI voice (saved on server disk)
           const maxDataUrlLen = isAdmin ? 6_000_000 : 440000;
           if (url.length > maxDataUrlLen) {
-            setMicError('Voice note is too long. Please keep it under 30 seconds.');
+            setMicError('Voice note is too long. Please keep it under 1 minute 30 seconds.');
             setRecordedAudioUrl(null);
           } else {
             setRecordedAudioUrl(url);
@@ -1395,7 +1401,7 @@ export function StudyChatPage({
         'err',
         isAdmin
           ? 'This recording is long — tap "Nigerian AI Voice" to convert it cleanly before sending.'
-          : 'Voice note is too long. Please keep it under 30 seconds.'
+          : 'Voice note is too long. Please keep it under 1 minute 30 seconds.'
       );
       return;
     }
@@ -1525,8 +1531,12 @@ export function StudyChatPage({
 
   const handleSubmitGroupRequest = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !isCloudSignedIn) {
+    if (!user) {
       onRequireLogin();
+      return;
+    }
+    if (!isCloudSignedIn) {
+      showNotice('err', 'Please verify your Gmail link (check your inbox) before submitting a new group request.');
       return;
     }
     const planned = Number(createForm.plannedMembers);
@@ -1735,7 +1745,7 @@ export function StudyChatPage({
                 {inVoiceRole ? 'Open Live Room' : `Join Voice Live (${liveCountShown}/${MAX_LISTENERS})`}
               </button>
             )}
-            {!user || !isCloudSignedIn ? (
+            {!user ? (
               <button
                 type="button"
                 onClick={onRequireLogin}
@@ -1743,6 +1753,10 @@ export function StudyChatPage({
               >
                 Sign In to Chat
               </button>
+            ) : !isCloudSignedIn ? (
+              <span className="inline-flex items-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] font-bold text-emerald-900">
+                <CheckCircle2 className="h-3.5 w-3.5" /> Signed in as {user.fullName.split(' ')[0]}
+              </span>
             ) : isApprovedMemberOfActive ? (
               !isHostOfActive && (
                 <button
@@ -2057,7 +2071,7 @@ export function StudyChatPage({
 
           {/* Composer */}
           <div className="border-t border-[#E2E8F0] bg-white p-3 space-y-2">
-            {!user || !isCloudSignedIn ? (
+            {!user ? (
               <div className="flex items-center justify-between gap-2 text-xs text-[#475569]">
                 <span>Sign in with your verified account to send messages &amp; voice notes.</span>
                 <button
@@ -2067,6 +2081,10 @@ export function StudyChatPage({
                 >
                   Sign In
                 </button>
+              </div>
+            ) : !isCloudSignedIn ? (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+                You are signed in as <strong>{user.fullName}</strong>. Live sessions &amp; competitions work directly here; to send chat messages and voice notes inside this room, open your Gmail verification link and sign in with your verified email.
               </div>
             ) : isRemovedFromActive ? (
               <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-900 flex items-center gap-2">
@@ -2986,20 +3004,67 @@ export function StudyChatPage({
             lessons hosted by verified creators (up to 200 listeners per room).
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            if (!user || !isCloudSignedIn) {
-              onRequireLogin();
-              return;
-            }
-            setShowCreateModal(true);
-          }}
-          className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#0B1F3A] px-4 py-3 text-xs font-bold text-[#FDE047] hover:bg-[#132E54]"
-        >
-          <Plus className="h-4 w-4" />
-          Request New Group
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {isAdmin && user && (
+            <button
+              type="button"
+              onClick={() => {
+                const target =
+                  groups.find((g) => g.id === OFFICIAL_GROUP_ID) ||
+                  groups.find((g) => g.creatorUid === user.uid || g.isOfficial) ||
+                  {
+                    id: OFFICIAL_GROUP_ID,
+                    name: OFFICIAL_BRAND_NAME,
+                    subject: 'all' as StudyGroupSubject,
+                    description: 'Official TopicEdge UTME Live Voice Broadcast',
+                    reason: 'Official owner live voice lesson',
+                    plannedMembers: 200,
+                    creatorUid: user.uid,
+                    creatorName: OFFICIAL_BRAND_NAME,
+                    creatorPhotoUrl: user.photoUrl,
+                    status: 'approved' as const,
+                    isOfficial: true,
+                    isLive: false,
+                    liveTitle: '',
+                    liveHostUid: user.uid,
+                    liveHostName: OFFICIAL_BRAND_NAME,
+                    maxListeners: 200,
+                    createdAt: Date.now(),
+                    updatedAt: Date.now(),
+                  };
+                if (!rawGroups.some((g) => g.id === target.id) && !groups.some((g) => g.id === target.id)) {
+                  setRawGroups((prev) => [target, ...prev]);
+                }
+                setActiveGroupId(target.id);
+                setGoLiveError('');
+                setGoLiveTitle('Live JAMB Revision Lesson');
+                setShowGoLiveTitleModal(true);
+              }}
+              className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-red-600 px-4 py-3 text-xs font-bold text-white shadow-sm hover:bg-red-700"
+            >
+              <Radio className="h-4 w-4" />
+              Go Live Now
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              if (!user) {
+                onRequireLogin();
+                return;
+              }
+              if (!isCloudSignedIn) {
+                showNotice('err', 'Please verify your Gmail address (check your inbox link) before requesting a new group.');
+                return;
+              }
+              setShowCreateModal(true);
+            }}
+            className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#0B1F3A] px-4 py-3 text-xs font-bold text-[#FDE047] hover:bg-[#132E54]"
+          >
+            <Plus className="h-4 w-4" />
+            Request New Group
+          </button>
+        </div>
       </div>
 
       {notice && (
@@ -3215,25 +3280,42 @@ export function StudyChatPage({
                 )}
               </div>
 
-              <button
-                type="button"
-                onClick={() => setActiveGroupId(g.id)}
-                className={`mt-4 w-full rounded-xl py-2.5 text-xs font-bold transition ${
-                  g.isLive
-                    ? 'bg-red-600 text-white hover:bg-red-700'
+              <div className="mt-4 flex flex-col gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveGroupId(g.id)}
+                  className={`w-full rounded-xl py-2.5 text-xs font-bold transition ${
+                    g.isLive
+                      ? 'bg-red-600 text-white hover:bg-red-700'
+                      : isCompCard
+                      ? 'bg-amber-400 text-[#0B1F3A] hover:bg-amber-300'
+                      : 'bg-[#0B1F3A] text-[#FDE047] hover:bg-[#132E54]'
+                  }`}
+                >
+                  {g.isLive
+                    ? 'Join Live Voice Lesson'
                     : isCompCard
-                    ? 'bg-amber-400 text-[#0B1F3A] hover:bg-amber-300'
-                    : 'bg-[#0B1F3A] text-[#FDE047] hover:bg-[#132E54]'
-                }`}
-              >
-                {g.isLive
-                  ? 'Join Live Voice Lesson'
-                  : isCompCard
-                  ? 'Enter Weekly Competition'
-                  : announceOnly
-                  ? 'Open Official Updates'
-                  : 'Open Group Chat'}
-              </button>
+                    ? 'Enter Weekly Competition'
+                    : announceOnly
+                    ? 'Open Official Updates'
+                    : 'Open Group Chat'}
+                </button>
+                {!g.isLive && user && (isAdmin || g.creatorUid === user.uid) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveGroupId(g.id);
+                      setGoLiveError('');
+                      setGoLiveTitle(`${SUBJECT_LABELS[g.subject]} Revision Lesson`);
+                      setShowGoLiveTitleModal(true);
+                    }}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-red-600 py-2 text-xs font-bold text-white transition hover:bg-red-700"
+                  >
+                    <Radio className="h-3.5 w-3.5" />
+                    Go Live (Voice)
+                  </button>
+                )}
+              </div>
             </div>
             );
           })}

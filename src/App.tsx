@@ -757,7 +757,9 @@ export default function App() {
         }
         setPendingRefCode('');
       }
-      setAuthSuccess('Account created! Please log in with your email/phone and password.');
+      setAuthSuccess(
+        'Account created! Please check your Gmail inbox (and Spam folder) if you received a verification link, then log in with your email/phone and password.'
+      );
       setPage('login');
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
@@ -789,7 +791,9 @@ export default function App() {
       setIsAdmin(false);
       setIsCloudSignedIn(false);
       setNeedsEmailVerify(false);
-      setAuthSuccess('Account created! Please log in with your email/phone and password.');
+      setAuthSuccess(
+        'Account created! Please open your Gmail inbox (and Spam folder) and click the verification link before signing in.'
+      );
       setPage('login');
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (err) {
@@ -2071,6 +2075,40 @@ export default function App() {
                       }
                     });
                 }
+              }}
+              onSyncAllQuestions={async () => {
+                if (questions.length === 0) {
+                  const msg = 'No questions loaded to sync yet.';
+                  showSyncToast(msg);
+                  return { ok: false, message: msg };
+                }
+                if (isSupabaseConfigured) {
+                  showSyncToast(`Syncing ${questions.length.toLocaleString()} questions live to cloud...`);
+                  const res = await supabaseUpsertQuestionsBatch(questions);
+                  if (res.ok) {
+                    const msg = `Synced all ${res.count.toLocaleString()} questions live to Supabase — visible on every student device!`;
+                    showSyncToast(msg);
+                    return { ok: true, message: msg };
+                  }
+                  const errMsg = `Cloud sync failed: ${res.error || 'Check Supabase questions table.'}`;
+                  showSyncToast(errMsg);
+                  return { ok: false, message: errMsg };
+                }
+                if (isCloudSignedIn && isAdmin) {
+                  try {
+                    await batchSaveCloudQuestions(questions);
+                    const msg = `Synced ${questions.length.toLocaleString()} questions online to Firebase.`;
+                    showSyncToast(msg);
+                    return { ok: true, message: msg };
+                  } catch {
+                    const errMsg = 'Could not sync all questions online. Check connection and retry.';
+                    showSyncToast(errMsg);
+                    return { ok: false, message: errMsg };
+                  }
+                }
+                const msg = 'Connect Supabase in Secrets to sync questions across AI Studio and your live website.';
+                showSyncToast(msg);
+                return { ok: false, message: msg };
               }}
               onUpsertTopic={(t) =>
                 setTopics((prev) => [t, ...prev.filter((x) => x.id !== t.id)])

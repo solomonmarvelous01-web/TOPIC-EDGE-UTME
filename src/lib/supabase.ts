@@ -505,14 +505,28 @@ function rowToQuestion(row: SupabaseQuestionRow): Question {
 export async function supabaseFetchAllQuestions(): Promise<Question[]> {
   if (!supabase) return [];
   try {
-    const { data, error } = await supabase
-      .from('questions')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(2000);
-    if (error || !Array.isArray(data)) return [];
-    return (data as SupabaseQuestionRow[]).map(rowToQuestion);
-  } catch {
+    const pageSize = 1000;
+    const maxPages = 10; // up to 10,000 total questions
+    const collected: SupabaseQuestionRow[] = [];
+    for (let page = 0; page < maxPages; page += 1) {
+      const from = page * pageSize;
+      const to = from + pageSize - 1;
+      const { data, error } = await supabase
+        .from('questions')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .range(from, to);
+      if (error) {
+        console.warn('Supabase questions fetch warning:', error.message);
+        break;
+      }
+      if (!Array.isArray(data) || data.length === 0) break;
+      collected.push(...(data as SupabaseQuestionRow[]));
+      if (data.length < pageSize) break;
+    }
+    return collected.map(rowToQuestion);
+  } catch (err) {
+    console.warn('Supabase questions fetch error:', err);
     return [];
   }
 }

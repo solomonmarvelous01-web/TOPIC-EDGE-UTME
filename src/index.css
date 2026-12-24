@@ -2,9 +2,9 @@
 @import "katex/dist/katex.min.css";
 
 @theme {
-  --font-display: "Outfit", ui-sans-serif, system-ui, sans-serif;
-  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-display: "Plus Jakarta Sans", "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Inter", ui-sans-serif, system-ui, sans-serif;
   --color-navy: #0B1F3A;
   --color-navy-light: #15315A;
   --color-gold: #D4A017;
@@ -17,6 +17,7 @@
 :root {
   color-scheme: light;
   font-family: var(--font-sans);
+  font-feature-settings: "zero" 0;
 }
 
 html,
@@ -29,6 +30,7 @@ body,
   color: #0B1F3A;
   overflow-x: hidden;
   overflow-y: auto;
+  font-feature-settings: "zero" 0;
 }
 
 .font-display {
@@ -36,8 +38,9 @@ body,
 }
 
 .font-mono-tabular {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums lining-nums;
+  font-feature-settings: "zero" 0;
 }
 
 .katex {

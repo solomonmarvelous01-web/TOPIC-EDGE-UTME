@@ -177,7 +177,7 @@ export function HomePage({
                         onClick={item.action}
                         className="group flex w-full items-center gap-3 rounded-xl border border-[#E2E8F0] bg-[#F6F8FB] p-3 text-left transition hover:border-[#0B1F3A] hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#D4A017]"
                       >
-                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[#0B1F3A] font-mono text-xs font-bold text-[#FDE047]">
+                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[#0B1F3A] text-xs font-bold tabular-nums text-[#FDE047]">
                           {item.step}
                         </span>
                         <div className="min-w-0 flex-1">
@@ -191,11 +191,11 @@ export function HomePage({
                 </ol>
 
                 <div className="mt-5 rounded-xl bg-[#EEF2F7] px-4 py-3 text-xs text-[#334155]">
-                  <div className="font-bold text-[#0B1F3A]">Live Question Bank Transparency</div>
-                  <div className="mt-1 flex items-center justify-between font-mono tabular-nums">
-                    <span>Verified Past: {totalVerified}</span>
-                    <span>Sample Demo: {totalDemo}</span>
-                    <span>Target: 10,000</span>
+                  <div className="font-bold text-[#0B1F3A] tracking-tight">Live Question Bank Transparency</div>
+                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 font-medium tabular-nums text-[#1E293B]">
+                    <span>Verified Past: <strong className="font-bold text-[#0B1F3A]">{totalVerified.toLocaleString()}</strong></span>
+                    <span>Sample Demo: <strong className="font-bold text-[#0B1F3A]">{totalDemo.toLocaleString()}</strong></span>
+                    <span>Target: <strong className="font-bold text-[#0B1F3A]">10,000</strong></span>
                   </div>
                 </div>
               </div>
@@ -272,10 +272,10 @@ export function HomePage({
                 </p>
 
                 <div className="mt-5 rounded-xl bg-[#F6F8FB] p-3 text-xs space-y-1.5 border border-[#E2E8F0]">
-                  <div className="flex items-center justify-between font-mono tabular-nums">
+                  <div className="flex items-center justify-between font-medium tabular-nums">
                     <span className="text-[#475569]">Verified Past Questions</span>
-                    <span className="font-bold text-[#0B1F3A]">
-                      {stats.verifiedPastCount} / {subject.targetQuestions.toLocaleString()}
+                    <span className="font-bold text-[#0B1F3A] tracking-tight">
+                      {stats.verifiedPastCount.toLocaleString()} / {subject.targetQuestions.toLocaleString()}
                     </span>
                   </div>
                   <div className="h-1.5 w-full rounded-full bg-[#E2E8F0] overflow-hidden">
@@ -353,7 +353,7 @@ export function HomePage({
                 transfer via Union Bank, upload your screenshot, and our administrator unlocks all
                 4 subjects live after verification.
               </p>
-              <div className="mt-4 rounded-xl border border-white/15 bg-white/5 p-3 text-xs font-mono space-y-1 text-[#E2E8F0]">
+              <div className="mt-4 rounded-xl border border-white/15 bg-white/5 p-3 text-xs font-medium tabular-nums space-y-1 text-[#E2E8F0]">
                 <div>Bank: {BANK_DETAILS.bankName}</div>
                 <div>Account: {BANK_DETAILS.accountNumber}</div>
                 <div className="truncate">Name: {BANK_DETAILS.accountName}</div>

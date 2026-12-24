@@ -29,6 +29,7 @@ import type {
   UserProfile,
 } from '../types';
 import { auth } from '../lib/firebase';
+import { soundEngine } from '../lib/audio';
 import {
   markCompetitionPrizePaid,
   saveCompetitionRound,
@@ -97,51 +98,107 @@ export function WinnerVoicePlayer({
   voiceUrl,
   durationSec,
   transcript,
+  winnerName,
 }: {
-  voiceUrl: string;
+  voiceUrl?: string;
   durationSec?: number;
   transcript?: string;
+  winnerName?: string;
 }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [playing, setPlaying] = useState(false);
   const [showTranscript, setShowTranscript] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [audioFailed, setAudioFailed] = useState(false);
 
-  const togglePlay = async () => {
-    const el = audioRef.current;
-    if (!el) return;
-    if (playing) {
-      el.pause();
+  const fallbackText =
+    transcript ||
+    `Congratulations${winnerName ? `, ${winnerName}` : ''}! You are the TopicEdge UTME Weekly Champion! Well done and keep studying hard for JAMB success!`;
+
+  useEffect(() => {
+    return () => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
+
+  const playSpokenFallback = () => {
+    soundEngine.playCash();
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
       setPlaying(false);
+      setProgress(100);
       return;
     }
     try {
-      await el.play();
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(fallbackText);
+      utter.rate = 0.96;
+      utter.pitch = 1.0;
+      utter.lang = 'en-NG';
+      utter.onstart = () => {
+        setPlaying(true);
+        setProgress(25);
+      };
+      utter.onboundary = () => setProgress((p) => Math.min(92, p + 8));
+      utter.onend = () => {
+        setPlaying(false);
+        setProgress(100);
+      };
+      utter.onerror = () => {
+        setPlaying(false);
+      };
+      window.speechSynthesis.speak(utter);
       setPlaying(true);
     } catch {
       setPlaying(false);
     }
   };
 
+  const togglePlay = async () => {
+    if (playing) {
+      if (audioRef.current) audioRef.current.pause();
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+      setPlaying(false);
+      return;
+    }
+    if (voiceUrl && !audioFailed && audioRef.current) {
+      try {
+        soundEngine.playVipChord();
+        await audioRef.current.play();
+        setPlaying(true);
+        return;
+      } catch {
+        setAudioFailed(true);
+      }
+    }
+    playSpokenFallback();
+  };
+
   return (
     <div className="mt-3 rounded-xl border border-amber-300/60 bg-white/95 p-3 shadow-sm">
-      <audio
-        ref={audioRef}
-        src={voiceUrl}
-        preload="metadata"
-        onTimeUpdate={(e) => {
-          const el = e.currentTarget;
-          if (el.duration && Number.isFinite(el.duration)) {
-            setProgress(Math.min(100, Math.round((el.currentTime / el.duration) * 100)));
-          }
-        }}
-        onEnded={() => {
-          setPlaying(false);
-          setProgress(100);
-        }}
-        onPause={() => setPlaying(false)}
-        onPlay={() => setPlaying(true)}
-      />
+      {voiceUrl && !audioFailed && (
+        <audio
+          ref={audioRef}
+          src={voiceUrl}
+          preload="metadata"
+          onError={() => setAudioFailed(true)}
+          onTimeUpdate={(e) => {
+            const el = e.currentTarget;
+            if (el.duration && Number.isFinite(el.duration)) {
+              setProgress(Math.min(100, Math.round((el.currentTime / el.duration) * 100)));
+            }
+          }}
+          onEnded={() => {
+            setPlaying(false);
+            setProgress(100);
+          }}
+          onPause={() => setPlaying(false)}
+          onPlay={() => setPlaying(true)}
+        />
+      )}
       <div className="flex items-center gap-3">
         <button
           type="button"
@@ -158,7 +215,7 @@ export function WinnerVoicePlayer({
               Champion Congratulatory Voice Note
             </span>
             <span className="shrink-0 text-[11px] font-medium text-slate-500">
-              {durationSec ? formatMmSs(durationSec) : 'Audio'}
+              {durationSec ? formatMmSs(durationSec) : 'Play Voice'}
             </span>
           </div>
           <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-amber-100">
@@ -169,22 +226,20 @@ export function WinnerVoicePlayer({
           </div>
         </div>
       </div>
-      {transcript && (
-        <div className="mt-2">
-          <button
-            type="button"
-            onClick={() => setShowTranscript((v) => !v)}
-            className="text-[11px] font-semibold text-amber-700 underline-offset-2 hover:underline"
-          >
-            {showTranscript ? 'Hide message text' : 'Read message text'}
-          </button>
-          {showTranscript && (
-            <p className="mt-1.5 rounded-lg bg-amber-50 p-2.5 text-xs leading-relaxed text-slate-700">
-              “{transcript}”
-            </p>
-          )}
-        </div>
-      )}
+      <div className="mt-2">
+        <button
+          type="button"
+          onClick={() => setShowTranscript((v) => !v)}
+          className="text-[11px] font-semibold text-amber-700 underline-offset-2 hover:underline"
+        >
+          {showTranscript ? 'Hide message text' : 'Read message text'}
+        </button>
+        {showTranscript && (
+          <p className="mt-1.5 rounded-lg bg-amber-50 p-2.5 text-xs leading-relaxed text-slate-700">
+            “{fallbackText}”
+          </p>
+        )}
+      </div>
     </div>
   );
 }
@@ -627,36 +682,41 @@ export function CompetitionPanel({
     setAdminError('');
     setAdminStatusMsg(`Synthesizing Nigerian male AI congratulatory voice note for ${leader.studentName}...`);
     try {
-      const idToken = await auth.currentUser?.getIdToken();
-      if (!idToken) throw new Error('Please sign in again as the TopicEdge UTME owner.');
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
 
       let voiceUrl: string | undefined;
-      let voiceTranscript: string | undefined;
+      let voiceTranscript: string | undefined =
+        `Congratulations, ${leader.studentName}! You finished #1 in the TopicEdge UTME ${targetRound.weekLabel} Saturday Competition with ${leader.scoreOver400} over 400! Keep working hard for your JAMB UTME victory!`;
       let voiceDurationSec: number | undefined;
 
-      const voiceRes = await fetch('/api/competition/winner-voice', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          winnerName: leader.studentName,
-          weekLabel: targetRound.weekLabel,
-        }),
-      });
-      const voiceData = (await voiceRes.json()) as {
-        voiceUrl?: string;
-        voiceTranscript?: string;
-        voiceDurationSec?: number;
-        error?: string;
-      };
-      if (voiceRes.ok && voiceData.voiceUrl) {
-        voiceUrl = voiceData.voiceUrl;
-        voiceTranscript = voiceData.voiceTranscript;
-        voiceDurationSec = voiceData.voiceDurationSec;
-      } else {
-        setAdminError(voiceData.error || 'Voice note could not be generated right now; winner card saved without audio.');
+      if (idToken) {
+        try {
+          const voiceRes = await fetch('/api/competition/winner-voice', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({
+              winnerName: leader.studentName,
+              weekLabel: targetRound.weekLabel,
+            }),
+          });
+          if (voiceRes.ok) {
+            const voiceData = (await voiceRes.json()) as {
+              voiceUrl?: string;
+              voiceTranscript?: string;
+              voiceDurationSec?: number;
+            };
+            if (voiceData.voiceUrl) {
+              voiceUrl = voiceData.voiceUrl;
+              voiceTranscript = voiceData.voiceTranscript || voiceTranscript;
+              voiceDurationSec = voiceData.voiceDurationSec;
+            }
+          }
+        } catch {
+          // Graceful fallback: crown winner with spoken browser congratulatory voice note
+        }
       }
 
       const winner: CompetitionWinner = {
@@ -1047,13 +1107,12 @@ export function CompetitionPanel({
             </div>
           </div>
 
-          {spotlightWinner.voiceUrl && (
-            <WinnerVoicePlayer
-              voiceUrl={spotlightWinner.voiceUrl}
-              durationSec={spotlightWinner.voiceDurationSec}
-              transcript={spotlightWinner.voiceTranscript}
-            />
-          )}
+          <WinnerVoicePlayer
+            voiceUrl={spotlightWinner.voiceUrl}
+            durationSec={spotlightWinner.voiceDurationSec}
+            transcript={spotlightWinner.voiceTranscript}
+            winnerName={spotlightWinner.name}
+          />
 
           {isAdmin && (
             <div className="mt-3 flex flex-wrap gap-2">

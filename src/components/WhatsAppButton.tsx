@@ -26,11 +26,11 @@ export function WhatsAppButton({
         href={url}
         target="_blank"
         rel="noopener noreferrer"
+        title="WhatsApp Support"
         aria-label={`Contact TopicEdge WhatsApp support on ${BANK_DETAILS.whatsappDisplay}`}
-        className="fixed bottom-5 right-5 z-40 inline-flex items-center gap-2 rounded-full bg-[#15803D] px-4 py-3 text-sm font-semibold text-white shadow-lg transition hover:bg-[#166534] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#15803D]"
+        className="fixed bottom-4 right-4 z-40 flex h-11 w-11 items-center justify-center rounded-full bg-[#15803D] text-white shadow-md transition hover:scale-105 hover:bg-[#166534] active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#15803D]"
       >
-        <MessageCircle className="h-4 w-4 shrink-0" />
-        <span className="hidden sm:inline">WhatsApp Support</span>
+        <MessageCircle className="h-5 w-5 shrink-0" />
       </a>
     );
   }

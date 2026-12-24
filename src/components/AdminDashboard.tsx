@@ -132,6 +132,7 @@ interface AdminDashboardProps {
   onApproveQuestionsBatch?: (ids: string[]) => void;
   onUpdateQuestionsBatch?: (updated: Question[]) => void;
   onBulkImport: (questions: Question[]) => void;
+  onSyncAllQuestions?: () => Promise<{ ok: boolean; message: string }>;
   onUpsertTopic: (t: Topic) => void;
   onUpdateSubject: (s: SubjectMeta) => void;
   onUpdateSettings: (next: PlatformSettings) => void;
@@ -173,6 +174,7 @@ export function AdminDashboard({
   onApproveQuestionsBatch,
   onUpdateQuestionsBatch,
   onBulkImport,
+  onSyncAllQuestions,
   onUpsertTopic,
   onUpdateSubject,
   onUpdateSettings,
@@ -1242,6 +1244,18 @@ export function AdminDashboard({
                 title="Re-lock the Admin Console with your 4-digit PIN"
               >
                 <Lock className="h-3 w-3" /> Lock Console
+              </button>
+            )}
+            {onSyncAllQuestions && (
+              <button
+                type="button"
+                onClick={async () => {
+                  await onSyncAllQuestions();
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-bold text-emerald-900 hover:bg-emerald-100"
+                title="Push all loaded questions live to every student device"
+              >
+                <CheckCircle2 className="h-3 w-3" /> Sync All Questions ({questions.length})
               </button>
             )}
           </div>
