@@ -15,13 +15,20 @@ export default defineConfig(({mode}) => {
     return '';
   };
 
-  // Never hardcode secrets; expose only the public Supabase URL & anon/publishable key from env at build time
+  // Never hardcode secrets; expose only the public Supabase URL & anon/publishable key from env at build time.
+  // Supports simple no-underscore names (SUPABASEURL / SUPABASEKEY) as well as standard prefixed names.
   const supabaseUrl = pickEnv(
+    'SUPABASEURL',
+    'VITESUPABASEURL',
     'VITE_SUPABASE_URL',
     'NEXT_PUBLIC_SUPABASE_URL',
     'SUPABASE_URL'
   );
   const supabaseAnonKey = pickEnv(
+    'SUPABASEKEY',
+    'SUPABASEANONKEY',
+    'VITESUPABASEANONKEY',
+    'VITESUPABASEKEY',
     'VITE_SUPABASE_ANON_KEY',
     'VITE_SUPABASE_PUBLISHABLE_KEY',
     'NEXT_PUBLIC_SUPABASE_ANON_KEY',

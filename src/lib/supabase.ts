@@ -48,9 +48,9 @@ export const isSupabaseConfigured = Boolean(
 
 export function getSupabaseConfigError(): string {
   const missing: string[] = [];
-  if (!rawUrl) missing.push('VITE_SUPABASE_URL');
-  else if (!/^https?:\/\//i.test(rawUrl)) missing.push('VITE_SUPABASE_URL (must start with https://)');
-  if (!cleanAnonKey) missing.push('VITE_SUPABASE_ANON_KEY');
+  if (!rawUrl) missing.push('SUPABASEURL');
+  else if (!/^https?:\/\//i.test(rawUrl)) missing.push('SUPABASEURL (must start with https://)');
+  if (!cleanAnonKey) missing.push('SUPABASEKEY');
   if (missing.length === 0) return '';
   return `Supabase is not connected yet. Missing: ${missing.join(' and ')}. Add them in Vercel → Settings → Environment Variables (Production), then Redeploy with Build Cache cleared.`;
 }

@@ -747,7 +747,7 @@ export default function App() {
 
     if (!identifier.includes('@')) {
       setAuthError(
-        'Phone-number login activates as soon as VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY are added. Please log in with your email address for now.'
+        'Phone-number login activates as soon as SUPABASEURL and SUPABASEKEY are added. Please log in with your email address for now.'
       );
       return;
     }
