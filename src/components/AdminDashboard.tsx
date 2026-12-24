@@ -125,6 +125,7 @@ interface AdminDashboardProps {
   ) => Promise<{ ok: boolean; error?: string }>;
   onCreateOfficialGroup?: () => Promise<{ ok: boolean; id?: string; error?: string }>;
   onCreateCompetitionGroup?: () => Promise<{ ok: boolean; id?: string; error?: string }>;
+  onCreateInteractionGroup?: () => Promise<{ ok: boolean; id?: string; error?: string }>;
   onToggleGroupPostMode?: (
     groupId: string,
     postMode: 'announcements' | 'open'
@@ -173,6 +174,7 @@ export function AdminDashboard({
   onDeleteStudyGroup,
   onCreateOfficialGroup,
   onCreateCompetitionGroup,
+  onCreateInteractionGroup,
   onToggleGroupPostMode,
   onOpenStudyGroup,
   onUpsertQuestion,
@@ -4028,6 +4030,9 @@ export function AdminDashboard({
         const competitionGroup = studyGroups.find(
           (g) => g.id === 'official-topicedge-competition'
         );
+        const interactionGroup = studyGroups.find(
+          (g) => g.id === 'official-topicedge-interaction'
+        );
 
         return (
           <div className="mt-6 space-y-5">
@@ -4176,6 +4181,55 @@ export function AdminDashboard({
                     className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2.5 text-xs font-extrabold text-[#0B1F3A] hover:bg-amber-300"
                   >
                     Open Competition Hub <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Official TopicEdge Interaction Open Lounge Card */}
+            <div className="rounded-2xl border-2 border-emerald-500 bg-gradient-to-r from-[#064E3B] via-[#065F46] to-[#0B1F3A] p-5 text-white flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="space-y-1.5 max-w-2xl">
+                <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-400/20 border border-emerald-300/60 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-emerald-200">
+                  <MessageCircle className="h-3.5 w-3.5" />
+                  {interactionGroup ? '3★ Official · Open Lounge Live' : 'Community Interaction Setup'}
+                </div>
+                <h2 className="font-display text-xl font-extrabold">
+                  TopicEdge Interaction — Open Talk for Every Student
+                </h2>
+                <p className="text-xs text-emerald-50 leading-relaxed">
+                  {interactionGroup
+                    ? 'Your third official 3-star channel is live! Every student who registers joins all 3 platforms automatically (TopicEdge UTME for announcements, TopicEdge Competition for Saturday contests, and TopicEdge Interaction to meet and talk with students from different schools).'
+                    : 'Launch your dedicated official 3-star "TopicEdge Interaction" lounge so every registered student from different schools joins automatically to chat freely, share study tips, voice notes, photos, and PDF books.'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {!interactionGroup && onCreateInteractionGroup && (
+                  <button
+                    type="button"
+                    disabled={groupBusyId === 'interaction-create'}
+                    onClick={async () => {
+                      setGroupBusyId('interaction-create');
+                      const res = await onCreateInteractionGroup();
+                      setGroupBusyId(null);
+                      if (res.ok) {
+                        setActionBanner('Official Verified "TopicEdge Interaction" lounge created and pinned in Study Chat!');
+                      } else {
+                        setActionBanner(res.error || 'Could not create TopicEdge Interaction group.');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-400 px-4 py-2.5 text-xs font-extrabold text-[#0B1F3A] hover:bg-emerald-300 disabled:opacity-50"
+                  >
+                    <MessageCircle className="h-4 w-4" />
+                    {groupBusyId === 'interaction-create' ? 'Creating…' : 'Create Interaction Lounge'}
+                  </button>
+                )}
+                {interactionGroup && onOpenStudyGroup && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenStudyGroup(interactionGroup.id)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-400 px-4 py-2.5 text-xs font-extrabold text-[#0B1F3A] hover:bg-emerald-300"
+                  >
+                    Open Interaction Lounge <ArrowRight className="h-3.5 w-3.5" />
                   </button>
                 )}
               </div>

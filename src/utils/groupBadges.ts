@@ -2,9 +2,21 @@ export const OFFICIAL_BRAND_NAME = 'TopicEdge UTME';
 export const OFFICIAL_GROUP_ID = 'official-topicedge-utme';
 export const OFFICIAL_COMPETITION_GROUP_ID = 'official-topicedge-competition';
 export const OFFICIAL_COMPETITION_GROUP_NAME = 'TopicEdge Competition';
+export const OFFICIAL_INTERACTION_GROUP_ID = 'official-topicedge-interaction';
+export const OFFICIAL_INTERACTION_GROUP_NAME = 'TopicEdge Interaction';
+
+export const OFFICIAL_GROUP_IDS = [
+  OFFICIAL_GROUP_ID,
+  OFFICIAL_COMPETITION_GROUP_ID,
+  OFFICIAL_INTERACTION_GROUP_ID,
+] as const;
 
 export function isOfficialStudyGroupId(groupId?: string | null): boolean {
-  return groupId === OFFICIAL_GROUP_ID || groupId === OFFICIAL_COMPETITION_GROUP_ID;
+  return (
+    groupId === OFFICIAL_GROUP_ID ||
+    groupId === OFFICIAL_COMPETITION_GROUP_ID ||
+    groupId === OFFICIAL_INTERACTION_GROUP_ID
+  );
 }
 
 export function isOfficialStudyGroup(

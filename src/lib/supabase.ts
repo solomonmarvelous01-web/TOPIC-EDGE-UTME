@@ -12,6 +12,7 @@ import type {
 } from '../types';
 import { normalizePhoneNumber } from '../utils/jambReadiness';
 import { maskPhoneNumber } from '../utils/competitionLogic';
+import { OFFICIAL_BRAND_NAME, OFFICIAL_GROUP_IDS } from '../utils/groupBadges';
 
 function readEnvValue(
   importMetaVal: unknown,
@@ -325,7 +326,9 @@ export async function supabaseRegisterUser(params: {
       return { ok: false, error: msg || 'Could not create your account. Please try again.' };
     }
 
-    return { ok: true, user: mapRowToUserProfile(data as SupabaseUserRow) };
+    const profile = mapRowToUserProfile(data as SupabaseUserRow);
+    void supabaseAutoJoinOfficialGroups(profile, false);
+    return { ok: true, user: profile };
   } catch (err) {
     return {
       ok: false,
@@ -1329,6 +1332,47 @@ export async function supabaseAddGroupMember(params: {
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Could not add member.',
+    };
+  }
+}
+
+/**
+ * Automatically enrolls a user into all 3 official TopicEdge channels:
+ * - TopicEdge UTME (official-topicedge-utme) — announcements
+ * - TopicEdge Competition (official-topicedge-competition) — weekly Saturday contest
+ * - TopicEdge Interaction (official-topicedge-interaction) — open talk for everyone
+ * Uses ignoreDuplicates so any Admin-removed member stays removed.
+ */
+export async function supabaseAutoJoinOfficialGroups(
+  user: UserProfile,
+  isAdmin = false
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase || !user?.uid) return { ok: false };
+  const nowIso = new Date().toISOString();
+  const displayName = isAdmin
+    ? OFFICIAL_BRAND_NAME
+    : (user.fullName || 'Student').trim().slice(0, 120) || 'Student';
+  const rows = OFFICIAL_GROUP_IDS.map((groupId) => ({
+    id: `${groupId}__${user.uid}`,
+    group_id: groupId,
+    uid: user.uid,
+    name: displayName,
+    email: (user.email || '').trim().toLowerCase().slice(0, 160),
+    photo_url: user.photoUrl || null,
+    role: isAdmin ? 'host' : 'member',
+    status: 'approved',
+    joined_at: nowIso,
+  }));
+  try {
+    const { error } = await supabase
+      .from('group_members')
+      .upsert(rows, { onConflict: 'group_id,uid', ignoreDuplicates: true });
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Auto-join official groups failed.',
     };
   }
 }

@@ -47,10 +47,12 @@ import {
   adminReviewStudyGroup,
   adminUpdateCloudPaymentStatus,
   auth,
+  autoJoinOfficialGroupsCloud,
   batchDeleteCloudQuestions,
   batchSaveCloudQuestions,
   checkIsAdminCloud,
   createOfficialCompetitionGroup,
+  createOfficialInteractionGroup,
   createOfficialStudyGroup,
   deleteCloudQuestion,
   ensureCloudUserProfile,
@@ -96,6 +98,7 @@ import {
   subscribeSupabaseQuestions,
   supabase,
   supabaseAddGroupMember,
+  supabaseAutoJoinOfficialGroups,
   supabaseDeleteQuestion,
   supabaseDeleteQuestionsBatch,
   supabaseFetchAllQuestions,
@@ -686,6 +689,25 @@ export default function App() {
       );
     })();
   }, [user, isAdmin, isCloudSignedIn, showSyncToast]);
+
+  // Auto-enroll every registered/signed-in student into ALL 3 official platforms immediately:
+  // TopicEdge UTME (Announcements), TopicEdge Competition (Saturday Contest), TopicEdge Interaction (Open Talk)
+  const autoJoinedUidRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!user?.uid) {
+      autoJoinedUidRef.current = null;
+      return;
+    }
+    const key = `${user.uid}:${isCloudSignedIn ? 'fb' : 'sb'}`;
+    if (autoJoinedUidRef.current === key) return;
+    autoJoinedUidRef.current = key;
+    if (isSupabaseConfigured) {
+      void supabaseAutoJoinOfficialGroups(user, isAdmin);
+    }
+    if (isCloudSignedIn) {
+      void autoJoinOfficialGroupsCloud(user, isAdmin);
+    }
+  }, [user, isAdmin, isCloudSignedIn]);
 
   // Subscribe to study groups + Supabase live_sessions for Admin console reflection
   useEffect(() => {
@@ -2110,6 +2132,14 @@ export default function App() {
               onCreateCompetitionGroup={async () => {
                 if (!user) return { ok: false, error: 'Please sign in as admin first.' };
                 const res = await createOfficialCompetitionGroup({
+                  owner: user,
+                  postMode: 'open',
+                });
+                return res;
+              }}
+              onCreateInteractionGroup={async () => {
+                if (!user) return { ok: false, error: 'Please sign in as admin first.' };
+                const res = await createOfficialInteractionGroup({
                   owner: user,
                   postMode: 'open',
                 });

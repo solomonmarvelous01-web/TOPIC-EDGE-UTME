@@ -268,4 +268,123 @@ begin
     alter publication supabase_realtime add table public.entitlements;
   exception when duplicate_object then null;
   end;
+  begin
+    alter publication supabase_realtime add table public.study_groups;
+  exception when duplicate_object then null;
+  end;
 end $$;
+
+-- 9. Official Study Groups Registry (3 Official 3★ Verified Platforms)
+create table if not exists public.study_groups (
+  id text primary key,
+  name text not null,
+  subject text not null default 'all',
+  description text not null default '',
+  reason text not null default '',
+  planned_members integer not null default 5000,
+  creator_uid text not null default 'owner',
+  creator_name text not null default 'TopicEdge UTME',
+  status text not null default 'approved' check (status in ('pending', 'approved', 'rejected')),
+  is_official boolean not null default true,
+  post_mode text not null default 'open' check (post_mode in ('announcements', 'open')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+alter table public.study_groups enable row level security;
+drop policy if exists "study_groups_open_all" on public.study_groups;
+create policy "study_groups_open_all" on public.study_groups for all using (true) with check (true);
+
+insert into public.study_groups (id, name, subject, description, reason, planned_members, creator_uid, creator_name, status, is_official, post_mode)
+values
+  (
+    'official-topicedge-utme',
+    'TopicEdge UTME',
+    'all',
+    'Official TopicEdge UTME announcements, new past question alerts, mock exam schedules, referral bonus updates, and student notices.',
+    'Official announcement channel operated by TopicEdge UTME.',
+    5000,
+    'owner',
+    'TopicEdge UTME',
+    'approved',
+    true,
+    'announcements'
+  ),
+  (
+    'official-topicedge-competition',
+    'TopicEdge Competition',
+    'all',
+    'Official weekly Saturday UTME competition hub (12:00 AM – 11:59 PM WAT). Take the challenge, view rankings, and celebrate the ₦200 airtime winner!',
+    'Official weekly Saturday competition channel.',
+    5000,
+    'owner',
+    'TopicEdge UTME',
+    'approved',
+    true,
+    'open'
+  ),
+  (
+    'official-topicedge-interaction',
+    'TopicEdge Interaction',
+    'all',
+    'Open community lounge for EVERY TopicEdge student from different schools! Meet fellow candidates, talk together, ask questions, and share voice notes, photos, and PDF books.',
+    'Official open interaction lounge for all registered students across different schools.',
+    5000,
+    'owner',
+    'TopicEdge UTME',
+    'approved',
+    true,
+    'open'
+  )
+on conflict (id) do update set
+  name = excluded.name,
+  description = excluded.description,
+  post_mode = excluded.post_mode,
+  is_official = true,
+  status = 'approved',
+  updated_at = now();
+
+-- Auto-join EVERY newly registered user into all 3 official platforms immediately
+create or replace function public.auto_join_official_groups()
+returns trigger
+language plpgsql
+security definer
+as $$
+begin
+  insert into public.group_members (id, group_id, uid, name, email, photo_url, role, status, joined_at)
+  values
+    ('official-topicedge-utme__' || new.id::text, 'official-topicedge-utme', new.id::text, coalesce(nullif(trim(new.full_name), ''), 'Student'), lower(coalesce(new.email, '')), new.photo_url, case when new.role = 'admin' then 'host' else 'member' end, 'approved', now()),
+    ('official-topicedge-competition__' || new.id::text, 'official-topicedge-competition', new.id::text, coalesce(nullif(trim(new.full_name), ''), 'Student'), lower(coalesce(new.email, '')), new.photo_url, case when new.role = 'admin' then 'host' else 'member' end, 'approved', now()),
+    ('official-topicedge-interaction__' || new.id::text, 'official-topicedge-interaction', new.id::text, coalesce(nullif(trim(new.full_name), ''), 'Student'), lower(coalesce(new.email, '')), new.photo_url, case when new.role = 'admin' then 'host' else 'member' end, 'approved', now())
+  on conflict (group_id, uid) do nothing;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_auto_join_official_groups on public.users;
+create trigger trg_auto_join_official_groups
+  after insert on public.users
+  for each row
+  execute function public.auto_join_official_groups();
+
+-- Backfill ALL existing registered users into the 3 official platforms (preserves any removed bans)
+insert into public.group_members (id, group_id, uid, name, email, photo_url, role, status, joined_at)
+select
+  g.id || '__' || u.id::text,
+  g.id,
+  u.id::text,
+  coalesce(nullif(trim(u.full_name), ''), 'Student'),
+  lower(coalesce(u.email, '')),
+  u.photo_url,
+  case when u.role = 'admin' then 'host' else 'member' end,
+  'approved',
+  now()
+from public.users u
+cross join (
+  values
+    ('official-topicedge-utme'),
+    ('official-topicedge-competition'),
+    ('official-topicedge-interaction')
+) as g(id)
+on conflict (group_id, uid) do nothing;
+

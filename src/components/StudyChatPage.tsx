@@ -58,7 +58,9 @@ import {
 import {
   OFFICIAL_COMPETITION_GROUP_ID,
   OFFICIAL_GROUP_ID,
+  OFFICIAL_INTERACTION_GROUP_ID,
   createOfficialCompetitionGroup,
+  createOfficialInteractionGroup,
   createOfficialStudyGroup,
   createStudyGroupRequest,
   deleteGroupMessage,
@@ -104,6 +106,7 @@ import {
   GroupStarTier,
   OFFICIAL_BRAND_NAME,
   OFFICIAL_COMPETITION_GROUP_NAME,
+  OFFICIAL_INTERACTION_GROUP_NAME,
   getGroupStarTier,
   getPublicDisplayName,
   isOfficialStudyGroup,
@@ -360,6 +363,7 @@ export function StudyChatPage({
   const [subjectFilter, setSubjectFilter] = useState<'all' | StudyGroupSubject>('all');
   const [officialBusy, setOfficialBusy] = useState(false);
   const [competitionBusy, setCompetitionBusy] = useState(false);
+  const [interactionBusy, setInteractionBusy] = useState(false);
   const [competitionRounds, setCompetitionRounds] = useState<CompetitionRound[]>([]);
   const [competitionTab, setCompetitionTab] = useState<'competition' | 'chat'>('competition');
 
@@ -452,7 +456,33 @@ export function StudyChatPage({
         updatedAt: live.updatedAt,
       });
     }
-    // Keep official TopicEdge UTME & TopicEdge Competition as two clean, separate channels on Vercel/Supabase
+    // Keep the 3 official platforms strictly separate on Vercel/Supabase:
+    // 1) TopicEdge UTME (Announcements Only)
+    // 2) TopicEdge Competition (Weekly Saturday Contest)
+    // 3) TopicEdge Interaction (Open Talk for Everyone from Different Schools)
+    if (isSupabaseConfigured && !merged.some((g) => g.id === OFFICIAL_INTERACTION_GROUP_ID)) {
+      merged.unshift({
+        id: OFFICIAL_INTERACTION_GROUP_ID,
+        name: OFFICIAL_INTERACTION_GROUP_NAME,
+        subject: 'all',
+        description:
+          'Open community lounge for EVERY TopicEdge student from different schools! Meet fellow candidates, talk together, ask questions, and share voice notes, photos, and PDF books.',
+        reason: 'Official open interaction lounge for all registered students',
+        plannedMembers: 5000,
+        creatorUid: user?.uid || 'owner',
+        creatorName: OFFICIAL_BRAND_NAME,
+        status: 'approved',
+        isOfficial: true,
+        postMode: 'open',
+        isLive: false,
+        liveTitle: '',
+        liveHostUid: '',
+        liveHostName: OFFICIAL_BRAND_NAME,
+        maxListeners: 200,
+        createdAt: 3,
+        updatedAt: Date.now(),
+      });
+    }
     if (isSupabaseConfigured && !merged.some((g) => g.id === OFFICIAL_COMPETITION_GROUP_ID)) {
       merged.unshift({
         id: OFFICIAL_COMPETITION_GROUP_ID,
@@ -461,7 +491,7 @@ export function StudyChatPage({
         description:
           'Weekly Saturday UTME Competition (12:00 AM – 11:59 PM WAT). Take the challenge and discuss the winner in chat!',
         reason: 'Official weekly competition channel',
-        plannedMembers: 500,
+        plannedMembers: 5000,
         creatorUid: user?.uid || 'owner',
         creatorName: OFFICIAL_BRAND_NAME,
         status: 'approved',
@@ -481,14 +511,15 @@ export function StudyChatPage({
         id: OFFICIAL_GROUP_ID,
         name: OFFICIAL_BRAND_NAME,
         subject: 'all',
-        description: 'Official TopicEdge UTME updates, study chat, and voice notes.',
-        reason: 'Official platform hub',
-        plannedMembers: 500,
+        description:
+          'Official TopicEdge UTME announcements, past question drops, mock schedules, and student notices.',
+        reason: 'Official platform announcement hub',
+        plannedMembers: 5000,
         creatorUid: user?.uid || 'owner',
         creatorName: OFFICIAL_BRAND_NAME,
         status: 'approved',
         isOfficial: true,
-        postMode: 'open',
+        postMode: 'announcements',
         isLive: false,
         liveTitle: '',
         liveHostUid: '',
@@ -807,6 +838,9 @@ export function StudyChatPage({
   const isOfficialGroup = Boolean(isOfficialStudyGroup(activeGroup));
   const isCompetitionGroup = Boolean(
     activeGroup && activeGroup.id === OFFICIAL_COMPETITION_GROUP_ID
+  );
+  const isInteractionGroup = Boolean(
+    activeGroup && activeGroup.id === OFFICIAL_INTERACTION_GROUP_ID
   );
   const isAnnouncementsOnly = activeGroup?.postMode === 'announcements';
   const activeApprovedCount = activeGroup
@@ -2166,8 +2200,10 @@ export function StudyChatPage({
                 )}
               </div>
               <p className="mt-0.5 text-xs text-[#64748B]">
-                {isOfficialGroup
-                  ? `Official ${OFFICIAL_BRAND_NAME} Updates Hub · ${activeApprovedCount} member${activeApprovedCount === 1 ? '' : 's'} · ${isAnnouncementsOnly ? 'Only TopicEdge UTME posts updates' : 'Open Q&A (Pure English Only)'}`
+                {isInteractionGroup
+                  ? `Open Community Lounge · Students from different schools · ${activeApprovedCount} member${activeApprovedCount === 1 ? '' : 's'}`
+                  : isOfficialGroup
+                  ? `Official ${OFFICIAL_BRAND_NAME} ${isAnnouncementsOnly ? 'Announcements' : 'Hub'} · ${activeApprovedCount} member${activeApprovedCount === 1 ? '' : 's'} · ${isAnnouncementsOnly ? 'Only TopicEdge UTME posts updates' : 'Open Q&A (Pure English Only)'}`
                   : `${SUBJECT_LABELS[activeGroup.subject]} · Host: ${activeHostDisplayName} · ${activeApprovedCount} approved member${activeApprovedCount === 1 ? '' : 's'}${activeStarTier.nextTarget ? ` · Next star at ${activeStarTier.nextTarget.toLocaleString()}` : ''}`}
               </p>
             </div>
@@ -2628,11 +2664,22 @@ export function StudyChatPage({
                 </button>
               </div>
             ) : isAnnouncementsOnly && !isHostOfActive ? (
-              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-950 flex items-center gap-2">
-                <Megaphone className="h-4 w-4 shrink-0 text-[#D4A017]" />
-                {isOfficialGroup
-                  ? 'Official TopicEdge UTME Updates Channel — Only the app owner can post announcements and voice notes here. Turn on notifications and check back for exam updates!'
-                  : 'Announcements Only — Only the group host can post updates here right now.'}
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-2">
+                  <Megaphone className="h-4 w-4 shrink-0 text-[#D4A017]" />
+                  {isOfficialGroup
+                    ? 'Official TopicEdge UTME Announcements — Only TopicEdge UTME posts updates here. Want to talk with students from different schools?'
+                    : 'Announcements Only — Only the group host can post updates here right now.'}
+                </span>
+                {isOfficialGroup && groups.some((g) => g.id === OFFICIAL_INTERACTION_GROUP_ID) && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveGroupId(OFFICIAL_INTERACTION_GROUP_ID)}
+                    className="rounded-lg bg-emerald-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-700"
+                  >
+                    Go to {OFFICIAL_INTERACTION_GROUP_NAME}
+                  </button>
+                )}
               </div>
             ) : (
               <>
@@ -3855,6 +3902,42 @@ export function StudyChatPage({
         </div>
       )}
 
+      {/* Owner 1-click Official TopicEdge Interaction Group Setup */}
+      {isAdmin && user && isCloudSignedIn && !groups.some((g) => g.id === OFFICIAL_INTERACTION_GROUP_ID) && (
+        <div className="rounded-2xl border-2 border-emerald-500 bg-gradient-to-r from-[#064E3B] via-[#065F46] to-[#0B1F3A] p-5 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-emerald-200">
+              <MessageCircle className="h-4 w-4" /> Open Community Interaction Lounge
+            </div>
+            <h2 className="font-display text-lg font-extrabold">
+              Launch &ldquo;{OFFICIAL_INTERACTION_GROUP_NAME}&rdquo; (3★ Verified)
+            </h2>
+            <p className="text-xs text-emerald-50 max-w-xl">
+              Creates your third official 3-star channel where <strong>every registered student from different schools</strong> joins automatically to meet each other, talk freely, ask questions, and share voice notes, photos, and PDF books!
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={interactionBusy}
+            onClick={async () => {
+              setInteractionBusy(true);
+              const res = await createOfficialInteractionGroup({ owner: user, postMode: 'open' });
+              setInteractionBusy(false);
+              if (res.ok && res.id) {
+                showNotice('ok', 'Your Official Verified "TopicEdge Interaction" lounge is now live!');
+                setActiveGroupId(res.id);
+              } else {
+                showNotice('err', res.error || 'Could not create TopicEdge Interaction group.');
+              }
+            }}
+            className="shrink-0 inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-400 px-5 py-3 text-xs font-extrabold text-[#0B1F3A] hover:bg-emerald-300 disabled:opacity-50"
+          >
+            <MessageCircle className="h-4 w-4" />
+            {interactionBusy ? 'Creating…' : 'Create Interaction Lounge'}
+          </button>
+        </div>
+      )}
+
       {/* Channel Search Bar + Subject Filter Chips */}
       <div className="space-y-3">
         <div className="relative max-w-md">
@@ -3955,6 +4038,7 @@ export function StudyChatPage({
           {approvedGroups.map((g) => {
             const official = isOfficialStudyGroup(g);
             const isCompCard = g.id === OFFICIAL_COMPETITION_GROUP_ID;
+            const isInteractCard = g.id === OFFICIAL_INTERACTION_GROUP_ID;
             const announceOnly = g.postMode === 'announcements';
             const count = groupCounts[g.id] || 0;
             const tier = getGroupStarTier(count, official);
@@ -3963,7 +4047,9 @@ export function StudyChatPage({
             <div
               key={g.id}
               className={`flex flex-col rounded-2xl border p-5 transition shadow-sm ${
-                official
+                isInteractCard
+                  ? 'border-2 border-emerald-500 bg-gradient-to-b from-emerald-50/70 to-white hover:border-[#0B1F3A]'
+                  : official
                   ? 'border-2 border-[#D4A017] bg-gradient-to-b from-[#FFFDF5] to-white hover:border-[#0B1F3A]'
                   : 'border-[#CBD5E1] bg-white hover:border-[#0B1F3A]'
               }`}
@@ -3976,7 +4062,13 @@ export function StudyChatPage({
                       {g.name}
                     </h3>
                     <div className="text-[11px] text-[#64748B] truncate">
-                      {official ? 'Official Channel' : `Host: ${hostName}`}
+                      {isInteractCard
+                        ? 'Open Talk · All Schools'
+                        : isCompCard
+                        ? 'Official Weekly Contest'
+                        : official
+                        ? 'Official Announcements'
+                        : `Host: ${hostName}`}
                     </div>
                   </div>
                 </div>
@@ -3989,7 +4081,13 @@ export function StudyChatPage({
 
               <div className="mt-3 flex flex-wrap items-center justify-between gap-1 text-[11px] text-[#64748B]">
                 <span className="font-semibold text-[#0B1F3A]">
-                  {isCompCard ? '₦200 Weekly · Saturday' : official ? OFFICIAL_BRAND_NAME : SUBJECT_LABELS[g.subject]}
+                  {isCompCard
+                    ? '₦200 Weekly · Saturday'
+                    : isInteractCard
+                    ? 'Everyone · Auto-Joined'
+                    : official
+                    ? OFFICIAL_BRAND_NAME
+                    : SUBJECT_LABELS[g.subject]}
                 </span>
                 {announceOnly ? (
                   <span className="inline-flex items-center gap-1 font-semibold text-amber-800">
@@ -4007,13 +4105,17 @@ export function StudyChatPage({
                   className={`w-full rounded-xl py-2.5 text-xs font-bold transition ${
                     isCompCard
                       ? 'bg-amber-400 text-[#0B1F3A] hover:bg-amber-300'
+                      : isInteractCard
+                      ? 'bg-emerald-600 text-white hover:bg-emerald-700'
                       : 'bg-[#0B1F3A] text-[#FDE047] hover:bg-[#132E54]'
                   }`}
                 >
                   {isCompCard
                     ? 'Enter Weekly Competition'
+                    : isInteractCard
+                    ? 'Open Interaction Lounge'
                     : announceOnly
-                    ? 'Open Official Updates'
+                    ? 'Open Announcements'
                     : 'Open Group Chat'}
                 </button>
               </div>

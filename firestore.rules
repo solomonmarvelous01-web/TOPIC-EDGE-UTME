@@ -443,7 +443,17 @@ service cloud.firestore {
             || (
               memberId == request.auth.uid
               && incoming().role == 'member'
-              && incoming().status == 'pending'
+              && (
+                incoming().status == 'pending'
+                || (
+                  incoming().status == 'approved'
+                  && groupId in [
+                    'official-topicedge-utme',
+                    'official-topicedge-competition',
+                    'official-topicedge-interaction'
+                  ]
+                )
+              )
             )
             || (
               isApprovedGroupMember(groupId)

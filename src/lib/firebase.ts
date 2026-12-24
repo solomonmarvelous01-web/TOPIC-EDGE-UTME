@@ -41,6 +41,9 @@ import {
   OFFICIAL_COMPETITION_GROUP_ID,
   OFFICIAL_COMPETITION_GROUP_NAME,
   OFFICIAL_GROUP_ID,
+  OFFICIAL_GROUP_IDS,
+  OFFICIAL_INTERACTION_GROUP_ID,
+  OFFICIAL_INTERACTION_GROUP_NAME,
   isOfficialStudyGroupId,
 } from '../utils/groupBadges';
 import {
@@ -1348,7 +1351,12 @@ function toMillis(v: unknown, fallback = Date.now()): number {
   return typeof v === 'number' ? v : fallback;
 }
 
-export { OFFICIAL_GROUP_ID, OFFICIAL_COMPETITION_GROUP_ID };
+export {
+  OFFICIAL_GROUP_ID,
+  OFFICIAL_COMPETITION_GROUP_ID,
+  OFFICIAL_INTERACTION_GROUP_ID,
+  OFFICIAL_GROUP_IDS,
+};
 
 function mapStudyGroup(id: string, x: Record<string, unknown>): StudyGroup {
   const isOfficial = Boolean(x.isOfficial || isOfficialStudyGroupId(id));
@@ -1959,6 +1967,93 @@ export async function createOfficialCompetitionGroup(params: {
       ok: false,
       error: err instanceof Error ? err.message : 'Could not create TopicEdge Competition group.',
     };
+  }
+}
+
+export async function createOfficialInteractionGroup(params: {
+  owner: UserProfile;
+  postMode?: StudyGroupPostMode;
+}): Promise<{ ok: boolean; id?: string; error?: string }> {
+  const id = OFFICIAL_INTERACTION_GROUP_ID;
+  const mode: StudyGroupPostMode = params.postMode || 'open';
+  const payload: Record<string, unknown> = {
+    id,
+    name: OFFICIAL_INTERACTION_GROUP_NAME,
+    subject: 'all',
+    description:
+      'Open community lounge for EVERY TopicEdge student from different schools! Meet fellow candidates, talk together, ask questions, and share study tips, voice notes, photos, and PDF books.',
+    reason:
+      'Official open interaction lounge operated by TopicEdge UTME so students from different schools can connect, talk, and help each other prepare for UTME.',
+    plannedMembers: 5000,
+    creatorUid: params.owner.uid,
+    creatorName: OFFICIAL_BRAND_NAME,
+    status: 'approved',
+    isOfficial: true,
+    postMode: mode,
+    isLive: false,
+    liveTitle: '',
+    liveHostUid: '',
+    liveHostName: '',
+    maxListeners: 200,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (params.owner.photoUrl) {
+    payload.creatorPhotoUrl = params.owner.photoUrl.slice(0, 150000);
+  }
+  try {
+    await setDoc(doc(db, 'study_groups', id), payload, { merge: true });
+    await setDoc(doc(db, 'study_groups', id, 'members', params.owner.uid), {
+      uid: params.owner.uid,
+      name: OFFICIAL_BRAND_NAME,
+      role: 'host',
+      status: 'approved',
+      ...(params.owner.photoUrl ? { photoUrl: params.owner.photoUrl.slice(0, 150000) } : {}),
+      joinedAt: serverTimestamp(),
+    });
+    return { ok: true, id };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not create TopicEdge Interaction group.',
+    };
+  }
+}
+
+/**
+ * Auto-joins a registered/signed-in student into all 3 official TopicEdge hubs
+ * (TopicEdge UTME, TopicEdge Competition, TopicEdge Interaction) with approved status,
+ * without overwriting an existing ban/removed record.
+ */
+export async function autoJoinOfficialGroupsCloud(
+  user: UserProfile,
+  isAdmin = false
+): Promise<void> {
+  if (!user?.uid) return;
+  const displayName = isAdmin
+    ? OFFICIAL_BRAND_NAME
+    : user.fullName.trim().slice(0, 80) || 'Student';
+  for (const groupId of OFFICIAL_GROUP_IDS) {
+    try {
+      const gSnap = await getDoc(doc(db, 'study_groups', groupId));
+      if (!gSnap.exists() || gSnap.data()?.status !== 'approved') continue;
+      const mRef = doc(db, 'study_groups', groupId, 'members', user.uid);
+      const mSnap = await getDoc(mRef);
+      if (mSnap.exists()) continue;
+      const payload: Record<string, unknown> = {
+        uid: user.uid,
+        name: displayName,
+        role: isAdmin ? 'host' : 'member',
+        status: 'approved',
+        joinedAt: serverTimestamp(),
+      };
+      if (user.photoUrl) {
+        payload.photoUrl = user.photoUrl.slice(0, 150000);
+      }
+      await setDoc(mRef, payload);
+    } catch {
+      // Non-blocking: rules or offline state may skip individual auto-join
+    }
   }
 }
 
