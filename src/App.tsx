@@ -82,6 +82,7 @@ import {
   updateCloudUserProfile,
 } from './lib/firebase';
 import {
+  getSupabaseConfigError,
   isSupabaseConfigured,
   subscribeSupabaseQuestions,
   supabase,
@@ -772,9 +773,7 @@ export default function App() {
     }
 
     if (!isSupabaseConfigured) {
-      setAuthError(
-        'Supabase is not connected yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in your environment variables and redeploy.'
-      );
+      setAuthError(getSupabaseConfigError());
       return;
     }
 

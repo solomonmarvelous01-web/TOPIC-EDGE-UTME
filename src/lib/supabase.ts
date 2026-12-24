@@ -22,25 +22,41 @@ function readEnvValue(
   return picked.trim().replace(/^["']|["']$/g, '').trim();
 }
 
-const rawUrl = readEnvValue(
-  import.meta.env.VITE_SUPABASE_URL,
-  typeof process !== 'undefined' ? process.env?.VITE_SUPABASE_URL : undefined
+function normalizeSupabaseUrl(raw: string): string {
+  const clean = raw.trim().replace(/\/+$/, '');
+  if (!clean || clean.includes('MY_SUPABASE')) return '';
+  if (/^https?:\/\//i.test(clean)) return clean;
+  if (/^[a-z0-9-]+\.supabase\.co/i.test(clean)) return `https://${clean}`;
+  return clean;
+}
+
+const rawUrl = normalizeSupabaseUrl(
+  readEnvValue(
+    import.meta.env.VITE_SUPABASE_URL,
+    typeof process !== 'undefined' && process.env ? process.env.VITE_SUPABASE_URL : undefined
+  )
 );
 const rawAnonKey = readEnvValue(
   import.meta.env.VITE_SUPABASE_ANON_KEY,
-  typeof process !== 'undefined' ? process.env?.VITE_SUPABASE_ANON_KEY : undefined
+  typeof process !== 'undefined' && process.env ? process.env.VITE_SUPABASE_ANON_KEY : undefined
 );
+const cleanAnonKey = rawAnonKey && !rawAnonKey.includes('MY_SUPABASE') ? rawAnonKey : '';
 
 export const isSupabaseConfigured = Boolean(
-  rawUrl &&
-    rawAnonKey &&
-    /^https?:\/\//i.test(rawUrl) &&
-    !rawUrl.includes('MY_SUPABASE') &&
-    !rawAnonKey.includes('MY_SUPABASE')
+  rawUrl && cleanAnonKey && /^https?:\/\//i.test(rawUrl)
 );
 
+export function getSupabaseConfigError(): string {
+  const missing: string[] = [];
+  if (!rawUrl) missing.push('VITE_SUPABASE_URL');
+  else if (!/^https?:\/\//i.test(rawUrl)) missing.push('VITE_SUPABASE_URL (must start with https://)');
+  if (!cleanAnonKey) missing.push('VITE_SUPABASE_ANON_KEY');
+  if (missing.length === 0) return '';
+  return `Supabase is not connected yet. Missing: ${missing.join(' and ')}. Add them in Vercel → Settings → Environment Variables (Production), then Redeploy with Build Cache cleared.`;
+}
+
 export const supabase: SupabaseClient | null = isSupabaseConfigured
-  ? createClient(rawUrl, rawAnonKey, {
+  ? createClient(rawUrl, cleanAnonKey, {
       auth: {
         persistSession: true,
         autoRefreshToken: true,
@@ -56,8 +72,7 @@ export async function supabaseSignInWithGoogleAdmin(): Promise<{
   if (!supabase) {
     return {
       ok: false,
-      error:
-        'Supabase is not connected yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in your environment variables and redeploy.',
+      error: getSupabaseConfigError(),
     };
   }
   try {

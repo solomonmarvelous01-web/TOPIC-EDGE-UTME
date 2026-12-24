@@ -7,12 +7,27 @@ import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(({mode}) => {
   const env = loadEnv(mode, process.cwd(), '');
-  const supabaseUrl = (env.VITE_SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-  const supabaseAnonKey = (
-    env.VITE_SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_ANON_KEY ||
-    ''
-  ).trim();
+  const pickEnv = (...keys: string[]) => {
+    for (const key of keys) {
+      const val = (env[key] || process.env[key] || '').trim().replace(/^["']|["']$/g, '').trim();
+      if (val) return val;
+    }
+    return '';
+  };
+
+  // Never hardcode secrets; expose only the public Supabase URL & anon/publishable key from env at build time
+  const supabaseUrl = pickEnv(
+    'VITE_SUPABASE_URL',
+    'NEXT_PUBLIC_SUPABASE_URL',
+    'SUPABASE_URL'
+  );
+  const supabaseAnonKey = pickEnv(
+    'VITE_SUPABASE_ANON_KEY',
+    'VITE_SUPABASE_PUBLISHABLE_KEY',
+    'NEXT_PUBLIC_SUPABASE_ANON_KEY',
+    'NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY',
+    'SUPABASE_ANON_KEY'
+  );
 
   return {
     envPrefix: ['VITE_'],
@@ -78,6 +93,8 @@ export default defineConfig(({mode}) => {
           navigateFallback: '/index.html',
           navigateFallbackDenylist: [/^\/api\//],
           cleanupOutdatedCaches: true,
+          skipWaiting: true,
+          clientsClaim: true,
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
