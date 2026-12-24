@@ -1,0 +1,2421 @@
+import 'dotenv/config';
+import express, { Request, Response } from 'express';
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { GoogleGenAI } from '@google/genai';
+import { createServer as createViteServer } from 'vite';
+import { extractText } from 'unpdf';
+import { WebSocketServer, WebSocket } from 'ws';
+import { checkPureEnglishText } from './src/utils/englishModeration';
+import { buildWinnerSpeechScript } from './src/utils/competitionLogic';
+
+const PORT = Number(process.env.PORT || 3000);
+const HOST = '0.0.0.0';
+const ROOT_DIR = process.cwd();
+const PROOFS_DIR = path.resolve(ROOT_DIR, 'data', 'proofs');
+const VOICE_DIR = path.resolve(ROOT_DIR, 'data', 'voice');
+
+fs.mkdirSync(PROOFS_DIR, { recursive: true });
+fs.mkdirSync(VOICE_DIR, { recursive: true });
+
+const OWNER_ADMIN_EMAIL = 'solomonmarvelous01@gmail.com';
+let firebaseWebApiKey = '';
+let firebaseProjectId = '';
+let firebaseDatabaseId = '(default)';
+try {
+  const fbRaw = fs.readFileSync(path.resolve(ROOT_DIR, 'firebase-applet-config.json'), 'utf8');
+  const fbCfg = JSON.parse(fbRaw) as {
+    apiKey?: string;
+    projectId?: string;
+    firestoreDatabaseId?: string;
+  };
+  firebaseWebApiKey = String(fbCfg.apiKey || '');
+  firebaseProjectId = String(fbCfg.projectId || '');
+  firebaseDatabaseId = String(fbCfg.firestoreDatabaseId || '(default)');
+} catch {
+  firebaseWebApiKey = '';
+}
+
+interface VerifiedFirebaseUser {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+}
+
+async function verifyFirebaseIdToken(rawToken: string): Promise<VerifiedFirebaseUser | null> {
+  if (!firebaseWebApiKey) return null;
+  const idToken = String(rawToken || '').trim();
+  if (!idToken) return null;
+  try {
+    const lookupRes = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseWebApiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!lookupRes.ok) return null;
+    const data = (await lookupRes.json()) as {
+      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+    };
+    const u = data.users?.[0];
+    if (!u?.localId) return null;
+    return {
+      uid: String(u.localId),
+      email: String(u.email || '').toLowerCase(),
+      emailVerified: u.emailVerified === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function verifySignedInRequest(req: Request): Promise<VerifiedFirebaseUser | null> {
+  const authHeader = String(req.headers.authorization || '');
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (!match?.[1]) return null;
+  return verifyFirebaseIdToken(match[1]);
+}
+
+async function verifyOwnerAdminRequest(req: Request): Promise<string | null> {
+  const u = await verifySignedInRequest(req);
+  if (u && u.emailVerified && u.email === OWNER_ADMIN_EMAIL) {
+    return u.email;
+  }
+  return null;
+}
+
+async function verifyGroupHostPermission(params: {
+  groupId: string;
+  idToken: string;
+  user: VerifiedFirebaseUser;
+}): Promise<boolean> {
+  if (params.user.emailVerified && params.user.email === OWNER_ADMIN_EMAIL) {
+    return true;
+  }
+  if (!firebaseProjectId || !/^[a-zA-Z0-9_-]+$/.test(params.groupId)) return false;
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProjectId)}/databases/${encodeURIComponent(firebaseDatabaseId)}/documents/study_groups/${encodeURIComponent(params.groupId)}`;
+    const r = await fetch(url, {
+      headers: { Authorization: `Bearer ${params.idToken}` },
+    });
+    if (!r.ok) return false;
+    const doc = (await r.json()) as {
+      fields?: {
+        creatorUid?: { stringValue?: string };
+        status?: { stringValue?: string };
+      };
+    };
+    const creatorUid = doc.fields?.creatorUid?.stringValue || '';
+    const status = doc.fields?.status?.stringValue || '';
+    return status === 'approved' && creatorUid === params.user.uid;
+  } catch {
+    return false;
+  }
+}
+
+async function verifyGroupAccessPermission(params: {
+  groupId: string;
+  idToken: string;
+  user: VerifiedFirebaseUser;
+}): Promise<boolean> {
+  if (params.user.emailVerified && params.user.email === OWNER_ADMIN_EMAIL) {
+    return true;
+  }
+  if (!firebaseProjectId || !/^[a-zA-Z0-9_-]+$/.test(params.groupId)) return false;
+  try {
+    const groupUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProjectId)}/databases/${encodeURIComponent(firebaseDatabaseId)}/documents/study_groups/${encodeURIComponent(params.groupId)}`;
+    const gr = await fetch(groupUrl, {
+      headers: { Authorization: `Bearer ${params.idToken}` },
+    });
+    if (!gr.ok) return false;
+    const gDoc = (await gr.json()) as {
+      fields?: {
+        creatorUid?: { stringValue?: string };
+        status?: { stringValue?: string };
+      };
+    };
+    if (gDoc.fields?.status?.stringValue !== 'approved') return false;
+    if (gDoc.fields?.creatorUid?.stringValue === params.user.uid) return true;
+
+    const memUrl = `${groupUrl}/members/${encodeURIComponent(params.user.uid)}`;
+    const mr = await fetch(memUrl, {
+      headers: { Authorization: `Bearer ${params.idToken}` },
+    });
+    if (!mr.ok) return false;
+    const mDoc = (await mr.json()) as {
+      fields?: { status?: { stringValue?: string } };
+    };
+    return mDoc.fields?.status?.stringValue === 'approved';
+  } catch {
+    return false;
+  }
+}
+
+// 4-Digit Admin PIN security (scrypt hash + brute-force lockout + HMAC session token)
+const ADMIN_PIN_FILE = path.resolve(ROOT_DIR, 'data', 'admin_pin.json');
+const ADMIN_SESSION_SECRET =
+  process.env.ADMIN_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const PIN_SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours (in-memory only on client)
+const PIN_MAX_ATTEMPTS = 5;
+const PIN_LOCKOUT_MS = 10 * 60 * 1000; // 10 minutes cooldown after 5 wrong tries
+
+let pinFailedAttempts = 0;
+let pinLockoutUntil = 0;
+
+function isValidFourDigitPin(pin: unknown): pin is string {
+  return typeof pin === 'string' && /^\d{4}$/.test(pin);
+}
+
+function hashAdminPin(pin: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(pin, salt, 64).toString('hex');
+  return `scrypt:${salt}:${derived}`;
+}
+
+function verifyAdminPinHash(pin: string, stored: string): boolean {
+  const parts = stored.split(':');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, hashHex] = parts;
+  if (!salt || !hashHex) return false;
+  try {
+    const derived = crypto.scryptSync(pin, salt, 64);
+    const expected = Buffer.from(hashHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function verifyEnvPin(pin: string, envPin: string): boolean {
+  const a = crypto.createHash('sha256').update(pin).digest();
+  const b = crypto.createHash('sha256').update(envPin).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function getStoredPinHash(): string | null {
+  try {
+    if (!fs.existsSync(ADMIN_PIN_FILE)) return null;
+    const raw = JSON.parse(fs.readFileSync(ADMIN_PIN_FILE, 'utf8')) as { hash?: string };
+    return typeof raw.hash === 'string' && raw.hash.startsWith('scrypt:') ? raw.hash : null;
+  } catch {
+    return null;
+  }
+}
+
+function getPinSource(): 'env' | 'saved' | 'none' {
+  const envPin = String(process.env.ADMIN_PIN || '').trim();
+  if (isValidFourDigitPin(envPin)) return 'env';
+  if (getStoredPinHash()) return 'saved';
+  return 'none';
+}
+
+function checkPinMatch(pin: string): boolean {
+  const envPin = String(process.env.ADMIN_PIN || '').trim();
+  if (isValidFourDigitPin(envPin)) {
+    return verifyEnvPin(pin, envPin);
+  }
+  const stored = getStoredPinHash();
+  if (!stored) return false;
+  return verifyAdminPinHash(pin, stored);
+}
+
+function getLockoutState() {
+  const now = Date.now();
+  if (pinLockoutUntil > 0 && now >= pinLockoutUntil) {
+    pinLockoutUntil = 0;
+    pinFailedAttempts = 0;
+  }
+  const lockedOut = pinLockoutUntil > now;
+  const retryAfterSeconds = lockedOut ? Math.ceil((pinLockoutUntil - now) / 1000) : 0;
+  const remainingAttempts = lockedOut ? 0 : Math.max(0, PIN_MAX_ATTEMPTS - pinFailedAttempts);
+  return { lockedOut, retryAfterSeconds, remainingAttempts };
+}
+
+function issuePinSessionToken(email: string): { token: string; expiresAt: number } {
+  const expiresAt = Date.now() + PIN_SESSION_TTL_MS;
+  const payload = Buffer.from(
+    JSON.stringify({ email: email.toLowerCase(), exp: expiresAt })
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', ADMIN_SESSION_SECRET)
+    .update(payload)
+    .digest('base64url');
+  return { token: `${payload}.${sig}`, expiresAt };
+}
+
+function verifyPinSessionToken(token: string | undefined): boolean {
+  if (!token) return false;
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', ADMIN_SESSION_SECRET)
+    .update(payload)
+    .digest('base64url');
+  try {
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expectedSig);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      email?: string;
+      exp?: number;
+    };
+    return Boolean(
+      parsed &&
+        parsed.email === OWNER_ADMIN_EMAIL &&
+        typeof parsed.exp === 'number' &&
+        parsed.exp > Date.now()
+    );
+  } catch {
+    return false;
+  }
+}
+
+const aiClient = process.env.GEMINI_API_KEY
+  ? new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    })
+  : null;
+
+// Dedicated v1beta client required for gemini-3.5-transcribe & gemini-3.8-flash-lite-tts
+const audioAi = process.env.GEMINI_API_KEY
+  ? new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    })
+  : null;
+
+const ALLOWED_SUBJECTS = new Set([
+  'biology',
+  'chemistry',
+  'physics',
+  'english',
+  'mathematics',
+]);
+
+function detectImageType(buffer: Buffer): { ext: 'jpg' | 'png'; mime: string } | null {
+  if (buffer.length < 12) return null;
+  // JPEG magic bytes FF D8 FF
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return { ext: 'jpg', mime: 'image/jpeg' };
+  }
+  // PNG magic bytes 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
+  ) {
+    return { ext: 'png', mime: 'image/png' };
+  }
+  return null;
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '12mb' }));
+
+  // Authoritative server time for 30-minute payment countdowns
+  app.get('/api/server-time', (_req: Request, res: Response) => {
+    const now = Date.now();
+    res.json({
+      serverTimeMs: now,
+      iso: new Date(now).toISOString(),
+    });
+  });
+
+  // Upload payment screenshot (signed-in student required; JPG/JPEG/PNG validated by magic bytes)
+  app.post('/api/payments/proof', async (req: Request, res: Response) => {
+    const caller = await verifySignedInRequest(req);
+    if (!caller) {
+      res.status(401).json({ error: 'Please sign in before uploading a payment receipt.' });
+      return;
+    }
+    try {
+      const { paymentId, dataUrl } = req.body ?? {};
+      if (
+        typeof paymentId !== 'string' ||
+        !/^[a-zA-Z0-9_-]{3,80}$/.test(paymentId)
+      ) {
+        res.status(400).json({ error: 'Invalid payment reference ID.' });
+        return;
+      }
+      if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
+        res.status(400).json({ error: 'Please upload a valid JPG or PNG screenshot.' });
+        return;
+      }
+
+      const match = dataUrl.match(/^data:image\/(jpeg|jpg|png);base64,([A-Za-z0-9+/=]+)$/);
+      if (!match) {
+        res.status(400).json({ error: 'Only JPG, JPEG, and PNG screenshots are allowed.' });
+        return;
+      }
+
+      const buffer = Buffer.from(match[2], 'base64');
+      if (buffer.length > 5 * 1024 * 1024) {
+        res.status(413).json({ error: 'Screenshot must be 5 MB or smaller.' });
+        return;
+      }
+
+      const detected = detectImageType(buffer);
+      if (!detected) {
+        res.status(400).json({ error: 'Uploaded file is not a valid JPG or PNG image.' });
+        return;
+      }
+
+      const hash = crypto.randomBytes(6).toString('hex');
+      const safeFilename = `${paymentId}_${hash}.${detected.ext}`;
+      const targetPath = path.resolve(PROOFS_DIR, safeFilename);
+      if (!targetPath.startsWith(PROOFS_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid file destination.' });
+        return;
+      }
+
+      fs.writeFileSync(targetPath, buffer);
+      res.status(201).json({
+        proofUrl: `/api/payments/proof/${safeFilename}`,
+        fileName: safeFilename,
+        mimeType: detected.mime,
+        sizeBytes: buffer.length,
+        uploadedAt: Date.now(),
+      });
+    } catch (err) {
+      console.error('Proof upload error:', err);
+      res.status(500).json({ error: 'Could not save payment screenshot.' });
+    }
+  });
+
+  // Serve stored payment proof screenshot safely (supports ?download=1 for direct saving)
+  app.get('/api/payments/proof/:filename', (req: Request, res: Response) => {
+    const filename = String(req.params.filename || '');
+    if (!/^[a-zA-Z0-9_-]+\.(jpg|png)$/.test(filename)) {
+      res.status(400).json({ error: 'Invalid proof filename.' });
+      return;
+    }
+    const targetPath = path.resolve(PROOFS_DIR, filename);
+    if (!targetPath.startsWith(PROOFS_DIR + path.sep) || !fs.existsSync(targetPath)) {
+      res.status(404).json({ error: 'Proof screenshot not found.' });
+      return;
+    }
+    const ext = filename.endsWith('.png') ? 'png' : 'jpg';
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', ext === 'png' ? 'image/png' : 'image/jpeg');
+    if (String(req.query.download || '') === '1') {
+      const requestedRaw = String(req.query.name || '').replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').slice(0, 80);
+      const baseName = requestedRaw ? requestedRaw.replace(/^_+|_+$/g, '') : `TopicEdge-Receipt-${filename.replace(/\.(jpg|png)$/i, '')}`;
+      const downloadName = `${baseName || 'TopicEdge-Receipt'}.${ext}`;
+      res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+    }
+    res.sendFile(targetPath);
+  });
+
+  // Admin 4-digit PIN endpoints (owner Google token required on every call)
+  app.get('/api/admin/pin/status', async (req: Request, res: Response) => {
+    const ownerEmail = await verifyOwnerAdminRequest(req);
+    if (!ownerEmail) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    const source = getPinSource();
+    const lock = getLockoutState();
+    res.json({
+      configured: source !== 'none',
+      source,
+      ...lock,
+    });
+  });
+
+  app.post('/api/admin/pin/setup', async (req: Request, res: Response) => {
+    const ownerEmail = await verifyOwnerAdminRequest(req);
+    if (!ownerEmail) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    if (getPinSource() !== 'none') {
+      res.status(409).json({
+        error: 'An Admin PIN is already configured. Please enter your current PIN to unlock.',
+      });
+      return;
+    }
+    const { pin } = req.body ?? {};
+    if (!isValidFourDigitPin(pin)) {
+      res.status(400).json({ error: 'PIN must be exactly 4 digits (0–9).' });
+      return;
+    }
+    try {
+      const hash = hashAdminPin(pin);
+      fs.mkdirSync(path.dirname(ADMIN_PIN_FILE), { recursive: true });
+      fs.writeFileSync(
+        ADMIN_PIN_FILE,
+        JSON.stringify({ hash, updatedAt: Date.now() }, null, 2),
+        { mode: 0o600 }
+      );
+      pinFailedAttempts = 0;
+      pinLockoutUntil = 0;
+      const session = issuePinSessionToken(ownerEmail);
+      res.status(201).json({ ok: true, ...session, source: 'saved' });
+    } catch (err) {
+      console.error('Admin PIN setup error:', err);
+      res.status(500).json({ error: 'Could not save Admin PIN.' });
+    }
+  });
+
+  app.post('/api/admin/pin/verify', async (req: Request, res: Response) => {
+    const ownerEmail = await verifyOwnerAdminRequest(req);
+    if (!ownerEmail) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    const lock = getLockoutState();
+    if (lock.lockedOut) {
+      res.status(429).json({
+        error: `Too many wrong attempts. Please wait ${Math.ceil(lock.retryAfterSeconds / 60)} minute(s) before trying again.`,
+        ...lock,
+      });
+      return;
+    }
+    const source = getPinSource();
+    if (source === 'none') {
+      res.status(409).json({ error: 'No Admin PIN has been set yet.' });
+      return;
+    }
+    const { pin } = req.body ?? {};
+    if (!isValidFourDigitPin(pin)) {
+      res.status(400).json({ error: 'Please enter a valid 4-digit PIN.' });
+      return;
+    }
+    if (!checkPinMatch(pin)) {
+      pinFailedAttempts += 1;
+      if (pinFailedAttempts >= PIN_MAX_ATTEMPTS) {
+        pinLockoutUntil = Date.now() + PIN_LOCKOUT_MS;
+      }
+      const nextLock = getLockoutState();
+      res.status(401).json({
+        error: nextLock.lockedOut
+          ? 'Too many wrong attempts. Admin unlock is locked for 10 minutes.'
+          : `Incorrect PIN. ${nextLock.remainingAttempts} attempt(s) left before a temporary lock.`,
+        ...nextLock,
+      });
+      return;
+    }
+    pinFailedAttempts = 0;
+    pinLockoutUntil = 0;
+    const session = issuePinSessionToken(ownerEmail);
+    res.json({ ok: true, ...session, source });
+  });
+
+  app.post('/api/admin/pin/change', async (req: Request, res: Response) => {
+    const ownerEmail = await verifyOwnerAdminRequest(req);
+    if (!ownerEmail) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    const pinToken = String(req.headers['x-admin-pin-token'] || '');
+    if (!verifyPinSessionToken(pinToken)) {
+      res.status(401).json({ error: 'Please unlock the Admin Console with your current PIN first.' });
+      return;
+    }
+    if (getPinSource() === 'env') {
+      res.status(400).json({
+        error: 'ADMIN_PIN is currently managed via Settings → Secrets. Update it there to change the PIN.',
+      });
+      return;
+    }
+    const { currentPin, newPin } = req.body ?? {};
+    if (!isValidFourDigitPin(currentPin) || !isValidFourDigitPin(newPin)) {
+      res.status(400).json({ error: 'Both current and new PINs must be exactly 4 digits.' });
+      return;
+    }
+    if (!checkPinMatch(currentPin)) {
+      res.status(401).json({ error: 'Current PIN is incorrect.' });
+      return;
+    }
+    try {
+      const hash = hashAdminPin(newPin);
+      fs.writeFileSync(
+        ADMIN_PIN_FILE,
+        JSON.stringify({ hash, updatedAt: Date.now() }, null, 2),
+        { mode: 0o600 }
+      );
+      const session = issuePinSessionToken(ownerEmail);
+      res.json({ ok: true, ...session, source: 'saved' });
+    } catch (err) {
+      console.error('Admin PIN change error:', err);
+      res.status(500).json({ error: 'Could not update Admin PIN.' });
+    }
+  });
+
+  // Extract readable text from an uploaded PDF question sheet (owner admin + PIN session!)
+  app.post('/api/admin/parse-pdf', async (req: Request, res: Response) => {
+    const ownerEmail = await verifyOwnerAdminRequest(req);
+    if (!ownerEmail) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    const pinToken = String(req.headers['x-admin-pin-token'] || '');
+    if (!verifyPinSessionToken(pinToken)) {
+      res.status(401).json({
+        error: 'Admin Console is locked. Please unlock with your 4-digit PIN first.',
+      });
+      return;
+    }
+    const { dataUrl } = req.body ?? {};
+    if (typeof dataUrl !== 'string' || !dataUrl.includes('base64,')) {
+      res.status(400).json({ error: 'Please upload a valid PDF file.' });
+      return;
+    }
+    const base64Part = dataUrl.split('base64,')[1] || '';
+    const buffer = Buffer.from(base64Part, 'base64');
+    if (buffer.length === 0 || buffer.length > 8 * 1024 * 1024) {
+      res.status(413).json({ error: 'PDF file must be 8 MB or smaller.' });
+      return;
+    }
+    // Check %PDF- magic bytes
+    if (buffer.slice(0, 5).toString('ascii') !== '%PDF-') {
+      res.status(400).json({ error: 'Uploaded file is not a valid PDF document.' });
+      return;
+    }
+    try {
+      const result = await extractText(new Uint8Array(buffer), { mergePages: true });
+      const text = Array.isArray(result.text)
+        ? result.text.join('\n')
+        : String(result.text || '');
+      if (text.trim().length < 20) {
+        res.status(422).json({
+          error:
+            'This PDF appears to be scanned images without selectable text. Use "Paste Questions" with typed text, or upload a digital PDF.',
+        });
+        return;
+      }
+      res.json({ text, totalPages: result.totalPages || 1 });
+    } catch (err) {
+      console.error('PDF parse error:', err);
+      res.status(500).json({
+        error: 'Could not read that PDF. Make sure it is not password-protected.',
+      });
+    }
+  });
+
+  // Server-side AI generation of original Possible JAMB Questions (owner admin + PIN session!)
+  app.post('/api/ai/generate-questions', async (req: Request, res: Response) => {
+    const ownerEmail = await verifyOwnerAdminRequest(req);
+    if (!ownerEmail) {
+      res.status(403).json({
+        error: 'Access denied. Only the verified owner administrator can generate questions.',
+      });
+      return;
+    }
+    const pinToken = String(req.headers['x-admin-pin-token'] || '');
+    if (!verifyPinSessionToken(pinToken)) {
+      res.status(401).json({
+        error: 'Admin Console is locked. Please unlock with your 4-digit PIN first.',
+      });
+      return;
+    }
+    if (!aiClient) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets to generate AI practice questions.',
+      });
+      return;
+    }
+
+    const { subjectId, topicName, subtopicName, difficulty, count } = req.body ?? {};
+    const safeSubject = String(subjectId || '').toLowerCase();
+    if (!ALLOWED_SUBJECTS.has(safeSubject)) {
+      res.status(400).json({ error: 'Invalid subject selected.' });
+      return;
+    }
+
+    const safeTopic = String(topicName || '').trim().slice(0, 120);
+    const safeSubtopic = String(subtopicName || '').trim().slice(0, 120);
+    const safeDifficulty = ['easy', 'medium', 'hard'].includes(difficulty)
+      ? difficulty
+      : 'medium';
+    const safeCount = Math.max(1, Math.min(10, Number(count) || 5));
+
+    if (!safeTopic) {
+      res.status(400).json({ error: 'Please provide a valid topic name.' });
+      return;
+    }
+
+    try {
+      const subjectLabel =
+        safeSubject === 'english'
+          ? 'English Language'
+          : safeSubject.charAt(0).toUpperCase() + safeSubject.slice(1);
+
+      const prompt = [
+        `Generate ${safeCount} original, syllabus-aligned JAMB UTME style multiple-choice practice questions for ${subjectLabel}.`,
+        `Topic: ${safeTopic}.`,
+        safeSubtopic ? `Subtopic focus: ${safeSubtopic}.` : '',
+        `Difficulty: ${safeDifficulty}.`,
+        'Requirements:',
+        '- Each question MUST be original (NOT copied or fabricated as a historical JAMB past question).',
+        '- Provide EXACTLY 4 options (optionA, optionB, optionC, optionD).',
+        '- Provide correctAnswer as one of "A", "B", "C", or "D".',
+        '- Provide a VERY short, crisp explanation (1–2 sentences max). For Mathematics, Physics, or Chemistry calculations, show the brief step-by-step calculation showing how the answer is obtained.',
+        '- For Mathematics/Physics/Chemistry equations, use clean LaTeX wrapped in single $...$ (e.g., $\\frac{x^2 - 1}{x - 1}$ or $\\sqrt{16}$).',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const interaction = await aiClient.interactions.create({
+        model: 'gemini-helium',
+        input: prompt,
+        system_instruction:
+          'You are a senior Nigerian JAMB UTME curriculum author for science students. Write accurate, clear, original practice questions aligned to the official UTME syllabus.',
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                questionText: { type: 'string' },
+                optionA: { type: 'string' },
+                optionB: { type: 'string' },
+                optionC: { type: 'string' },
+                optionD: { type: 'string' },
+                correctAnswer: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
+                explanation: { type: 'string' },
+                subtopic: { type: 'string' },
+              },
+              required: [
+                'questionText',
+                'optionA',
+                'optionB',
+                'optionC',
+                'optionD',
+                'correctAnswer',
+                'explanation',
+                'subtopic',
+              ],
+            },
+          },
+        },
+      });
+
+      const raw = interaction.output_text?.trim() || '[]';
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) {
+        res.status(502).json({ error: 'Unexpected AI response format.' });
+        return;
+      }
+
+      const items = parsed.slice(0, safeCount).map((q: Record<string, unknown>, idx: number) => ({
+        id: `ai-${safeSubject}-${Date.now()}-${idx}`,
+        subjectId: safeSubject,
+        topicName: safeTopic,
+        subtopic: String(q.subtopic || safeSubtopic || safeTopic).slice(0, 120),
+        text: String(q.questionText || '').slice(0, 1200),
+        options: {
+          A: String(q.optionA || '').slice(0, 300),
+          B: String(q.optionB || '').slice(0, 300),
+          C: String(q.optionC || '').slice(0, 300),
+          D: String(q.optionD || '').slice(0, 300),
+        },
+        correctAnswer: ['A', 'B', 'C', 'D'].includes(String(q.correctAnswer))
+          ? String(q.correctAnswer)
+          : 'A',
+        explanation: String(q.explanation || '').slice(0, 1500),
+        difficulty: safeDifficulty,
+        sourceType: 'ai_possible',
+        sourceReference: 'AI-generated syllabus practice (Pending Admin Review)',
+        status: 'draft',
+        examYear: null,
+        createdAt: Date.now(),
+      }));
+
+      res.json({ questions: items });
+    } catch (err) {
+      console.error('Gemini generation error:', err);
+      res.status(502).json({
+        error: 'Failed to generate AI practice questions. Verify GEMINI_API_KEY and try again.',
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // AI Subject Learning Mode — Textbook Chapters with Persistent Shared Cache
+  // ---------------------------------------------------------------------------
+  const STUDY_LESSONS_FILE = path.resolve(ROOT_DIR, 'data', 'study_lessons.json');
+
+  const readLessonsCache = (): Record<string, Record<string, unknown>> => {
+    try {
+      if (!fs.existsSync(STUDY_LESSONS_FILE)) return {};
+      const raw = fs.readFileSync(STUDY_LESSONS_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const writeLessonsCache = (cache: Record<string, Record<string, unknown>>) => {
+    fs.mkdirSync(path.dirname(STUDY_LESSONS_FILE), { recursive: true });
+    fs.writeFileSync(STUDY_LESSONS_FILE, JSON.stringify(cache, null, 2), { mode: 0o600 });
+  };
+
+  // ---------------------------------------------------------------------------
+  // Concise Short Explanations & Math Workings — Fast In-Memory + Disk Cache
+  // ---------------------------------------------------------------------------
+  const QUESTION_EXPLANATIONS_FILE = path.resolve(ROOT_DIR, 'data', 'question_explanations.json');
+
+  const explanationsCacheMap = new Map<string, string>();
+  try {
+    if (fs.existsSync(QUESTION_EXPLANATIONS_FILE)) {
+      const raw = fs.readFileSync(QUESTION_EXPLANATIONS_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof v === 'string' && v.trim()) {
+            explanationsCacheMap.set(k, v.trim());
+          }
+        }
+      }
+    }
+  } catch {
+    // Start with empty in-memory cache if disk file is missing/corrupt
+  }
+
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let flushInProgress = false;
+  let flushPending = false;
+
+  const flushExplanationsToDisk = async () => {
+    if (flushInProgress) {
+      flushPending = true;
+      return;
+    }
+    flushInProgress = true;
+    try {
+      await fs.promises.mkdir(path.dirname(QUESTION_EXPLANATIONS_FILE), { recursive: true });
+      const snapshot = Object.fromEntries(explanationsCacheMap.entries());
+      await fs.promises.writeFile(
+        QUESTION_EXPLANATIONS_FILE,
+        JSON.stringify(snapshot, null, 2),
+        { mode: 0o600 }
+      );
+    } catch (err) {
+      console.error('Failed to persist explanations cache:', err);
+    } finally {
+      flushInProgress = false;
+      if (flushPending) {
+        flushPending = false;
+        scheduleExplanationsFlush();
+      }
+    }
+  };
+
+  const scheduleExplanationsFlush = () => {
+    if (flushTimer) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      void flushExplanationsToDisk();
+    }, 500);
+  };
+
+  const inflightExplainMap = new Map<string, Promise<string>>();
+
+  const EXPLAIN_FAST_MODEL = 'gemini-3.5-flash-lite';
+
+  type ExplainInput = {
+    id: string;
+    subjectId: string;
+    text: string;
+    options: Record<string, string>;
+    correctAnswer: string;
+  };
+
+  const formatSubjectName = (subjectId: string) =>
+    subjectId === 'english'
+      ? 'English Language'
+      : subjectId.charAt(0).toUpperCase() + subjectId.slice(1);
+
+  const generateSingleShortExplanation = async (item: ExplainInput): Promise<string> => {
+    if (!aiClient) {
+      throw new Error('GEMINI_API_KEY is not configured on the server.');
+    }
+    const subj = formatSubjectName(item.subjectId);
+    const opts = ['A', 'B', 'C', 'D']
+      .map((k) => `${k}. ${String(item.options?.[k] || '').trim()}`)
+      .join(' | ');
+
+    const interaction = await aiClient.interactions.create({
+      model: EXPLAIN_FAST_MODEL,
+      system_instruction:
+        'Write a very short, direct Nigerian UTME answer explanation (1-2 short sentences, ~15-35 words max). No preamble like "The correct answer is...". For calculations/math, show brief steps using inline LaTeX ($...$) and verify arithmetic. Output plain text only.',
+      input: `Subject: ${subj}\nQ: ${item.text}\nOptions: ${opts}\nCorrect: ${item.correctAnswer}`,
+      generation_config: {
+        thinking_level: 'minimal',
+        max_output_tokens: 180,
+      },
+      store: false,
+    });
+
+    const cleaned = String(interaction.output_text || '')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .replace(/^["'`]+|["'`]+$/g, '')
+      .slice(0, 600);
+    return cleaned;
+  };
+
+  const generateShortExplanationsBatch = async (
+    items: ExplainInput[]
+  ): Promise<Array<{ id: string; explanation: string }>> => {
+    if (!aiClient) {
+      throw new Error('GEMINI_API_KEY is not configured on the server.');
+    }
+
+    const formatted = items
+      .map((item, i) => {
+        const subj = formatSubjectName(item.subjectId);
+        const opts = ['A', 'B', 'C', 'D']
+          .map((k) => `${k}. ${String(item.options?.[k] || '').trim()}`)
+          .join(' | ');
+        return `[#${i + 1} | ID: ${item.id} | Subject: ${subj}]\nQuestion: ${item.text}\nOptions: ${opts}\nCorrect Option: ${item.correctAnswer}`;
+      })
+      .join('\n\n');
+
+    const interaction = await aiClient.interactions.create({
+      model: EXPLAIN_FAST_MODEL,
+      system_instruction: [
+        'You write ultra-concise, student-friendly Nigerian UTME CBT answer explanations.',
+        'Strict rules:',
+        '- Keep EVERY explanation VERY SHORT: 1 to 2 short lines max (no fluff, no "The correct answer is..." preamble).',
+        '- For conceptual questions (Biology, English, theory Chemistry/Physics): give the exact short reason why that option is correct in ~12–28 words.',
+        '- For Mathematics and ANY calculation question in Physics or Chemistry: ALWAYS show the brief step-by-step calculation showing how you got the answer (double-check all arithmetic!). Use clean inline LaTeX wrapped in single $...$ (e.g., Add 3: $2x = 10 \\Rightarrow x = 5$.).',
+        '- Keep language simple and direct for secondary school students.',
+        '- Return EXACTLY one entry per input question ID.',
+      ].join('\n'),
+      input: `Write a very short explanation (with brief calculation where numerical/math) for each question below:\n\n${formatted}`,
+      generation_config: { thinking_level: 'low' },
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            explanations: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' },
+                  explanation: { type: 'string' },
+                },
+                required: ['id', 'explanation'],
+              },
+            },
+          },
+          required: ['explanations'],
+        },
+      },
+    });
+
+    const jsonText = (interaction.output_text || '{}').trim();
+    const parsed = JSON.parse(jsonText) as {
+      explanations?: Array<{ id?: string; explanation?: string }>;
+    };
+    const list = Array.isArray(parsed.explanations) ? parsed.explanations : [];
+    const allowedIds = new Set(items.map((x) => x.id));
+    return list
+      .map((entry) => ({
+        id: String(entry.id || '').trim(),
+        explanation: String(entry.explanation || '').trim().replace(/\s+/g, ' ').slice(0, 600),
+      }))
+      .filter((entry) => allowedIds.has(entry.id) && entry.explanation.length >= 6);
+  };
+
+  app.post('/api/ai/explain-cache', (req: Request, res: Response) => {
+    const rawIds = Array.isArray(req.body?.questionIds) ? req.body.questionIds : [];
+    const explanations: Record<string, string> = {};
+    for (const raw of rawIds.slice(0, 80)) {
+      const safeId = String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120);
+      if (!safeId) continue;
+      const hit = explanationsCacheMap.get(safeId);
+      if (hit) explanations[safeId] = hit;
+    }
+    res.json({ explanations });
+  });
+
+  const explainRateMap = new Map<string, { count: number; resetAt: number }>();
+  const moderateRateMap = new Map<string, { count: number; resetAt: number }>();
+
+  const checkRateLimit = (
+    map: Map<string, { count: number; resetAt: number }>,
+    key: string,
+    maxPerMin: number
+  ): boolean => {
+    const now = Date.now();
+    const rec = map.get(key);
+    if (!rec || now >= rec.resetAt) {
+      map.set(key, { count: 1, resetAt: now + 60_000 });
+      return true;
+    }
+    if (rec.count >= maxPerMin) return false;
+    rec.count += 1;
+    return true;
+  };
+
+  // Pure English + Anti-Pidgin + Anti-Shorthand moderation for text AND voice notes
+  app.post('/api/chat/moderate', async (req: Request, res: Response) => {
+    const caller = await verifySignedInRequest(req);
+    if (!caller || !caller.emailVerified) {
+      res.status(401).json({
+        allowed: false,
+        reason: 'Please sign in with a verified email account to send messages.',
+      });
+      return;
+    }
+    if (!checkRateLimit(moderateRateMap, caller.uid, 30)) {
+      res.status(429).json({
+        allowed: false,
+        reason: 'You are sending messages too quickly. Please wait a moment and try again.',
+      });
+      return;
+    }
+
+    const { type, text, audioUrl } = req.body ?? {};
+
+    if (type === 'text') {
+      const cleanText = String(text || '').trim().slice(0, 1200);
+      if (!cleanText) {
+        res.status(400).json({ allowed: false, reason: 'Message cannot be empty.' });
+        return;
+      }
+      // 1. Instant deterministic filter (catches u, ur, r, pls, wat, Pidgin, insults)
+      const localCheck = checkPureEnglishText(cleanText);
+      if (!localCheck.allowed) {
+        res.json({
+          allowed: false,
+          reason: localCheck.reason,
+          suggestion: localCheck.suggestion,
+        });
+        return;
+      }
+      // 2. AI semantic check for subtle Pidgin English or disguised shorthand
+      if (!aiClient) {
+        res.json({ allowed: true });
+        return;
+      }
+      try {
+        const interaction = await aiClient.interactions.create({
+          model: EXPLAIN_FAST_MODEL,
+          system_instruction: [
+            'You are a strict English-only moderator for a Nigerian JAMB UTME science student study group.',
+            'Reject (allowed: false) if the message contains ANY of the following:',
+            '1. Nigerian Pidgin English (e.g. "no be small", "you don try", "e go better", "make we", "na him", "wetin", "abeg", "dey", etc.).',
+            '2. Text-message shorthand or abbreviated words (e.g. "u" for "you", "ur", "r", "pls", "thx", "wat", "b4", "cuz", "idk", "lol", "gm", "wanna", "gonna", etc.).',
+            '3. Insults, harassment, bullying, profanity, or disrespectful speech.',
+            'ALLOW standard English, greetings, polite questions, option letters like "option B", and math/science formulas or units (like "x = 5", "10 N", "H2O").',
+            'If denied, give a short, polite, clear reason explaining what was denied and how to say it in full standard English.',
+          ].join('\n'),
+          input: `Check this study group message:\n"${cleanText}"`,
+          generation_config: { thinking_level: 'minimal' },
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                allowed: { type: 'boolean' },
+                reason: { type: 'string' },
+                suggestion: { type: 'string' },
+              },
+              required: ['allowed', 'reason'],
+            },
+          },
+        });
+        const parsed = JSON.parse((interaction.output_text || '{}').trim()) as {
+          allowed?: boolean;
+          reason?: string;
+          suggestion?: string;
+        };
+        if (parsed.allowed === false) {
+          res.json({
+            allowed: false,
+            reason:
+              String(parsed.reason || '').slice(0, 260) ||
+              'Denied: Only pure, standard English is allowed in Study Chat.',
+            suggestion: String(parsed.suggestion || '').slice(0, 200) || undefined,
+          });
+          return;
+        }
+        res.json({ allowed: true });
+      } catch (err) {
+        console.warn('Text moderation AI fallback (allowing clean deterministic text):', err);
+        res.json({ allowed: true });
+      }
+      return;
+    }
+
+    if (type === 'voice') {
+      const dataUrl = String(audioUrl || '');
+      const m = dataUrl.match(/^data:(audio\/[a-zA-Z0-9.+-]+)(?:;[^,]*)?;base64,([A-Za-z0-9+/=]+)$/);
+      if (!m || dataUrl.length > 460000) {
+        res.status(400).json({ allowed: false, reason: 'Invalid voice note format.' });
+        return;
+      }
+      if (!aiClient) {
+        res.json({ allowed: true });
+        return;
+      }
+      const mimeType = m[1].toLowerCase();
+      const base64Audio = m[2];
+      try {
+        const interaction = await aiClient.interactions.create({
+          model: EXPLAIN_FAST_MODEL,
+          system_instruction: [
+            'You transcribe and moderate voice notes for a Nigerian JAMB UTME science study group.',
+            'Listen to the audio and transcribe what is spoken.',
+            'Deny (allowed: false) if the speaker uses:',
+            '1. Nigerian Pidgin English (even a single phrase like "wetin", "abeg", "no wahala", "i dey", "how far", "make we", "e don", "na so", "comot", etc.).',
+            '2. Insults, abuse, shouting, profanity, or disrespectful language.',
+            'Allow clear, polite standard English (Nigerian English accent is completely welcome as long as the grammar and words are standard English!).',
+            'If audio is mostly silence or unintelligible noise, deny politely asking them to re-record clearly in English.',
+          ].join('\n'),
+          input: [
+            {
+              type: 'text',
+              text: 'Listen to this study group voice note, transcribe it, and decide if it strictly uses polite standard English (no Pidgin English, no abuse).',
+            },
+            {
+              type: 'audio',
+              data: base64Audio,
+              mime_type: mimeType,
+            },
+          ],
+          generation_config: { thinking_level: 'minimal' },
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                allowed: { type: 'boolean' },
+                transcript: { type: 'string' },
+                reason: { type: 'string' },
+              },
+              required: ['allowed', 'transcript', 'reason'],
+            },
+          },
+        });
+        const parsed = JSON.parse((interaction.output_text || '{}').trim()) as {
+          allowed?: boolean;
+          transcript?: string;
+          reason?: string;
+        };
+        const transcript = String(parsed.transcript || '').trim();
+        // Also run our strict deterministic Pidgin check on the transcript
+        if (transcript) {
+          const transcriptCheck = checkPureEnglishText(transcript);
+          if (!transcriptCheck.allowed) {
+            res.json({
+              allowed: false,
+              reason:
+                'Denied: Your voice note contained Pidgin English or disrespectful language. Please re-record in pure standard English.',
+              transcript: transcript.slice(0, 200),
+            });
+            return;
+          }
+        }
+        if (parsed.allowed === false) {
+          res.json({
+            allowed: false,
+            reason:
+              String(parsed.reason || '').slice(0, 260) ||
+              'Denied: Voice notes must be spoken in clear, polite standard English (no Pidgin English).',
+            transcript: transcript.slice(0, 200),
+          });
+          return;
+        }
+        res.json({ allowed: true, transcript: transcript.slice(0, 200) });
+      } catch (err) {
+        console.warn('Voice note moderation check failed:', err);
+        res.status(503).json({
+          allowed: false,
+          reason:
+            'Could not verify this voice note for pure English right now. Please try sending again in a moment.',
+        });
+      }
+      return;
+    }
+
+    res.status(400).json({ allowed: false, reason: 'Invalid moderation type.' });
+  });
+
+  // Safely serve stored AI-converted WAV voice notes
+  app.get('/api/chat/voice/:filename', (req: Request, res: Response) => {
+    const filename = String(req.params.filename || '');
+    if (!/^[a-zA-Z0-9_-]+\.wav$/.test(filename)) {
+      res.status(400).json({ error: 'Invalid voice filename.' });
+      return;
+    }
+    const targetPath = path.resolve(VOICE_DIR, filename);
+    if (!targetPath.startsWith(VOICE_DIR + path.sep) || !fs.existsSync(targetPath)) {
+      res.status(404).json({ error: 'Voice note not found.' });
+      return;
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', 'audio/wav');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.sendFile(targetPath);
+  });
+
+  const estimateWavDurationSec = (wavBuffer: Buffer): number => {
+    try {
+      if (
+        wavBuffer.length >= 44 &&
+        wavBuffer.toString('ascii', 0, 4) === 'RIFF' &&
+        wavBuffer.toString('ascii', 8, 12) === 'WAVE'
+      ) {
+        const byteRate = wavBuffer.readUInt32LE(28);
+        let offset = 12;
+        while (offset + 8 <= wavBuffer.length) {
+          const chunkId = wavBuffer.toString('ascii', offset, offset + 4);
+          const chunkSize = wavBuffer.readUInt32LE(offset + 4);
+          if (chunkId === 'data' && byteRate > 0) {
+            return Math.max(1, Math.min(180, Math.round(chunkSize / byteRate)));
+          }
+          offset += 8 + chunkSize;
+        }
+        if (byteRate > 0) {
+          return Math.max(1, Math.min(180, Math.round((wavBuffer.length - 44) / byteRate)));
+        }
+      }
+    } catch {
+      // Fallback below
+    }
+    // 24kHz mono 16-bit PCM = 48,000 bytes/sec
+    return Math.max(1, Math.min(180, Math.round(Math.max(0, wavBuffer.length - 44) / 48000)));
+  };
+
+  // Owner-only: convert recorded voice note OR typed script into a clear Nigerian male AI voice
+  app.post('/api/chat/ai-voice', async (req: Request, res: Response) => {
+    const caller = await verifySignedInRequest(req);
+    if (!caller) {
+      res.status(401).json({ error: 'Please sign in first.' });
+      return;
+    }
+    if (!caller.emailVerified || caller.email !== OWNER_ADMIN_EMAIL) {
+      res.status(403).json({
+        error: 'Access denied. Only the TopicEdge UTME owner can use the AI voice studio.',
+      });
+      return;
+    }
+    if (!audioAi) {
+      res.status(503).json({
+        error: 'AI voice service is not configured on the server right now.',
+      });
+      return;
+    }
+
+    const { mode, audioUrl, text, voice } = req.body ?? {};
+    const safeVoice: 'Charon' | 'Fenrir' | 'Puck' =
+      voice === 'Fenrir' || voice === 'Puck' ? voice : 'Charon';
+
+    let finalTranscript = '';
+
+    if (mode === 'audio') {
+      const dataUrl = String(audioUrl || '');
+      const m = dataUrl.match(/^data:(audio\/[a-zA-Z0-9.+-]+)(?:;[^,]*)?;base64,([A-Za-z0-9+/=]+)$/);
+      if (!m || dataUrl.length > 8_000_000) {
+        res.status(400).json({ error: 'Please record a short voice note first (max ~60 seconds).' });
+        return;
+      }
+      const rawMime = m[1].toLowerCase();
+      const mimeType =
+        rawMime === 'audio/x-m4a' || rawMime === 'audio/mp4'
+          ? 'audio/mp4'
+          : rawMime === 'audio/ogg'
+          ? 'audio/ogg'
+          : rawMime === 'audio/wav' || rawMime === 'audio/wave'
+          ? 'audio/wav'
+          : 'audio/webm';
+      const base64Audio = m[2];
+      try {
+        const tx = await audioAi.interactions.create({
+          model: 'gemini-3.5-transcribe',
+          input: [
+            {
+              type: 'audio',
+              data: base64Audio,
+              mime_type: mimeType,
+            },
+            {
+              type: 'text',
+              text: 'Transcribe this audio accurately into clean, natural, standard English. Output only the spoken words with proper punctuation, no commentary.',
+            },
+          ],
+          store: false,
+        });
+        finalTranscript = String(tx.output_text || '')
+          .trim()
+          .replace(/^["'`]+|["'`]+$/g, '')
+          .slice(0, 1200);
+        if (!finalTranscript || finalTranscript.length < 2) {
+          res.status(422).json({
+            error: 'Could not hear clear speech in that recording. Please speak closer to the microphone and try again.',
+          });
+          return;
+        }
+      } catch (err) {
+        console.error('AI voice transcription error:', err);
+        res.status(502).json({
+          error: 'Could not transcribe your recording right now. Please try again or type your message.',
+        });
+        return;
+      }
+    } else if (mode === 'text') {
+      finalTranscript = String(text || '').trim().slice(0, 1200);
+      if (finalTranscript.length < 2) {
+        res.status(400).json({ error: 'Type the message you want spoken in Nigerian male AI voice.' });
+        return;
+      }
+    } else {
+      res.status(400).json({ error: 'Invalid voice conversion mode.' });
+      return;
+    }
+
+    const stylePrompt =
+      'Speak as a clear, warm, confident, articulate educated Nigerian male educator speaking to JAMB science students. Natural Nigerian English accent, crisp studio clarity, smooth steady pacing, friendly authoritative tone.';
+
+    const synthesizeWithLanguage = async (language: string) =>
+      audioAi.interactions.create({
+        model: 'gemini-3.8-flash-lite-tts',
+        input: [
+          {
+            type: 'text',
+            text: finalTranscript,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: stylePrompt,
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [{ language, voice: safeVoice }],
+        },
+        store: false,
+      });
+
+    try {
+      let tts;
+      try {
+        tts = await synthesizeWithLanguage('en-NG');
+      } catch {
+        // Fallback if en-NG BCP-47 tag is not supported on this endpoint version
+        tts = await synthesizeWithLanguage('en-GB');
+      }
+
+      const base64Wav = String(tts.output_audio?.data || '');
+      if (!base64Wav) {
+        res.status(502).json({ error: 'AI voice did not return audio. Please try again.' });
+        return;
+      }
+      const wavBuffer = Buffer.from(base64Wav, 'base64');
+      if (wavBuffer.length < 100 || wavBuffer.length > 12 * 1024 * 1024) {
+        res.status(502).json({ error: 'Generated voice note had an invalid size. Try a shorter message.' });
+        return;
+      }
+
+      const filename = `ai-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.wav`;
+      const targetPath = path.resolve(VOICE_DIR, filename);
+      if (!targetPath.startsWith(VOICE_DIR + path.sep)) {
+        res.status(500).json({ error: 'Invalid voice file destination.' });
+        return;
+      }
+      fs.writeFileSync(targetPath, wavBuffer);
+
+      res.status(201).json({
+        audioUrl: `/api/chat/voice/${filename}`,
+        transcript: finalTranscript,
+        durationSec: estimateWavDurationSec(wavBuffer),
+        voice: safeVoice,
+      });
+    } catch (err) {
+      console.error('AI voice TTS error:', err);
+      res.status(502).json({
+        error: 'Could not generate the Nigerian male AI voice right now. Please try again.',
+      });
+    }
+  });
+
+  // Owner-only: generate 3 tough original JAMB UTME questions per subject (15 total) for TopicEdge Competition
+  app.post('/api/competition/generate-tough-questions', async (req: Request, res: Response) => {
+    const caller = await verifySignedInRequest(req);
+    if (!caller) {
+      res.status(401).json({ error: 'Please sign in first.' });
+      return;
+    }
+    if (!caller.emailVerified || caller.email !== OWNER_ADMIN_EMAIL) {
+      res.status(403).json({
+        error: 'Access denied. Only the TopicEdge UTME owner can generate competition rounds.',
+      });
+      return;
+    }
+    if (!aiClient) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured on the server right now.',
+      });
+      return;
+    }
+
+    const subjects: Array<'english' | 'biology' | 'chemistry' | 'physics' | 'mathematics'> = [
+      'english',
+      'biology',
+      'chemistry',
+      'physics',
+      'mathematics',
+    ];
+    const perSubject = 3;
+    const roundSeed = Date.now();
+
+    try {
+      const results = await Promise.all(
+        subjects.map(async (subj) => {
+          const subjectLabel =
+            subj === 'english'
+              ? 'English Language'
+              : subj.charAt(0).toUpperCase() + subj.slice(1);
+          const prompt = [
+            `Generate exactly ${perSubject} CHALLENGING, exam-grade, original JAMB UTME competition questions for ${subjectLabel}.`,
+            'These are the tough tie-breaker questions for a Nigerian Saturday national UTME science competition.',
+            'Rules:',
+            '- Must be HARD difficulty and syllabus-accurate for Nigerian JAMB UTME.',
+            '- Must be completely original (NOT copied from historical past questions).',
+            '- Provide EXACTLY 4 options (optionA, optionB, optionC, optionD) with plausible distractors.',
+            '- Double-check every calculation and correctAnswer.',
+            '- Provide a concise 1–2 sentence explanation (show quick calculation steps using inline $...$ LaTeX for math/science calculations).',
+          ].join('\n');
+
+          const interaction = await aiClient.interactions.create({
+            model: 'gemini-helium',
+            input: prompt,
+            system_instruction:
+              'You are a senior Nigerian JAMB UTME competition examiner creating challenging, accurate, fair multiple-choice questions for top science students.',
+            store: false,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    questionText: { type: 'string' },
+                    optionA: { type: 'string' },
+                    optionB: { type: 'string' },
+                    optionC: { type: 'string' },
+                    optionD: { type: 'string' },
+                    correctAnswer: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
+                    explanation: { type: 'string' },
+                  },
+                  required: [
+                    'questionText',
+                    'optionA',
+                    'optionB',
+                    'optionC',
+                    'optionD',
+                    'correctAnswer',
+                    'explanation',
+                  ],
+                },
+              },
+            },
+          });
+
+          const parsed = JSON.parse(interaction.output_text?.trim() || '[]');
+          if (!Array.isArray(parsed)) return [];
+          return parsed.slice(0, perSubject).map((q: Record<string, unknown>, idx: number) => ({
+            id: `comp-ai-${subj}-${roundSeed}-${idx + 1}`,
+            subjectId: subj,
+            text: String(q.questionText || '').trim().slice(0, 1200),
+            options: {
+              A: String(q.optionA || '').trim().slice(0, 300),
+              B: String(q.optionB || '').trim().slice(0, 300),
+              C: String(q.optionC || '').trim().slice(0, 300),
+              D: String(q.optionD || '').trim().slice(0, 300),
+            },
+            correctAnswer: ['A', 'B', 'C', 'D'].includes(String(q.correctAnswer).toUpperCase())
+              ? String(q.correctAnswer).toUpperCase()
+              : 'A',
+            explanation: String(q.explanation || '').trim().slice(0, 1000),
+            sourceType: 'ai_tough' as const,
+            examYear: null,
+          }));
+        })
+      );
+
+      const questions = results.flat().filter((q) => q.text.length >= 10);
+      if (questions.length < 5) {
+        res.status(502).json({
+          error: 'Could not generate enough tough competition questions. Please try again.',
+        });
+        return;
+      }
+
+      res.json({ questions });
+    } catch (err) {
+      console.error('Competition tough question generation error:', err);
+      res.status(502).json({
+        error: 'Could not generate tough AI competition questions right now. Please try again.',
+      });
+    }
+  });
+
+  // Owner-only: synthesize the weekly Saturday champion motivational voice note in Nigerian male AI voice
+  app.post('/api/competition/winner-voice', async (req: Request, res: Response) => {
+    const caller = await verifySignedInRequest(req);
+    if (!caller) {
+      res.status(401).json({ error: 'Please sign in first.' });
+      return;
+    }
+    if (!caller.emailVerified || caller.email !== OWNER_ADMIN_EMAIL) {
+      res.status(403).json({
+        error: 'Access denied. Only the TopicEdge UTME owner can generate the winner voice note.',
+      });
+      return;
+    }
+    if (!audioAi) {
+      res.status(503).json({
+        error: 'AI voice service is not configured on the server right now.',
+      });
+      return;
+    }
+
+    const { winnerName, weekLabel } = req.body ?? {};
+    const safeName = String(winnerName || 'Champion').trim().slice(0, 80) || 'Champion';
+    const safeWeek = String(weekLabel || '').trim().slice(0, 80);
+    const script = buildWinnerSpeechScript(safeName, safeWeek || undefined);
+
+    const stylePrompt =
+      'Speak as a warm, proud, inspiring educated Nigerian male educator congratulating the #1 weekly student champion. Natural Nigerian English accent, clear studio quality, heartfelt encouraging pacing.';
+
+    const synthesizeWinner = async (language: string) =>
+      audioAi.interactions.create({
+        model: 'gemini-3.8-flash-lite-tts',
+        input: [
+          {
+            type: 'text',
+            text: script,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: stylePrompt,
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [{ language, voice: 'Charon' }],
+        },
+        store: false,
+      });
+
+    try {
+      let tts;
+      try {
+        tts = await synthesizeWinner('en-NG');
+      } catch {
+        tts = await synthesizeWinner('en-GB');
+      }
+
+      const base64Wav = String(tts.output_audio?.data || '');
+      if (!base64Wav) {
+        res.status(502).json({ error: 'AI voice did not return audio. Please try again.' });
+        return;
+      }
+      const wavBuffer = Buffer.from(base64Wav, 'base64');
+      if (wavBuffer.length < 100 || wavBuffer.length > 12 * 1024 * 1024) {
+        res.status(502).json({ error: 'Generated winner voice note had an invalid size.' });
+        return;
+      }
+
+      const filename = `winner-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.wav`;
+      const targetPath = path.resolve(VOICE_DIR, filename);
+      if (!targetPath.startsWith(VOICE_DIR + path.sep)) {
+        res.status(500).json({ error: 'Invalid voice file destination.' });
+        return;
+      }
+      fs.writeFileSync(targetPath, wavBuffer);
+
+      res.status(201).json({
+        voiceUrl: `/api/chat/voice/${filename}`,
+        voiceTranscript: script,
+        voiceDurationSec: estimateWavDurationSec(wavBuffer),
+      });
+    } catch (err) {
+      console.error('Winner voice TTS error:', err);
+      res.status(502).json({
+        error: 'Could not generate the Nigerian male winner voice note right now. Please try again.',
+      });
+    }
+  });
+
+  app.post('/api/ai/explain-question', async (req: Request, res: Response) => {
+    const clientIp = String(req.ip || req.socket.remoteAddress || 'anon');
+    if (!checkRateLimit(explainRateMap, clientIp, 20)) {
+      res.status(429).json({ error: 'Too many explanation requests. Please wait a minute.' });
+      return;
+    }
+    const { questionId, subjectId, text, options, correctAnswer } = req.body ?? {};
+    const safeId = String(questionId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120);
+    const safeSubject = String(subjectId || '').toLowerCase();
+    const safeText = String(text || '').trim().slice(0, 1500);
+    const safeAns = String(correctAnswer || '').trim().toUpperCase();
+
+    if (!safeId || !ALLOWED_SUBJECTS.has(safeSubject) || !safeText || !['A', 'B', 'C', 'D'].includes(safeAns)) {
+      res.status(400).json({ error: 'Invalid question details.' });
+      return;
+    }
+
+    const cached = explanationsCacheMap.get(safeId);
+    if (cached) {
+      res.json({ explanation: cached, cached: true });
+      return;
+    }
+
+    if (!aiClient) {
+      res.status(503).json({
+        error: 'Short explanation service is not configured right now.',
+      });
+      return;
+    }
+
+    try {
+      let pending = inflightExplainMap.get(safeId);
+      if (!pending) {
+        const safeOpts = {
+          A: String(options?.A || '').trim().slice(0, 400),
+          B: String(options?.B || '').trim().slice(0, 400),
+          C: String(options?.C || '').trim().slice(0, 400),
+          D: String(options?.D || '').trim().slice(0, 400),
+        };
+        pending = generateSingleShortExplanation({
+          id: safeId,
+          subjectId: safeSubject,
+          text: safeText,
+          options: safeOpts,
+          correctAnswer: safeAns,
+        }).then((explanation) => {
+          if (explanation.length >= 6) {
+            explanationsCacheMap.set(safeId, explanation);
+            scheduleExplanationsFlush();
+          }
+          return explanation;
+        });
+        inflightExplainMap.set(safeId, pending);
+        pending.finally(() => {
+          inflightExplainMap.delete(safeId);
+        });
+      }
+
+      const explanation = await pending;
+      if (!explanation || explanation.length < 6) {
+        res.status(502).json({ error: 'Could not generate a short explanation right now.' });
+        return;
+      }
+      res.json({ explanation, cached: false });
+    } catch (err) {
+      console.error('explain-question error:', err);
+      res.status(500).json({ error: 'Could not generate a short explanation right now. Please try again.' });
+    }
+  });
+
+  app.post('/api/admin/generate-explanations', async (req: Request, res: Response) => {
+    const ownerEmail = await verifyOwnerAdminRequest(req);
+    if (!ownerEmail) {
+      res.status(403).json({
+        error: 'Access denied. Only the verified owner administrator can batch-generate explanations.',
+      });
+      return;
+    }
+    const pinToken = String(req.headers['x-admin-pin-token'] || '');
+    if (!verifyPinSessionToken(pinToken)) {
+      res.status(401).json({
+        error: 'Admin Console is locked. Please unlock with your 4-digit PIN first.',
+      });
+      return;
+    }
+    if (!aiClient) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured on the server.',
+      });
+      return;
+    }
+
+    const rawList = Array.isArray(req.body?.questions) ? req.body.questions : [];
+    const items: ExplainInput[] = rawList
+      .slice(0, 15)
+      .map((q: Record<string, unknown>) => ({
+        id: String(q?.id || '').trim().slice(0, 120),
+        subjectId: String(q?.subjectId || '').toLowerCase(),
+        text: String(q?.text || '').trim().slice(0, 1500),
+        options: {
+          A: String((q?.options as Record<string, unknown> | undefined)?.A || '').trim().slice(0, 400),
+          B: String((q?.options as Record<string, unknown> | undefined)?.B || '').trim().slice(0, 400),
+          C: String((q?.options as Record<string, unknown> | undefined)?.C || '').trim().slice(0, 400),
+          D: String((q?.options as Record<string, unknown> | undefined)?.D || '').trim().slice(0, 400),
+        },
+        correctAnswer: String(q?.correctAnswer || '').trim().toUpperCase(),
+      }))
+      .filter(
+        (x: ExplainInput) =>
+          Boolean(x.id) &&
+          ALLOWED_SUBJECTS.has(x.subjectId) &&
+          Boolean(x.text) &&
+          ['A', 'B', 'C', 'D'].includes(x.correctAnswer)
+      );
+
+    if (items.length === 0) {
+      res.status(400).json({ error: 'No valid questions provided.' });
+      return;
+    }
+
+    try {
+      const results = await generateShortExplanationsBatch(items);
+      if (results.length > 0) {
+        for (const r of results) {
+          explanationsCacheMap.set(r.id, r.explanation);
+        }
+        scheduleExplanationsFlush();
+      }
+      res.json({ explanations: results });
+    } catch (err) {
+      console.error('admin generate-explanations error:', err);
+      res.status(500).json({ error: 'Could not generate explanations right now. Please try again.' });
+    }
+  });
+
+  app.post('/api/admin/sort-question-topics', async (req: Request, res: Response) => {
+    const ownerEmail = await verifyOwnerAdminRequest(req);
+    if (!ownerEmail) {
+      res.status(403).json({
+        error: 'Access denied. Only the verified owner administrator can use AI topic sorting.',
+      });
+      return;
+    }
+    const pinToken = String(req.headers['x-admin-pin-token'] || '');
+    if (!verifyPinSessionToken(pinToken)) {
+      res.status(401).json({
+        error: 'Admin Console is locked. Please unlock with your 4-digit PIN first.',
+      });
+      return;
+    }
+    if (!aiClient) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured on the server.',
+      });
+      return;
+    }
+
+    const safeSubject = String(req.body?.subjectId || '').toLowerCase();
+    const rawTopics = Array.isArray(req.body?.topics) ? req.body.topics : [];
+    const rawQuestions = Array.isArray(req.body?.questions) ? req.body.questions : [];
+
+    if (!ALLOWED_SUBJECTS.has(safeSubject)) {
+      res.status(400).json({ error: 'Please select a valid subject.' });
+      return;
+    }
+
+    const validTopics: Array<{ id: string; name: string; subtopics: string[] }> = rawTopics
+      .slice(0, 60)
+      .map((t: Record<string, unknown>) => ({
+        id: String(t?.id || '').trim().slice(0, 80),
+        name: String(t?.name || '').trim().slice(0, 140),
+        subtopics: Array.isArray(t?.subtopics)
+          ? t.subtopics.slice(0, 8).map((s) => String(s || '').trim().slice(0, 80)).filter(Boolean)
+          : [],
+      }))
+      .filter((t: { id: string; name: string }) => Boolean(t.id) && Boolean(t.name));
+
+    const items: Array<{ index: number; text: string; optionsText: string }> = rawQuestions
+      .slice(0, 30)
+      .map((q: Record<string, unknown>, i: number) => ({
+        index: typeof q?.index === 'number' ? q.index : i,
+        text: String(q?.text || '').trim().slice(0, 600),
+        optionsText: String(q?.optionsText || '').trim().slice(0, 260),
+      }))
+      .filter((q: { text: string }) => q.text.length > 0);
+
+    if (validTopics.length === 0 || items.length === 0) {
+      res.status(400).json({ error: 'Provide at least one topic and one question to sort.' });
+      return;
+    }
+
+    const allowedTopicIds = new Set(validTopics.map((t) => t.id));
+    const topicCatalog = validTopics
+      .map(
+        (t) =>
+          `- id: "${t.id}" | name: "${t.name}"${
+            t.subtopics.length ? ` | subtopics: ${t.subtopics.join(', ')}` : ''
+          }`
+      )
+      .join('\n');
+
+    const questionBlock = items
+      .map(
+        (q) =>
+          `[${q.index}] ${q.text}${q.optionsText ? ` (Options: ${q.optionsText})` : ''}`
+      )
+      .join('\n');
+
+    try {
+      const interaction = await aiClient.interactions.create({
+        model: EXPLAIN_FAST_MODEL,
+        system_instruction: [
+          `You classify Nigerian JAMB UTME ${formatSubjectName(safeSubject)} exam questions into the SINGLE BEST matching syllabus topic ID from the provided list.`,
+          'Rules:',
+          '- Return ONLY exact topic IDs from the provided list. Never invent new IDs.',
+          '- Classify every single input question index.',
+          '- Pick the most specific matching topic based on the question concepts and options.',
+        ].join('\n'),
+        input: `Available ${formatSubjectName(safeSubject)} Topics:\n${topicCatalog}\n\nQuestions to Sort:\n${questionBlock}`,
+        generation_config: { thinking_level: 'low' },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              assignments: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    index: { type: 'integer' },
+                    topicId: { type: 'string' },
+                  },
+                  required: ['index', 'topicId'],
+                },
+              },
+            },
+            required: ['assignments'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((interaction.output_text || '{}').trim()) as {
+        assignments?: Array<{ index?: number; topicId?: string }>;
+      };
+      const assignments = (Array.isArray(parsed.assignments) ? parsed.assignments : [])
+        .map((a) => ({
+          index: Number(a?.index),
+          topicId: String(a?.topicId || '').trim(),
+        }))
+        .filter((a) => Number.isFinite(a.index) && allowedTopicIds.has(a.topicId));
+
+      res.json({ assignments });
+    } catch (err) {
+      console.error('admin sort-question-topics error:', err);
+      res.status(500).json({ error: 'Could not auto-sort topics right now. Please try again.' });
+    }
+  });
+
+  app.post('/api/admin/scan-missing-diagrams', async (req: Request, res: Response) => {
+    const ownerEmail = await verifyOwnerAdminRequest(req);
+    if (!ownerEmail) {
+      res.status(403).json({
+        error: 'Access denied. Only the verified owner administrator can scan for missing diagrams.',
+      });
+      return;
+    }
+    const pinToken = String(req.headers['x-admin-pin-token'] || '');
+    if (!verifyPinSessionToken(pinToken)) {
+      res.status(401).json({
+        error: 'Admin Console is locked. Please unlock with your 4-digit PIN first.',
+      });
+      return;
+    }
+    if (!aiClient) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured on the server.',
+      });
+      return;
+    }
+
+    const rawQuestions = Array.isArray(req.body?.questions) ? req.body.questions : [];
+    const items: Array<{ id: string; subjectId: string; text: string; optionsText: string }> = rawQuestions
+      .slice(0, 30)
+      .map((q: Record<string, unknown>) => ({
+        id: String(q?.id || '').trim().slice(0, 120),
+        subjectId: String(q?.subjectId || '').trim().slice(0, 30),
+        text: String(q?.text || '').trim().slice(0, 700),
+        optionsText: String(q?.optionsText || '').trim().slice(0, 280),
+      }))
+      .filter((q: { id: string; text: string }) => Boolean(q.id) && q.text.length > 0);
+
+    if (items.length === 0) {
+      res.status(400).json({ error: 'Provide at least one question to scan.' });
+      return;
+    }
+
+    const allowedIds = new Set(items.map((q) => q.id));
+    const questionBlock = items
+      .map(
+        (q) =>
+          `[id="${q.id}" | ${q.subjectId}] ${q.text}${q.optionsText ? ` (Options: ${q.optionsText})` : ''}`
+      )
+      .join('\n');
+
+    try {
+      const interaction = await aiClient.interactions.create({
+        model: EXPLAIN_FAST_MODEL,
+        system_instruction: [
+          'You inspect Nigerian JAMB UTME exam questions that currently have NO attached image/diagram.',
+          'Identify whether each question genuinely REQUIRES a visual diagram, figure, graph, chart, histogram, circuit, table, map, geometric drawing, or labelled illustration to be answered accurately.',
+          'Rules:',
+          '- Return diagramRequired: true ONLY if a student cannot properly answer the question without seeing a missing visual diagram/figure/table/graph/circuit.',
+          '- Return diagramRequired: false for pure text/calculation questions (including "significant figures", "figure of speech", or questions that describe everything fully in words).',
+          '- When diagramRequired is true, give a very short reason (under 10 words, e.g., "Needs labelled plant cell diagram" or "Missing velocity-time graph").',
+          '- Evaluate every input question id.',
+        ].join('\n'),
+        input: `Questions to inspect for missing diagrams:\n${questionBlock}`,
+        generation_config: { thinking_level: 'low' },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              results: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    id: { type: 'string' },
+                    diagramRequired: { type: 'boolean' },
+                    reason: { type: 'string' },
+                  },
+                  required: ['id', 'diagramRequired', 'reason'],
+                },
+              },
+            },
+            required: ['results'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((interaction.output_text || '{}').trim()) as {
+        results?: Array<{ id?: string; diagramRequired?: boolean; reason?: string }>;
+      };
+      const results = (Array.isArray(parsed.results) ? parsed.results : [])
+        .map((r) => ({
+          id: String(r?.id || '').trim(),
+          diagramRequired: Boolean(r?.diagramRequired),
+          reason: String(r?.reason || '').trim().slice(0, 120),
+        }))
+        .filter((r) => allowedIds.has(r.id));
+
+      res.json({ results });
+    } catch (err) {
+      console.error('admin scan-missing-diagrams error:', err);
+      res.status(500).json({ error: 'Could not scan for missing diagrams right now. Please try again.' });
+    }
+  });
+
+  app.get('/api/learning/lessons', (_req: Request, res: Response) => {
+    const cache = readLessonsCache();
+    res.json({ availableTopicIds: Object.keys(cache) });
+  });
+
+  app.get('/api/learning/lessons/:topicId', (req: Request, res: Response) => {
+    const topicId = String(req.params.topicId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!topicId) {
+      res.status(400).json({ error: 'Invalid topic ID.' });
+      return;
+    }
+    const cache = readLessonsCache();
+    const lesson = cache[topicId];
+    if (!lesson) {
+      res.status(404).json({ error: 'Chapter not generated yet.' });
+      return;
+    }
+    res.json({ lesson });
+  });
+
+  const lessonGenTimestamps = new Map<string, number>();
+
+  app.post('/api/learning/generate-lesson', async (req: Request, res: Response) => {
+    const { topicId, subjectId, topicName, subtopics, regenerate } = req.body ?? {};
+    const safeTopicId = String(topicId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+    const safeSubject = String(subjectId || '').toLowerCase();
+    const safeTopicName = String(topicName || '').trim().slice(0, 140);
+    const safeSubtopics = Array.isArray(subtopics)
+      ? subtopics
+          .map((s) => String(s || '').trim().slice(0, 120))
+          .filter(Boolean)
+          .slice(0, 12)
+      : [];
+
+    if (!safeTopicId || !ALLOWED_SUBJECTS.has(safeSubject) || !safeTopicName) {
+      res.status(400).json({ error: 'Please provide a valid subject and topic.' });
+      return;
+    }
+
+    const cache = readLessonsCache();
+    if (!regenerate && cache[safeTopicId]) {
+      res.json({ lesson: cache[safeTopicId], cached: true });
+      return;
+    }
+
+    if (regenerate) {
+      const ownerEmail = await verifyOwnerAdminRequest(req);
+      if (!ownerEmail) {
+        res.status(403).json({ error: 'Only the administrator can regenerate an existing chapter.' });
+        return;
+      }
+    }
+
+    if (!aiClient) {
+      res.status(503).json({
+        error:
+          'AI Learning Mode is not configured yet because GEMINI_API_KEY is not set on the server. Add it in Settings > Secrets to generate full textbook chapters.',
+      });
+      return;
+    }
+
+    // Light per-IP cooldown for fresh generations to protect quota
+    const clientKey = req.ip || 'local';
+    const lastTs = lessonGenTimestamps.get(clientKey) || 0;
+    if (Date.now() - lastTs < 4000) {
+      res.status(429).json({ error: 'Please wait a moment before generating another chapter.' });
+      return;
+    }
+    lessonGenTimestamps.set(clientKey, Date.now());
+
+    const subjectLabel =
+      safeSubject === 'english'
+        ? 'English Language'
+        : safeSubject.charAt(0).toUpperCase() + safeSubject.slice(1);
+
+    const prompt = [
+      `Write a complete, clear, engaging, original textbook chapter for Nigerian secondary school and JAMB UTME students learning ${subjectLabel}.`,
+      `Chapter Topic: ${safeTopicName}.`,
+      safeSubtopics.length > 0 ? `Subtopics to cover thoroughly: ${safeSubtopics.join(', ')}.` : '',
+      'Important teaching rules:',
+      '- This is strictly LEARNING / READING mode (a textbook chapter to understand the topic deeply — do NOT include multiple-choice questions or quiz items).',
+      '- Write warmly and clearly so a student reading alone immediately understands every concept from first principles.',
+      '- Include an inviting introduction explaining what the topic is all about and why it matters.',
+      '- Provide 4 to 6 structured teaching sections covering all subtopics, each with clear explanation paragraphs and 3–5 crisp key bullet points.',
+      '- Include 4 to 6 key definitions (glossary terms and plain meanings).',
+      '- Include 3 to 4 relatable Nigerian or everyday real-life examples.',
+      '- Include 3 to 5 practical memory tips / mnemonics / common mistakes to avoid.',
+      '- End with a concise, reassuring chapter summary.',
+      '- Use clean LaTeX wrapped in single $...$ only for actual mathematical, physics, or chemical equations/formulas.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      const interaction = await aiClient.interactions.create({
+        model: 'gemini-helium',
+        input: prompt,
+        system_instruction:
+          'You are an experienced Nigerian UTME textbook author and master teacher. Produce clear, accurate, original, well-structured textbook chapters designed for deep understanding — never copy copyrighted textbook text and never include practice quiz questions.',
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              chapterTitle: { type: 'string' },
+              subtitle: { type: 'string' },
+              estimatedReadMinutes: { type: 'integer' },
+              introduction: { type: 'string' },
+              sections: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    heading: { type: 'string' },
+                    content: { type: 'string' },
+                    keyPoints: { type: 'array', items: { type: 'string' } },
+                  },
+                  required: ['heading', 'content', 'keyPoints'],
+                },
+              },
+              keyDefinitions: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    term: { type: 'string' },
+                    meaning: { type: 'string' },
+                  },
+                  required: ['term', 'meaning'],
+                },
+              },
+              realWorldExamples: { type: 'array', items: { type: 'string' } },
+              memoryTips: { type: 'array', items: { type: 'string' } },
+              chapterSummary: { type: 'string' },
+            },
+            required: [
+              'chapterTitle',
+              'subtitle',
+              'estimatedReadMinutes',
+              'introduction',
+              'sections',
+              'keyDefinitions',
+              'realWorldExamples',
+              'memoryTips',
+              'chapterSummary',
+            ],
+          },
+        },
+      });
+
+      const rawText = interaction.output_text?.trim() || '';
+      const parsed = JSON.parse(rawText);
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.sections)) {
+        res.status(502).json({ error: 'Received an incomplete chapter format. Please try again.' });
+        return;
+      }
+
+      const lesson = {
+        topicId: safeTopicId,
+        subjectId: safeSubject,
+        topicName: safeTopicName,
+        chapterTitle: String(parsed.chapterTitle || safeTopicName).slice(0, 160),
+        subtitle: String(parsed.subtitle || `A complete learning guide to ${safeTopicName}`).slice(0, 260),
+        estimatedReadMinutes: Math.max(3, Math.min(25, Number(parsed.estimatedReadMinutes) || 6)),
+        introduction: String(parsed.introduction || '').slice(0, 3000),
+        sections: parsed.sections.slice(0, 8).map((sec: Record<string, unknown>) => ({
+          heading: String(sec.heading || 'Section').slice(0, 160),
+          content: String(sec.content || '').slice(0, 4000),
+          keyPoints: Array.isArray(sec.keyPoints)
+            ? sec.keyPoints.slice(0, 8).map((p) => String(p || '').slice(0, 500))
+            : [],
+        })),
+        keyDefinitions: Array.isArray(parsed.keyDefinitions)
+          ? parsed.keyDefinitions.slice(0, 10).map((d: Record<string, unknown>) => ({
+              term: String(d.term || '').slice(0, 100),
+              meaning: String(d.meaning || '').slice(0, 500),
+            }))
+          : [],
+        realWorldExamples: Array.isArray(parsed.realWorldExamples)
+          ? parsed.realWorldExamples.slice(0, 6).map((ex: unknown) => String(ex || '').slice(0, 600))
+          : [],
+        memoryTips: Array.isArray(parsed.memoryTips)
+          ? parsed.memoryTips.slice(0, 8).map((tip: unknown) => String(tip || '').slice(0, 500))
+          : [],
+        chapterSummary: String(parsed.chapterSummary || '').slice(0, 2000),
+        generatedAt: Date.now(),
+      };
+
+      cache[safeTopicId] = lesson;
+      writeLessonsCache(cache);
+      res.json({ lesson, cached: false });
+    } catch (err) {
+      console.error('Study lesson generation error:', err);
+      res.status(502).json({
+        error: 'Could not generate this study chapter right now. Please try again in a moment.',
+      });
+    }
+  });
+
+  // Mount Vite middleware in dev or serve static dist in production
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    if (!process.env.DISABLE_HMR) {
+      process.env.DISABLE_HMR = 'true';
+    }
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: 'spa',
+    });
+    if (process.env.DISABLE_HMR === 'true') {
+      app.get('/@vite/client', async (_req: Request, res: Response, next) => {
+        try {
+          const transformed = await vite.transformRequest('/@vite/client');
+          if (!transformed?.code) {
+            next();
+            return;
+          }
+          const patched = transformed.code.replace(
+            'async connect(handlers) {',
+            'async connect() { return; }, async _disabledConnect(handlers) {'
+          );
+          res.type('application/javascript').send(patched);
+        } catch (err) {
+          next(err);
+        }
+      });
+    }
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(ROOT_DIR, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  const server = http.createServer(app);
+  const voiceWss = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024 });
+
+  interface VoiceClientMeta {
+    ws: WebSocket;
+    roomId: string;
+    role: 'host' | 'listener';
+    userId: string;
+    name: string;
+  }
+
+  interface VoiceRoomState {
+    host: VoiceClientMeta | null;
+    hostMuted: boolean;
+    listeners: Map<WebSocket, VoiceClientMeta>;
+  }
+
+  const voiceRooms = new Map<string, VoiceRoomState>();
+  const MAX_VOICE_LISTENERS = 200;
+
+  const broadcastRoomState = (roomId: string) => {
+    const room = voiceRooms.get(roomId);
+    if (!room) return;
+    const payload = JSON.stringify({
+      type: 'room-state',
+      roomId,
+      hostOnline: Boolean(room.host && room.host.ws.readyState === WebSocket.OPEN),
+      hostMuted: room.hostMuted,
+      hostName: room.host?.name || '',
+      listenerCount: room.listeners.size,
+      maxListeners: MAX_VOICE_LISTENERS,
+    });
+    if (room.host && room.host.ws.readyState === WebSocket.OPEN) {
+      room.host.ws.send(payload);
+    }
+    room.listeners.forEach((client) => {
+      if (client.ws.readyState === WebSocket.OPEN) {
+        client.ws.send(payload);
+      }
+    });
+  };
+
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      if (reqUrl.pathname !== '/api/voice-ws') {
+        return; // Do not touch any other upgrade path
+      }
+      voiceWss.handleUpgrade(req, socket, head, (ws) => {
+        voiceWss.emit('connection', ws, req);
+      });
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  voiceWss.on('connection', (ws) => {
+    let meta: VoiceClientMeta | null = null;
+
+    const leaveCurrentRoom = () => {
+      if (!meta) return;
+      const room = voiceRooms.get(meta.roomId);
+      if (room) {
+        if (meta.role === 'host' && room.host?.ws === ws) {
+          room.host = null;
+          room.hostMuted = false;
+        } else {
+          room.listeners.delete(ws);
+        }
+        if (!room.host && room.listeners.size === 0) {
+          voiceRooms.delete(meta.roomId);
+        } else {
+          broadcastRoomState(meta.roomId);
+        }
+      }
+      meta = null;
+    };
+
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) {
+        // Relay live audio chunk strictly from the room host to connected listeners
+        if (!meta || meta.role !== 'host') return;
+        const room = voiceRooms.get(meta.roomId);
+        if (!room || room.host?.ws !== ws || room.hostMuted) return;
+        room.listeners.forEach((listener) => {
+          if (listener.ws.readyState === WebSocket.OPEN) {
+            listener.ws.send(data, { binary: true });
+          }
+        });
+        return;
+      }
+
+      try {
+        const msg = JSON.parse(data.toString('utf8')) as {
+          type?: string;
+          roomId?: string;
+          role?: string;
+          idToken?: string;
+          userId?: string;
+          name?: string;
+          muted?: boolean;
+          mimeType?: string;
+        };
+        if (msg.type === 'join') {
+          const roomId = String(msg.roomId || '').trim().slice(0, 128);
+          const idToken = String(msg.idToken || '').trim();
+          if (!/^[a-zA-Z0-9_-]+$/.test(roomId)) {
+            ws.send(JSON.stringify({ type: 'error', message: 'Invalid voice room ID.' }));
+            return;
+          }
+          if (!idToken) {
+            ws.send(JSON.stringify({ type: 'auth-error', message: 'Sign in required to join live voice lessons.' }));
+            return;
+          }
+          void (async () => {
+            const verifiedUser = await verifyFirebaseIdToken(idToken);
+            if (!verifiedUser || !verifiedUser.emailVerified) {
+              ws.send(JSON.stringify({ type: 'auth-error', message: 'Please verify your email to join live voice lessons.' }));
+              return;
+            }
+            const requestedRole: 'host' | 'listener' = msg.role === 'host' ? 'host' : 'listener';
+            if (requestedRole === 'host') {
+              const canHost = await verifyGroupHostPermission({
+                groupId: roomId,
+                idToken,
+                user: verifiedUser,
+              });
+              if (!canHost) {
+                ws.send(JSON.stringify({ type: 'auth-error', message: 'Only the group creator or platform admin can host this live lesson.' }));
+                return;
+              }
+            } else {
+              const canListen = await verifyGroupAccessPermission({
+                groupId: roomId,
+                idToken,
+                user: verifiedUser,
+              });
+              if (!canListen) {
+                ws.send(JSON.stringify({ type: 'auth-error', message: 'You must be an approved member of this group to join.' }));
+                return;
+              }
+            }
+            if (ws.readyState !== WebSocket.OPEN) return;
+
+            leaveCurrentRoom();
+            let room = voiceRooms.get(roomId);
+            if (!room) {
+              room = { host: null, hostMuted: false, listeners: new Map() };
+              voiceRooms.set(roomId, room);
+            }
+            if (requestedRole === 'listener' && room.listeners.size >= MAX_VOICE_LISTENERS) {
+              ws.send(
+                JSON.stringify({
+                  type: 'room-full',
+                  message: `This live voice lesson has reached ${MAX_VOICE_LISTENERS} listeners.`,
+                })
+              );
+              return;
+            }
+            meta = {
+              ws,
+              roomId,
+              role: requestedRole,
+              userId: verifiedUser.uid,
+              name: String(msg.name || 'Student').slice(0, 80),
+            };
+            if (requestedRole === 'host') {
+              if (room.host && room.host.ws !== ws && room.host.ws.readyState === WebSocket.OPEN) {
+                room.host.ws.send(JSON.stringify({ type: 'host-replaced' }));
+              }
+              room.host = meta;
+              room.hostMuted = false;
+            } else {
+              room.listeners.set(ws, meta);
+            }
+            broadcastRoomState(roomId);
+          })();
+        } else if (msg.type === 'host-mute' && meta?.role === 'host') {
+          const room = voiceRooms.get(meta.roomId);
+          if (room && room.host?.ws === ws) {
+            room.hostMuted = Boolean(msg.muted);
+            broadcastRoomState(meta.roomId);
+          }
+        } else if (msg.type === 'host-mime' && meta?.role === 'host') {
+          const room = voiceRooms.get(meta.roomId);
+          if (room && room.host?.ws === ws) {
+            const notice = JSON.stringify({
+              type: 'host-mime',
+              mimeType: String(msg.mimeType || 'audio/webm').slice(0, 80),
+            });
+            room.listeners.forEach((l) => {
+              if (l.ws.readyState === WebSocket.OPEN) l.ws.send(notice);
+            });
+          }
+        } else if (msg.type === 'host-end' && meta?.role === 'host') {
+          const room = voiceRooms.get(meta.roomId);
+          if (room && room.host?.ws === ws) {
+            const endedPayload = JSON.stringify({ type: 'lesson-ended', roomId: meta.roomId });
+            room.listeners.forEach((l) => {
+              if (l.ws.readyState === WebSocket.OPEN) l.ws.send(endedPayload);
+            });
+            room.host = null;
+            room.hostMuted = false;
+            broadcastRoomState(meta.roomId);
+          }
+        } else if (msg.type === 'kick-listener' && meta?.role === 'host' && msg.userId) {
+          const room = voiceRooms.get(meta.roomId);
+          if (room && room.host?.ws === ws) {
+            const targetUid = String(msg.userId);
+            room.listeners.forEach((l, lws) => {
+              if (l.userId === targetUid) {
+                if (lws.readyState === WebSocket.OPEN) {
+                  lws.send(JSON.stringify({ type: 'kicked', message: 'You were removed from the live lesson by the group host.' }));
+                  lws.close();
+                }
+                room.listeners.delete(lws);
+              }
+            });
+            broadcastRoomState(meta.roomId);
+          }
+        } else if (msg.type === 'leave') {
+          leaveCurrentRoom();
+        }
+      } catch {
+        // Ignore malformed JSON frames
+      }
+    });
+
+    ws.on('close', leaveCurrentRoom);
+    ws.on('error', leaveCurrentRoom);
+  });
+
+  server.listen(PORT, HOST, () => {
+    console.log(`TopicEdge UTME server listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

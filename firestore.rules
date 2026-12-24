@@ -1,0 +1,574 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isSignedIn() { return request.auth != null; }
+    function isVerified() { return isSignedIn() && request.auth.token.email_verified == true; }
+    function isAdmin() {
+      return isVerified() && request.auth.token.email == 'solomonmarvelous01@gmail.com';
+    }
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function isValidSubject(s) {
+      return s is string && s in ['biology', 'chemistry', 'physics', 'english', 'mathematics'];
+    }
+    function isValidImageDataUrl(val) {
+      return val is string && val.size() <= 150000 && (val == '' || val.matches('^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$'));
+    }
+    function isValidAudioUrl(val) {
+      return val is string && (
+        (val.size() <= 450000 && val.matches('^data:audio/[a-zA-Z0-9.+-]+(;[^,]*)?;base64,[A-Za-z0-9+/=]+$'))
+        || (val.size() <= 200 && val.matches('^/api/chat/voice/[a-zA-Z0-9_\\-]+\\.wav$'))
+      );
+    }
+
+    function isValidUser(data, userId) {
+      return data.keys().hasAll(['ownerId', 'studentCode', 'fullName', 'email', 'whatsapp', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'studentCode', 'fullName', 'email', 'whatsapp', 'photoUrl', 'referredByCode', 'role', 'createdAt', 'updatedAt'])
+        && data.ownerId == userId
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 80
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.whatsapp is string && data.whatsapp.size() <= 20
+        && (!('photoUrl' in data) || isValidImageDataUrl(data.photoUrl))
+        && (!('referredByCode' in data) || (data.referredByCode is string && data.referredByCode.size() <= 24))
+        && data.studentCode is string && data.studentCode.size() <= 24
+        && data.role is string && data.role in ['student', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPayment(data) {
+      return data.keys().hasAll([
+          'studentId', 'studentCode', 'studentName', 'studentEmail', 'studentWhatsapp',
+          'subjectId', 'amount', 'senderAccountName', 'narration', 'status',
+          'createdAt', 'expiresAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'studentId', 'studentCode', 'studentName', 'studentEmail', 'studentWhatsapp',
+          'subjectId', 'subjectIds', 'amount', 'senderAccountName', 'transactionRef',
+          'narration', 'proofUrl', 'proofFileName', 'status', 'rejectionReason',
+          'createdAt', 'expiresAt', 'submittedAt', 'reviewedAt', 'reviewedBy', 'updatedAt'
+        ])
+        && data.studentId is string && isValidId(data.studentId)
+        && data.studentCode is string && data.studentCode.size() <= 24
+        && isValidSubject(data.subjectId)
+        && (!('subjectIds' in data) || (data.subjectIds is list && data.subjectIds.size() <= 5 && (data.subjectIds.size() == 0 || data.subjectIds[0] is string)))
+        && data.amount is number && data.amount >= 0 && data.amount <= 1000000
+        && data.studentName is string && data.studentName.size() >= 2 && data.studentName.size() <= 80
+        && data.studentEmail is string && data.studentEmail.size() <= 200
+        && data.studentWhatsapp is string && data.studentWhatsapp.size() <= 24
+        && (data.status == 'awaiting_payment' || data.studentEmail.size() >= 3)
+        && data.senderAccountName is string && data.senderAccountName.size() <= 100
+        && (!('transactionRef' in data) || (data.transactionRef is string && data.transactionRef.size() <= 80))
+        && data.narration is string && data.narration.size() <= 120
+        && (!('proofUrl' in data) || (data.proofUrl is string && data.proofUrl.size() <= 260 && (data.proofUrl == '' || data.proofUrl.matches('^/api/payments/proof/[a-zA-Z0-9_\\-]+\\.(jpg|png)$'))))
+        && (!('proofFileName' in data) || (data.proofFileName is string && data.proofFileName.size() <= 160))
+        && (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() <= 300))
+        && (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 200))
+        && (!('submittedAt' in data) || data.submittedAt is timestamp)
+        && (!('reviewedAt' in data) || data.reviewedAt is timestamp)
+        && data.status is string && data.status in ['awaiting_payment', 'proof_submitted', 'under_review', 'approved', 'rejected', 'expired']
+        && data.createdAt is timestamp
+        && data.expiresAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAttempt(data) {
+      return data.keys().hasAll(['studentId', 'subjectId', 'topicId', 'mode', 'total', 'correct', 'incorrect', 'unanswered', 'percentage', 'timeUsedSec', 'createdAt'])
+        && data.keys().hasOnly(['studentId', 'subjectId', 'topicId', 'mode', 'total', 'correct', 'incorrect', 'unanswered', 'percentage', 'timeUsedSec', 'wrongQuestionIds', 'createdAt'])
+        && data.studentId == request.auth.uid
+        && isValidSubject(data.subjectId)
+        && data.topicId is string && data.topicId.size() <= 80
+        && data.mode is string && data.mode in ['topic', 'cbt', 'possible']
+        && data.total is number && data.total >= 1 && data.total <= 200
+        && data.correct is number && data.correct >= 0 && data.correct <= data.total
+        && data.incorrect is number && data.incorrect >= 0 && data.incorrect <= data.total
+        && data.unanswered is number && data.unanswered >= 0 && data.unanswered <= data.total
+        && data.percentage is number && data.percentage >= 0 && data.percentage <= 100
+        && data.timeUsedSec is number && data.timeUsedSec >= 0 && data.timeUsedSec <= 36000
+        && (!('wrongQuestionIds' in data) || (data.wrongQuestionIds is list && data.wrongQuestionIds.size() <= 120 && (data.wrongQuestionIds.size() == 0 || data.wrongQuestionIds[0] is string)))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['actorEmail', 'action', 'targetId', 'note', 'createdAt'])
+        && data.keys().hasOnly(['actorEmail', 'action', 'targetId', 'note', 'createdAt'])
+        && data.actorEmail is string && data.actorEmail.size() <= 200
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 80
+        && data.targetId is string && data.targetId.size() <= 128
+        && data.note is string && data.note.size() <= 300
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReferral(data) {
+      return data.keys().hasAll([
+          'referrerUid', 'referrerCode', 'referrerName', 'referrerPhone',
+          'referredUid', 'referredName', 'referredEmail', 'referredPhone',
+          'subscribed', 'airtimeAmountNaira', 'airtimeStatus', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'referrerUid', 'referrerCode', 'referrerName', 'referrerPhone',
+          'referredUid', 'referredName', 'referredEmail', 'referredPhone',
+          'subscribed', 'airtimeAmountNaira', 'airtimeStatus', 'createdAt',
+          'subscribedAt', 'paidAt'
+        ])
+        && data.referrerUid is string && data.referrerUid.size() <= 128
+        && data.referrerCode is string && data.referrerCode.size() >= 3 && data.referrerCode.size() <= 24
+        && data.referrerName is string && data.referrerName.size() <= 80
+        && data.referrerPhone is string && data.referrerPhone.size() <= 20
+        && data.referredUid is string && isValidId(data.referredUid)
+        && data.referredName is string && data.referredName.size() <= 80
+        && data.referredEmail is string && data.referredEmail.size() <= 200
+        && data.referredPhone is string && data.referredPhone.size() >= 10 && data.referredPhone.size() <= 20
+        && data.subscribed is bool
+        && data.airtimeAmountNaira is number && data.airtimeAmountNaira == 100
+        && data.airtimeStatus is string && data.airtimeStatus in ['waiting', 'eligible', 'paid']
+        && (!('subscribedAt' in data) || data.subscribedAt is timestamp)
+        && (!('paidAt' in data) || data.paidAt is timestamp)
+        && data.createdAt is timestamp;
+    }
+
+    match /admins/{adminId} {
+      allow read, write: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUser(incoming(), userId)
+        && incoming().role == 'student'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(userId)
+        && isValidUser(incoming(), userId)
+        && (
+          isAdmin() ||
+          (
+            request.auth.uid == userId
+            && incoming().ownerId == existing().ownerId
+            && incoming().role == existing().role
+            && incoming().studentCode == existing().studentCode
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'whatsapp', 'photoUrl', 'referredByCode', 'updatedAt'])
+            && (!('referredByCode' in existing()) || existing().referredByCode == '' || !incoming().diff(existing()).affectedKeys().hasAny(['referredByCode']))
+          )
+        );
+    }
+
+    match /subjects/{subjectId} {
+      allow get: if isValidSubject(subjectId);
+      allow list: if isValidSubject(resource.data.id);
+      allow create, update, delete: if isAdmin() && isValidSubject(subjectId);
+    }
+
+    match /topics/{topicId} {
+      allow get: if isValidId(topicId);
+      allow list: if isValidSubject(resource.data.subjectId);
+      allow create, update, delete: if isAdmin() && isValidId(topicId);
+    }
+
+    function hasActiveEntitlement(subjectId) {
+      return isSignedIn()
+        && isValidSubject(subjectId)
+        && exists(/databases/$(database)/documents/entitlements/$(request.auth.uid + '_' + subjectId))
+        && get(/databases/$(database)/documents/entitlements/$(request.auth.uid + '_' + subjectId)).data.active == true
+        && get(/databases/$(database)/documents/entitlements/$(request.auth.uid + '_' + subjectId)).data.expiresAt > request.time;
+    }
+
+    match /questions/{questionId} {
+      allow get: if isValidId(questionId) && (isAdmin() || existing().isFree == true || (existing().status == 'approved' && hasActiveEntitlement(existing().subjectId)));
+      allow list: if isAdmin()
+        || (resource.data.status == 'approved' && resource.data.isFree == true)
+        || (resource.data.status == 'approved' && hasActiveEntitlement(resource.data.subjectId));
+      allow create, update, delete: if isAdmin() && isValidId(questionId);
+    }
+
+    match /payments/{paymentId} {
+      allow get: if isSignedIn() && isValidId(paymentId) && (existing().studentId == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && resource.data.studentId == request.auth.uid);
+      allow create: if isVerified() && isValidId(paymentId)
+        && isValidPayment(incoming())
+        && incoming().studentId == request.auth.uid
+        && incoming().status in ['awaiting_payment', 'proof_submitted']
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(paymentId)
+        && isValidPayment(incoming())
+        && (
+          isAdmin() ||
+          (
+            existing().studentId == request.auth.uid
+            && existing().status in ['awaiting_payment', 'expired', 'rejected']
+            && incoming().status in ['proof_submitted', 'expired']
+            && incoming().studentId == existing().studentId
+            && incoming().subjectId == existing().subjectId
+            && incoming().amount == existing().amount
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'senderAccountName', 'studentEmail', 'studentWhatsapp', 'transactionRef',
+              'narration', 'proofUrl', 'proofFileName', 'status', 'submittedAt', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(paymentId);
+    }
+
+    match /entitlements/{entitlementId} {
+      allow get: if isSignedIn() && isValidId(entitlementId) && (existing().studentId == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && resource.data.studentId == request.auth.uid);
+      allow create, update, delete: if isAdmin() && isValidId(entitlementId);
+    }
+
+    match /attempts/{attemptId} {
+      allow get: if isSignedIn() && isValidId(attemptId) && (existing().studentId == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && resource.data.studentId == request.auth.uid);
+      allow create: if isVerified() && isValidId(attemptId)
+        && isValidAttempt(incoming())
+        && incoming().createdAt == request.time;
+      allow update, delete: if isAdmin();
+    }
+
+    match /audit_logs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin() && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /referrals/{referralId} {
+      allow get: if isSignedIn() && isValidId(referralId) && (isAdmin() || existing().referredUid == request.auth.uid || existing().referrerUid == request.auth.uid);
+      allow list: if isAdmin() || (isSignedIn() && (resource.data.referrerUid == request.auth.uid || resource.data.referredUid == request.auth.uid));
+      allow create: if isVerified() && isValidId(referralId)
+        && isValidReferral(incoming())
+        && incoming().referredUid == request.auth.uid
+        && incoming().referrerUid == ''
+        && incoming().subscribed == false
+        && incoming().airtimeAmountNaira == 100
+        && incoming().airtimeStatus == 'waiting'
+        && incoming().createdAt == request.time;
+      allow update, delete: if isAdmin() && isValidId(referralId);
+    }
+
+    function isValidGroupSubject(s) {
+      return s is string && s in ['biology', 'chemistry', 'physics', 'english', 'mathematics', 'all'];
+    }
+
+    function isGroupApproved(groupId) {
+      return exists(/databases/$(database)/documents/study_groups/$(groupId))
+        && get(/databases/$(database)/documents/study_groups/$(groupId)).data.status == 'approved';
+    }
+
+    function isGroupCreator(groupId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/study_groups/$(groupId))
+        && get(/databases/$(database)/documents/study_groups/$(groupId)).data.creatorUid == request.auth.uid;
+    }
+
+    function isApprovedGroupMember(groupId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/study_groups/$(groupId)/members/$(request.auth.uid))
+        && get(/databases/$(database)/documents/study_groups/$(groupId)/members/$(request.auth.uid)).data.status == 'approved';
+    }
+
+    function isValidStudyGroup(data, groupId) {
+      return data.keys().hasAll([
+          'id', 'name', 'subject', 'description', 'reason', 'plannedMembers',
+          'creatorUid', 'creatorName', 'status', 'isLive', 'liveTitle',
+          'liveHostUid', 'liveHostName', 'maxListeners', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'subject', 'description', 'reason', 'plannedMembers',
+          'creatorUid', 'creatorName', 'creatorPhotoUrl', 'status', 'rejectionReason',
+          'isOfficial', 'postMode',
+          'isLive', 'liveTitle', 'liveHostUid', 'liveHostName', 'liveHostPhotoUrl',
+          'maxListeners', 'liveStartedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.id == groupId
+        && data.name is string && data.name.size() >= 3 && data.name.size() <= 80
+        && isValidGroupSubject(data.subject)
+        && data.description is string && data.description.size() <= 300
+        && data.reason is string && data.reason.size() >= 10 && data.reason.size() <= 500
+        && data.plannedMembers is number && data.plannedMembers >= 50 && data.plannedMembers <= 5000
+        && data.creatorUid is string && isValidId(data.creatorUid)
+        && data.creatorName is string && data.creatorName.size() >= 2 && data.creatorName.size() <= 80
+        && (!('creatorPhotoUrl' in data) || isValidImageDataUrl(data.creatorPhotoUrl))
+        && data.status is string && data.status in ['pending', 'approved', 'rejected']
+        && (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() <= 300))
+        && (!('isOfficial' in data) || data.isOfficial is bool)
+        && (!('postMode' in data) || (data.postMode is string && data.postMode in ['announcements', 'open']))
+        && data.isLive is bool
+        && data.liveTitle is string && data.liveTitle.size() <= 120
+        && data.liveHostUid is string && data.liveHostUid.size() <= 128
+        && data.liveHostName is string && data.liveHostName.size() <= 80
+        && (!('liveHostPhotoUrl' in data) || isValidImageDataUrl(data.liveHostPhotoUrl))
+        && data.maxListeners is number && data.maxListeners >= 1 && data.maxListeners <= 200
+        && (!('liveStartedAt' in data) || data.liveStartedAt is number)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isGroupOpenForMemberPosts(groupId) {
+      return !('postMode' in get(/databases/$(database)/documents/study_groups/$(groupId)).data)
+        || get(/databases/$(database)/documents/study_groups/$(groupId)).data.postMode != 'announcements';
+    }
+
+    function isValidGroupMember(data, memberId) {
+      return data.keys().hasAll(['uid', 'name', 'role', 'status', 'joinedAt'])
+        && data.keys().hasOnly(['uid', 'name', 'photoUrl', 'role', 'status', 'addedByUid', 'addedByName', 'joinedAt'])
+        && data.uid == memberId
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 80
+        && (!('photoUrl' in data) || isValidImageDataUrl(data.photoUrl))
+        && data.role is string && data.role in ['host', 'member']
+        && data.status is string && data.status in ['pending', 'approved', 'removed']
+        && (!('addedByUid' in data) || (data.addedByUid is string && data.addedByUid.size() <= 128))
+        && (!('addedByName' in data) || (data.addedByName is string && data.addedByName.size() <= 80))
+        && data.joinedAt is timestamp;
+    }
+
+    function isValidGroupMessage(data, groupId, messageId) {
+      return data.keys().hasAll([
+          'id', 'groupId', 'senderUid', 'senderName', 'senderIsHost', 'type', 'text', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'groupId', 'senderUid', 'senderName', 'senderPhotoUrl',
+          'senderIsHost', 'senderIsOfficial', 'type', 'text', 'audioUrl', 'audioDurationSec', 'createdAt'
+        ])
+        && data.id == messageId
+        && data.groupId == groupId
+        && data.senderUid == request.auth.uid
+        && data.senderName is string && data.senderName.size() >= 2 && data.senderName.size() <= 80
+        && (!('senderPhotoUrl' in data) || isValidImageDataUrl(data.senderPhotoUrl))
+        && data.senderIsHost is bool
+        && (!('senderIsOfficial' in data) || data.senderIsOfficial is bool)
+        && data.type is string && data.type in ['text', 'voice']
+        && data.text is string && data.text.size() <= 1200
+        && (!('audioUrl' in data) || isValidAudioUrl(data.audioUrl))
+        && (!('audioDurationSec' in data) || (data.audioDurationSec is number && data.audioDurationSec >= 0 && data.audioDurationSec <= 180))
+        && ((data.type == 'voice' && 'audioUrl' in data && data.audioUrl.size() > 10) || (data.type == 'text' && data.text.size() >= 1))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReadState(data, userId) {
+      return data.keys().hasAll(['uid', 'name', 'lastSeenAt'])
+        && data.keys().hasOnly(['uid', 'name', 'photoUrl', 'isOfficial', 'lastSeenAt'])
+        && data.uid == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && (!('photoUrl' in data) || isValidImageDataUrl(data.photoUrl))
+        && (!('isOfficial' in data) || data.isOfficial is bool)
+        && data.lastSeenAt is timestamp;
+    }
+
+    function isValidVoiceParticipant(data, participantId) {
+      return data.keys().hasAll(['uid', 'name', 'isHost', 'joinedAt'])
+        && data.keys().hasOnly(['uid', 'name', 'photoUrl', 'isHost', 'joinedAt'])
+        && data.uid == participantId
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 80
+        && (!('photoUrl' in data) || isValidImageDataUrl(data.photoUrl))
+        && data.isHost is bool
+        && data.joinedAt is timestamp;
+    }
+
+    match /study_groups/{groupId} {
+      allow get: if isValidId(groupId) && (
+        existing().status == 'approved'
+        || isAdmin()
+        || (isSignedIn() && existing().creatorUid == request.auth.uid)
+      );
+      allow list: if isAdmin()
+        || resource.data.status == 'approved'
+        || (isSignedIn() && resource.data.creatorUid == request.auth.uid);
+      allow create: if isVerified() && isValidId(groupId)
+        && isValidStudyGroup(incoming(), groupId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            incoming().creatorUid == request.auth.uid
+            && incoming().status == 'pending'
+            && incoming().isLive == false
+            && (!('isOfficial' in incoming()) || incoming().isOfficial == false)
+            && incoming().maxListeners == 200
+          )
+        );
+      allow update: if isVerified() && isValidId(groupId)
+        && isValidStudyGroup(incoming(), groupId)
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            existing().status == 'approved'
+            && existing().creatorUid == request.auth.uid
+            && incoming().creatorUid == existing().creatorUid
+            && incoming().status == existing().status
+            && incoming().createdAt == existing().createdAt
+            && (incoming().liveHostUid == '' || incoming().liveHostUid == request.auth.uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'isLive', 'liveTitle', 'liveHostUid', 'liveHostName',
+              'liveHostPhotoUrl', 'liveStartedAt', 'postMode', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(groupId);
+
+      match /members/{memberId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(memberId) && (
+          isAdmin() || isGroupApproved(groupId)
+        );
+        allow list: if isSignedIn() && (
+          isAdmin() || isGroupApproved(groupId)
+        );
+        // Group Admin (creator) or Platform Admin can add/approve members directly.
+        // Regular verified students requesting to join (or invited by an approved member)
+        // ALWAYS start as status == 'pending' until the Group Admin accepts them.
+        allow create: if isVerified() && isValidId(groupId) && isValidId(memberId)
+          && isValidGroupMember(incoming(), memberId)
+          && incoming().joinedAt == request.time
+          && isGroupApproved(groupId)
+          && (
+            isAdmin()
+            || isGroupCreator(groupId)
+            || (
+              memberId == request.auth.uid
+              && incoming().role == 'member'
+              && incoming().status == 'pending'
+            )
+            || (
+              isApprovedGroupMember(groupId)
+              && incoming().role == 'member'
+              && incoming().status == 'pending'
+              && incoming().addedByUid == request.auth.uid
+            )
+          );
+        // Only Group Admin (creator) or Platform Admin can approve pending requests,
+        // remove misbehaving members (status: 'removed'), or restore removed members.
+        allow update: if isVerified() && isValidId(groupId) && isValidId(memberId)
+          && isValidGroupMember(incoming(), memberId)
+          && (isAdmin() || isGroupCreator(groupId))
+          && incoming().uid == existing().uid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'name', 'photoUrl']);
+        // Removed members CANNOT delete their own ban record to sneak back in.
+        allow delete: if isSignedIn() && isValidId(groupId) && isValidId(memberId) && (
+          isAdmin()
+          || isGroupCreator(groupId)
+          || (memberId == request.auth.uid && existing().status != 'removed')
+        );
+      }
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(messageId) && (
+          isAdmin() || isGroupApproved(groupId)
+        );
+        allow list: if isSignedIn() && (
+          isAdmin() || isGroupApproved(groupId)
+        );
+        allow create: if isVerified() && isValidId(groupId) && isValidId(messageId)
+          && isValidGroupMessage(incoming(), groupId, messageId)
+          && incoming().createdAt == request.time
+          && isGroupApproved(groupId)
+          && (!('senderIsOfficial' in incoming()) || incoming().senderIsOfficial == false || isAdmin())
+          && (
+            isAdmin()
+            || (isGroupCreator(groupId))
+            || (isApprovedGroupMember(groupId) && isGroupOpenForMemberPosts(groupId) && incoming().senderIsHost == false)
+          );
+        allow update: if false;
+        // Sender, Platform Admin, OR Group Host (creator) can remove offensive messages.
+        allow delete: if isSignedIn() && isValidId(groupId) && isValidId(messageId)
+          && (existing().senderUid == request.auth.uid || isAdmin() || isGroupCreator(groupId));
+      }
+
+      match /voice_participants/{participantId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(participantId) && (
+          isAdmin() || isGroupApproved(groupId)
+        );
+        allow list: if isSignedIn() && (
+          isAdmin() || isGroupApproved(groupId)
+        );
+        allow create, update: if isVerified() && isValidId(groupId) && isValidId(participantId)
+          && isValidVoiceParticipant(incoming(), participantId)
+          && participantId == request.auth.uid
+          && incoming().joinedAt == request.time
+          && isGroupApproved(groupId)
+          && (
+            (isAdmin() || isGroupCreator(groupId))
+            || (isApprovedGroupMember(groupId) && incoming().isHost == false)
+          );
+        // Group host (creator) can also kick a listener from the live voice room.
+        allow delete: if isSignedIn() && isValidId(groupId) && isValidId(participantId)
+          && (participantId == request.auth.uid || isAdmin() || isGroupCreator(groupId));
+      }
+
+      match /read_state/{userId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(userId) && (
+          isAdmin() || isGroupApproved(groupId)
+        );
+        allow list: if isSignedIn() && (
+          isAdmin() || isGroupApproved(groupId)
+        );
+        allow create, update: if isVerified() && isValidId(groupId) && isValidId(userId)
+          && userId == request.auth.uid
+          && isValidReadState(incoming(), userId)
+          && incoming().lastSeenAt == request.time
+          && isGroupApproved(groupId)
+          && (!('isOfficial' in incoming()) || incoming().isOfficial == false || isAdmin());
+        allow delete: if isSignedIn() && isValidId(groupId) && isValidId(userId)
+          && (userId == request.auth.uid || isAdmin());
+      }
+    }
+
+    function isValidCompetitionEntry(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'studentName', 'phoneMasked', 'selectedSubjects',
+          'scoreOver400', 'correct', 'wrong', 'unanswered', 'total',
+          'timeUsedSec', 'subjectScores', 'submittedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'studentName', 'studentPhotoUrl', 'phoneMasked', 'selectedSubjects',
+          'scoreOver400', 'correct', 'wrong', 'unanswered', 'total',
+          'timeUsedSec', 'subjectScores', 'submittedAt'
+        ])
+        && data.uid == userId
+        && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 80
+        && (!('studentPhotoUrl' in data) || isValidImageDataUrl(data.studentPhotoUrl))
+        && data.phoneMasked is string && data.phoneMasked.size() <= 32
+        && data.selectedSubjects is list && data.selectedSubjects.size() == 4
+        && data.scoreOver400 is number && data.scoreOver400 >= 0 && data.scoreOver400 <= 400
+        && data.total is number && data.total >= 1 && data.total <= 100
+        && data.correct is number && data.correct >= 0 && data.correct <= data.total
+        && data.wrong is number && data.wrong >= 0 && data.wrong <= data.total
+        && data.unanswered is number && data.unanswered >= 0 && data.unanswered <= data.total
+        && data.timeUsedSec is number && data.timeUsedSec >= 0 && data.timeUsedSec <= 4200
+        && data.subjectScores is map
+        && data.submittedAt is timestamp;
+    }
+
+    match /weekly_competitions/{roundId} {
+      allow get, list: if isSignedIn();
+      allow create, update, delete: if isAdmin() && isValidId(roundId);
+
+      match /entries/{userId} {
+        allow get, list: if isSignedIn();
+        allow create: if isVerified() && isValidId(roundId) && isValidId(userId)
+          && request.auth.uid == userId
+          && !exists(/databases/$(database)/documents/weekly_competitions/$(roundId)/entries/$(userId))
+          && isValidCompetitionEntry(incoming(), userId)
+          && incoming().submittedAt == request.time;
+        allow update: if false;
+        allow delete: if isAdmin() && isValidId(roundId) && isValidId(userId);
+      }
+    }
+  }
+}

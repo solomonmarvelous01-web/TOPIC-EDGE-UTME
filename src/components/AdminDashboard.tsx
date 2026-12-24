@@ -1,0 +1,5412 @@
+import { useEffect, useMemo, useState } from 'react';
+import * as XLSX from 'xlsx';
+import {
+  ArrowRight,
+  Calendar,
+  CheckCircle2,
+  Clock,
+  Copy,
+  Download,
+  Eye,
+  FileSpreadsheet,
+  FileText,
+  Gift,
+  HelpCircle,
+  Image as ImageIcon,
+  KeyRound,
+  Lock,
+  LockOpen,
+  Maximize2,
+  Megaphone,
+  MessageCircle,
+  Phone,
+  Plus,
+  Radio,
+  RotateCw,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Star,
+  Trash2,
+  Upload,
+  Users,
+  Wand2,
+  X,
+  XCircle,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import {
+  AuditLogEntry,
+  BulkValidationResult,
+  DifficultyLevel,
+  Entitlement,
+  OptionKey,
+  PaymentRecord,
+  PlatformSettings,
+  Question,
+  QuestionStatus,
+  ReferralRecord,
+  SourceType,
+  StudyGroup,
+  SubjectId,
+  SubjectMeta,
+  Topic,
+  UserProfile,
+} from '../types';
+import {
+  BANK_DETAILS,
+  BULK_COLUMNS,
+  computeSubjectStats,
+  formatAccessDetail,
+  formatAccessLabel,
+  formatNaira,
+  getPaymentSubjectIds,
+  isEntitlementActive,
+  validateBulkRows,
+} from '../utils/topicEdgeLogic';
+import { getAuthIdToken } from '../lib/firebase';
+import {
+  downloadQuestionsPdf,
+  downloadTemplatePdf,
+  parsePastedQuestions,
+} from '../utils/pdfQuestionTools';
+import { getPublicSourceReference, isPlaceholderExplanation } from '../utils/explanationUtils';
+import {
+  UploadDateBucket,
+  formatUploadDateInfo,
+  getDiagramMissingReason,
+  isDiagramMissing,
+} from '../utils/diagramDetection';
+import { compressQuestionImage } from '../utils/imageCompress';
+import { MathText } from './MathText';
+
+interface AdminDashboardProps {
+  actorEmail: string;
+  adminPinToken?: string;
+  adminPinSource?: 'env' | 'saved';
+  onPinTokenUpdated?: (token: string) => void;
+  onLockConsole?: () => void;
+  subjects: SubjectMeta[];
+  topics: Topic[];
+  questions: Question[];
+  payments: PaymentRecord[];
+  entitlements: Entitlement[];
+  students: UserProfile[];
+  auditLogs: AuditLogEntry[];
+  referrals?: ReferralRecord[];
+  studyGroups?: StudyGroup[];
+  settings: PlatformSettings;
+  onUpdatePayment: (
+    payment: PaymentRecord,
+    status: 'approved' | 'rejected',
+    reason?: string
+  ) => void | Promise<{ ok: boolean; message?: string } | void>;
+  onDeletePayment?: (
+    payment: PaymentRecord
+  ) => Promise<{ ok: boolean; message?: string }>;
+  onResetAllPayments?: (
+    includeEntitlements: boolean
+  ) => Promise<{ ok: boolean; message?: string }>;
+  onMarkReferralPaid?: (
+    ref: ReferralRecord
+  ) => Promise<{ ok: boolean; message?: string }>;
+  onReviewStudyGroup?: (
+    groupId: string,
+    status: 'approved' | 'rejected',
+    rejectionReason?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onDeleteStudyGroup?: (
+    groupId: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onCreateOfficialGroup?: () => Promise<{ ok: boolean; id?: string; error?: string }>;
+  onCreateCompetitionGroup?: () => Promise<{ ok: boolean; id?: string; error?: string }>;
+  onToggleGroupPostMode?: (
+    groupId: string,
+    postMode: 'announcements' | 'open'
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onOpenStudyGroup?: (groupId: string) => void;
+  onUpsertQuestion: (q: Question) => void;
+  onDeleteQuestion: (id: string) => void;
+  onDeleteQuestionsBatch?: (ids: string[]) => void;
+  onApproveQuestionsBatch?: (ids: string[]) => void;
+  onUpdateQuestionsBatch?: (updated: Question[]) => void;
+  onBulkImport: (questions: Question[]) => void;
+  onUpsertTopic: (t: Topic) => void;
+  onUpdateSubject: (s: SubjectMeta) => void;
+  onUpdateSettings: (next: PlatformSettings) => void;
+  onGrantManualEntitlement: (studentId: string, subjectId: SubjectId, note?: string) => void;
+}
+
+type AdminTab = 'overview' | 'payments' | 'referrals' | 'groups' | 'topics' | 'questions' | 'bulk' | 'ai' | 'settings';
+type PaymentFilter = 'all' | 'pending' | 'approved' | 'unpaid' | 'closed';
+
+export function AdminDashboard({
+  actorEmail,
+  adminPinToken,
+  adminPinSource = 'saved',
+  onPinTokenUpdated,
+  onLockConsole,
+  subjects,
+  topics,
+  questions,
+  payments,
+  entitlements,
+  students,
+  auditLogs,
+  referrals = [],
+  studyGroups = [],
+  settings,
+  onUpdatePayment,
+  onDeletePayment,
+  onResetAllPayments,
+  onMarkReferralPaid,
+  onReviewStudyGroup,
+  onDeleteStudyGroup,
+  onCreateOfficialGroup,
+  onCreateCompetitionGroup,
+  onToggleGroupPostMode,
+  onOpenStudyGroup,
+  onUpsertQuestion,
+  onDeleteQuestion,
+  onDeleteQuestionsBatch,
+  onApproveQuestionsBatch,
+  onUpdateQuestionsBatch,
+  onBulkImport,
+  onUpsertTopic,
+  onUpdateSubject,
+  onUpdateSettings,
+  onGrantManualEntitlement,
+}: AdminDashboardProps) {
+  const [tab, setTab] = useState<AdminTab>('overview');
+  const [groupFilter, setGroupFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
+  const [groupBusyId, setGroupBusyId] = useState<string | null>(null);
+  const [rejectGroupId, setRejectGroupId] = useState<string | null>(null);
+  const [rejectGroupReason, setRejectGroupReason] = useState('');
+  const [confirmDeleteGroupId, setConfirmDeleteGroupId] = useState<string | null>(null);
+  const [proofModal, setProofModal] = useState<PaymentRecord | null>(null);
+  const [fullReceiptView, setFullReceiptView] = useState<PaymentRecord | null>(null);
+  const [receiptZoom, setReceiptZoom] = useState(1);
+  const [receiptRotate, setReceiptRotate] = useState(0);
+  const [rejectReason, setRejectReason] = useState('');
+  const [rejectTarget, setRejectTarget] = useState<PaymentRecord | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<PaymentRecord | null>(null);
+  const [deletingPaymentId, setDeletingPaymentId] = useState<string | null>(null);
+  const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [resetIncludeUnlocks, setResetIncludeUnlocks] = useState(true);
+  const [resetConfirmText, setResetConfirmText] = useState('');
+  const [resetBusy, setResetBusy] = useState(false);
+  const [payFilter, setPayFilter] = useState<PaymentFilter>('all');
+  const [paySearch, setPaySearch] = useState('');
+  const [copiedKey, setCopiedKey] = useState('');
+  const [curPin, setCurPin] = useState('');
+  const [newPin, setNewPin] = useState('');
+  const [confirmNewPin, setConfirmNewPin] = useState('');
+  const [pinMsg, setPinMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [pinBusy, setPinBusy] = useState(false);
+  const [approvingPaymentId, setApprovingPaymentId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!fullReceiptView && !proofModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (fullReceiptView) {
+        setFullReceiptView(null);
+      } else if (proofModal) {
+        setProofModal(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [fullReceiptView, proofModal]);
+
+  const buildReceiptBaseName = (p: PaymentRecord) => {
+    const cleanName = (p.studentName || 'student')
+      .replace(/[^a-zA-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 32);
+    const cleanRef = (p.narration || p.id || '')
+      .replace(/[^a-zA-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 32);
+    return `TopicEdge_Receipt_${cleanName}_${cleanRef}`.replace(/_+/g, '_').replace(/^_+|_+$/g, '');
+  };
+
+  const getReceiptExtension = (url: string) => {
+    const lower = url.toLowerCase();
+    if (lower.includes('.png') || lower.startsWith('data:image/png')) return 'png';
+    return 'jpg';
+  };
+
+  const getReceiptDownloadHref = (p: PaymentRecord) => {
+    const url = p.proofUrl || '';
+    if (!url) return '';
+    if (url.startsWith('/api/payments/proof/')) {
+      const sep = url.includes('?') ? '&' : '?';
+      return `${url}${sep}download=1&name=${encodeURIComponent(buildReceiptBaseName(p))}`;
+    }
+    return url;
+  };
+
+  const handleSaveReceipt = async (p: PaymentRecord) => {
+    const url = p.proofUrl || '';
+    if (!url) return;
+    const ext = getReceiptExtension(url);
+    const filename = `${buildReceiptBaseName(p)}.${ext}`;
+    const downloadHref = getReceiptDownloadHref(p);
+
+    if (url.startsWith('/api/payments/proof/')) {
+      const link = document.createElement('a');
+      link.href = downloadHref;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      return;
+    }
+
+    try {
+      const res = await fetch(url);
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+    } catch {
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    }
+  };
+
+  const openFullReceipt = (p: PaymentRecord) => {
+    setReceiptZoom(1);
+    setReceiptRotate(0);
+    setFullReceiptView(p);
+  };
+  const [actionBanner, setActionBanner] = useState('');
+  const [manualStudentId, setManualStudentId] = useState('');
+  const [manualSubjectId, setManualSubjectId] = useState<SubjectId>('biology');
+  const [manualNote, setManualNote] = useState('');
+
+  // Question filter & form
+  const [qFilterSubj, setQFilterSubj] = useState<SubjectId | 'all'>('all');
+  const [qFilterTopic, setQFilterTopic] = useState<string>('all');
+  const [qFilterStatus, setQFilterStatus] = useState<QuestionStatus | 'all'>('all');
+  const [qFilterDate, setQFilterDate] = useState<UploadDateBucket | 'all'>('all');
+  const [qFilterDiagram, setQFilterDiagram] = useState<'all' | 'missing' | 'added'>('all');
+  const [selectedQIds, setSelectedQIds] = useState<string[]>([]);
+  const [confirmDeleteBatch, setConfirmDeleteBatch] = useState<'selected' | 'shown' | null>(null);
+  const [diagramModalQ, setDiagramModalQ] = useState<Question | null>(null);
+  const [confirmDeleteDiagramId, setConfirmDeleteDiagramId] = useState<string | null>(null);
+  const [scanningDiagramsBusy, setScanningDiagramsBusy] = useState(false);
+  const [scanningDiagramsProgress, setScanningDiagramsProgress] = useState('');
+  const [qShowAll, setQShowAll] = useState(false);
+  const [confirmDeleteDrafts, setConfirmDeleteDrafts] = useState(false);
+  const [confirmApproveDrafts, setConfirmApproveDrafts] = useState(false);
+  const [generatingExpBusy, setGeneratingExpBusy] = useState(false);
+  const [generatingExpProgress, setGeneratingExpProgress] = useState('');
+  const [singleExpBusyId, setSingleExpBusyId] = useState<string | null>(null);
+  const [qActionMsg, setQActionMsg] = useState('');
+  const [qFormOpen, setQFormOpen] = useState(false);
+  const [qForm, setQForm] = useState({
+    subjectId: 'biology' as SubjectId,
+    topicId: 'bio-cell',
+    subtopic: '',
+    text: '',
+    optA: '',
+    optB: '',
+    optC: '',
+    optD: '',
+    correctAnswer: 'A' as OptionKey,
+    explanation: '',
+    examYear: '',
+    sourceType: 'past_verified' as SourceType,
+    sourceReference: '',
+    difficulty: 'medium' as DifficultyLevel,
+    status: 'approved' as QuestionStatus,
+    isFree: false,
+    imageUrl: '',
+  });
+
+  // Bulk upload state
+  const [bulkMode, setBulkMode] = useState<'topic' | 'ai-sort' | 'mixed'>('topic');
+  const [bulkSubj, setBulkSubj] = useState<SubjectId>('biology');
+  const [bulkTopicIds, setBulkTopicIds] = useState<string[]>(['bio-cell']);
+  const [bulkSourceType, setBulkSourceType] = useState<SourceType>('past_verified');
+  const [bulkFileName, setBulkFileName] = useState('');
+  const [bulkResult, setBulkResult] = useState<BulkValidationResult | null>(null);
+  const [bulkImportAsDraft, setBulkImportAsDraft] = useState(true);
+  const [bulkMsg, setBulkMsg] = useState('');
+  const [bulkError, setBulkError] = useState('');
+  const [bulkInputTab, setBulkInputTab] = useState<'pdf' | 'paste' | 'sheet'>('pdf');
+  const [bulkPasteText, setBulkPasteText] = useState('');
+  const [bulkPdfBusy, setBulkPdfBusy] = useState(false);
+  const [aiSortingBusy, setAiSortingBusy] = useState(false);
+  const [aiSortProgress, setAiSortProgress] = useState('');
+  const [showBulkValidPreview, setShowBulkValidPreview] = useState(false);
+  const [payingReferralId, setPayingReferralId] = useState<string | null>(null);
+
+  // AI generator state
+  const [aiSubj, setAiSubj] = useState<SubjectId>('biology');
+  const [aiTopic, setAiTopic] = useState('Life & Cellular Organization');
+  const [aiSubtopic, setAiSubtopic] = useState('');
+  const [aiDiff, setAiDiff] = useState<DifficultyLevel>('medium');
+  const [aiCount, setAiCount] = useState(5);
+  const [aiMarkFree, setAiMarkFree] = useState(false);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiMsg, setAiMsg] = useState('');
+
+  // Topic form
+  const [topicName, setTopicName] = useState('');
+  const [topicSubj, setTopicSubj] = useState<SubjectId>('biology');
+  const [topicDesc, setTopicDesc] = useState('');
+  const [topicSubtopics, setTopicSubtopics] = useState('');
+
+  const revenue = useMemo(
+    () => payments.filter((p) => p.status === 'approved').reduce((acc, p) => acc + p.amount, 0),
+    [payments]
+  );
+  const pendingPayments = payments.filter((p) =>
+    ['proof_submitted', 'under_review'].includes(p.status)
+  );
+  const approvedPayments = payments.filter((p) => p.status === 'approved');
+  const unpaidPayments = payments.filter((p) => p.status === 'awaiting_payment');
+  const closedPayments = payments.filter((p) => ['rejected', 'expired'].includes(p.status));
+  const nowMs = Date.now();
+  const activeUnlockedCount = entitlements.filter((e) => isEntitlementActive(e, nowMs)).length;
+  const draftQuestions = questions.filter((q) => q.status === 'draft');
+  const verifiedTotal = questions.filter((q) => q.sourceType === 'past_verified' && q.status === 'approved').length;
+  const demoTotal = questions.filter((q) => q.sourceType === 'demo_sample' && q.status === 'approved').length;
+
+  const filteredPayments = useMemo(() => {
+    const q = paySearch.trim().toLowerCase();
+    return payments.filter((p) => {
+      if (payFilter === 'pending' && !['proof_submitted', 'under_review'].includes(p.status)) {
+        return false;
+      }
+      if (payFilter === 'approved' && p.status !== 'approved') return false;
+      if (payFilter === 'unpaid' && p.status !== 'awaiting_payment') return false;
+      if (payFilter === 'closed' && !['rejected', 'expired'].includes(p.status)) return false;
+      if (!q) return true;
+      return [
+        p.studentName,
+        p.studentEmail,
+        p.studentCode,
+        p.studentWhatsapp,
+        p.senderAccountName,
+        p.narration,
+        p.transactionRef,
+        p.subjectId,
+        ...(p.subjectIds || []),
+      ]
+        .join(' ')
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [payments, payFilter, paySearch]);
+
+  const copyText = (text: string, key: string) => {
+    if (!text) return;
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedKey(key);
+    window.setTimeout(() => setCopiedKey(''), 1800);
+  };
+
+  const getSubjectName = (id: SubjectId) =>
+    subjects.find((s) => s.id === id)?.name || id;
+
+  const getPaymentSubjectsLabel = (p: PaymentRecord) =>
+    getPaymentSubjectIds(p)
+      .map((id) => getSubjectName(id))
+      .join(', ');
+
+  const getStudentEntitlement = (studentId: string, subjectId: SubjectId) =>
+    entitlements.find((e) => e.studentId === studentId && e.subjectId === subjectId);
+
+  const buildStudentWhatsAppUrl = (p: PaymentRecord) => {
+    const digits = (p.studentWhatsapp || '').replace(/[^\d]/g, '');
+    if (!digits) return null;
+    const intl = digits.startsWith('0') ? `234${digits.slice(1)}` : digits;
+    const msg = `Hello ${p.studentName}, regarding your TopicEdge UTME payment for ${getPaymentSubjectsLabel(
+      p
+    )} (Ref: ${p.narration}).`;
+    return `https://wa.me/${intl}?text=${encodeURIComponent(msg)}`;
+  };
+
+  const triggerApprovePayment = async (p: PaymentRecord) => {
+    setApprovingPaymentId(p.id);
+    const pIds = getPaymentSubjectIds(p);
+    const subjLabel = getPaymentSubjectsLabel(p);
+    const days = subjects.find((s) => s.id === p.subjectId)?.accessDays || 365;
+    try {
+      const res = await onUpdatePayment(p, 'approved');
+      if (res && res.ok === false) {
+        setActionBanner(
+          res.message ||
+            `Could not confirm online unlock for ${p.studentName}. Please check your internet connection and click Re-sync / Renew.`
+        );
+      } else {
+        setActionBanner(
+          pIds.length > 1
+            ? `Unlocked live! All ${pIds.length} subjects (${subjLabel}) are now open for ${p.studentName} for ${formatAccessDetail(days)}.`
+            : `Unlocked live! ${p.studentName}'s ${subjLabel} access is now open for ${formatAccessDetail(days)}.`
+        );
+      }
+    } catch {
+      setActionBanner(
+        `Connection interrupted while unlocking ${p.studentName}. Please tap Re-sync / Renew once your network returns.`
+      );
+    } finally {
+      setApprovingPaymentId(null);
+    }
+  };
+
+  const handleManualUnlockSubmit = () => {
+    if (!manualStudentId) return;
+    const st = students.find((s) => s.uid === manualStudentId);
+    const subj = subjects.find((s) => s.id === manualSubjectId);
+    if (!st || !subj) return;
+    onGrantManualEntitlement(
+      st.uid,
+      subj.id,
+      manualNote.trim() || `Verified manually via Payments tab (${subj.name})`
+    );
+    setActionBanner(
+      `Unlocked! ${st.fullName} now has full ${subj.name} access for ${formatAccessDetail(subj.accessDays)}.`
+    );
+    setManualNote('');
+  };
+
+  const nowForDates = Date.now();
+  const baseScopedQuestions = questions.filter((q) => {
+    if (qFilterSubj !== 'all' && q.subjectId !== qFilterSubj) return false;
+    if (qFilterTopic !== 'all' && q.topicId !== qFilterTopic) return false;
+    if (qFilterStatus !== 'all' && q.status !== qFilterStatus) return false;
+    if (qFilterDate !== 'all') {
+      const info = formatUploadDateInfo(q.createdAt, nowForDates);
+      if (info.bucket !== qFilterDate) return false;
+    }
+    return true;
+  });
+
+  const missingDiagramInScopeCount = baseScopedQuestions.filter((q) => isDiagramMissing(q)).length;
+  const diagramAddedInScopeCount = baseScopedQuestions.filter((q) => Boolean(q.imageUrl?.trim())).length;
+
+  const filteredQuestions = baseScopedQuestions
+    .filter((q) => {
+      if (qFilterDiagram === 'missing') return isDiagramMissing(q);
+      if (qFilterDiagram === 'added') return Boolean(q.imageUrl?.trim());
+      return true;
+    })
+    .sort((a, b) => {
+      if (qFilterDiagram === 'added') {
+        return (b.diagramAddedAt || b.createdAt || 0) - (a.diagramAddedAt || a.createdAt || 0);
+      }
+      return (b.createdAt || 0) - (a.createdAt || 0);
+    });
+
+  const filteredDraftIds = filteredQuestions
+    .filter((q) => q.status === 'draft')
+    .map((q) => q.id);
+  const filteredMissingExpQs = filteredQuestions.filter((q) =>
+    isPlaceholderExplanation(q.explanation)
+  );
+  const selectedVisibleIds = selectedQIds.filter((id) =>
+    filteredQuestions.some((q) => q.id === id)
+  );
+
+  const toggleSelectQ = (id: string) => {
+    setSelectedQIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+    setConfirmDeleteBatch(null);
+  };
+
+  const handleScanMissingDiagrams = async () => {
+    const targets = baseScopedQuestions.filter((q) => !q.imageUrl?.trim());
+    if (targets.length === 0) {
+      setQActionMsg('All questions in this filter already have an image attached.');
+      return;
+    }
+    setScanningDiagramsBusy(true);
+    setScanningDiagramsProgress(`0 / ${targets.length}`);
+    setQActionMsg('');
+    let flaggedCount = 0;
+
+    try {
+      const token = await getAuthIdToken();
+      const CHUNK = 25;
+      for (let i = 0; i < targets.length; i += CHUNK) {
+        const chunk = targets.slice(i, i + CHUNK);
+        setScanningDiagramsProgress(`${Math.min(i + chunk.length, targets.length)} / ${targets.length}`);
+        const resp = await fetch('/api/admin/scan-missing-diagrams', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            ...(adminPinToken ? { 'x-admin-pin-token': adminPinToken } : {}),
+          },
+          body: JSON.stringify({
+            questions: chunk.map((q) => ({
+              id: q.id,
+              subjectId: q.subjectId,
+              text: q.text,
+              optionsText: `A: ${q.options.A} | B: ${q.options.B} | C: ${q.options.C} | D: ${q.options.D}`,
+            })),
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          setQActionMsg(
+            data.error ||
+              'Could not complete AI diagram scan. Please unlock Admin PIN and try again.'
+          );
+          return;
+        }
+        const results = Array.isArray(data.results)
+          ? (data.results as Array<{ id: string; diagramRequired: boolean; reason: string }>)
+          : [];
+        const byId = new Map(results.map((r) => [r.id, r]));
+        const updates: Question[] = [];
+        chunk.forEach((q) => {
+          const hit = byId.get(q.id);
+          if (!hit) return;
+          if (hit.diagramRequired) flaggedCount += 1;
+          updates.push({
+            ...q,
+            diagramRequired: hit.diagramRequired,
+            diagramNote: hit.diagramRequired ? hit.reason : undefined,
+          });
+        });
+        if (updates.length > 0) {
+          if (onUpdateQuestionsBatch) {
+            onUpdateQuestionsBatch(updates);
+          } else {
+            updates.forEach((u) => onUpsertQuestion(u));
+          }
+        }
+      }
+      if (flaggedCount > 0) {
+        setQFilterDiagram('missing');
+        setQActionMsg(
+          `AI found ${flaggedCount} question${flaggedCount === 1 ? '' : 's'} needing a missing diagram. Click any green badge to view details and upload the diagram.`
+        );
+      } else {
+        setQActionMsg('AI scan complete — no missing diagrams detected in this filter!');
+      }
+    } catch {
+      setQActionMsg('Network error while scanning for missing diagrams. Please try again.');
+    } finally {
+      setScanningDiagramsBusy(false);
+      setScanningDiagramsProgress('');
+    }
+  };
+
+  const handleGenerateExplanationsForList = async (targets: Question[], singleId?: string) => {
+    if (targets.length === 0) return;
+    if (singleId) {
+      setSingleExpBusyId(singleId);
+    } else {
+      setGeneratingExpBusy(true);
+      setGeneratingExpProgress(`0 / ${targets.length}`);
+    }
+    setQActionMsg('');
+
+    try {
+      const token = await getAuthIdToken();
+      const batchSize = 12;
+      let totalUpdated = 0;
+
+      for (let i = 0; i < targets.length; i += batchSize) {
+        const chunk = targets.slice(i, i + batchSize);
+        const resp = await fetch('/api/admin/generate-explanations', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            ...(adminPinToken ? { 'x-admin-pin-token': adminPinToken } : {}),
+          },
+          body: JSON.stringify({
+            questions: chunk.map((q) => ({
+              id: q.id,
+              subjectId: q.subjectId,
+              text: q.text,
+              options: q.options,
+              correctAnswer: q.correctAnswer,
+            })),
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          setQActionMsg(
+            data.error ||
+              `Stopped after ${totalUpdated} explanation(s). Please unlock Admin PIN and try again.`
+          );
+          return;
+        }
+        const pairs = Array.isArray(data.explanations)
+          ? (data.explanations as Array<{ id: string; explanation: string }>)
+          : [];
+        const expMap = new Map(pairs.map((p) => [p.id, p.explanation]));
+        const updatedChunk: Question[] = [];
+        for (const q of chunk) {
+          const exp = expMap.get(q.id);
+          if (exp) {
+            updatedChunk.push({ ...q, explanation: exp });
+          }
+        }
+        if (updatedChunk.length > 0) {
+          if (onUpdateQuestionsBatch) {
+            onUpdateQuestionsBatch(updatedChunk);
+          } else {
+            updatedChunk.forEach((u) => onUpsertQuestion(u));
+          }
+          totalUpdated += updatedChunk.length;
+        }
+        if (!singleId) {
+          setGeneratingExpProgress(`${Math.min(i + chunk.length, targets.length)} / ${targets.length}`);
+        }
+      }
+
+      setQActionMsg(
+        `Added short explanation${totalUpdated === 1 ? '' : 's'} (with working where needed) to ${totalUpdated} question${totalUpdated === 1 ? '' : 's'}.`
+      );
+    } catch {
+      setQActionMsg('Network error while generating explanations. Please try again.');
+    } finally {
+      if (singleId) {
+        setSingleExpBusyId(null);
+      } else {
+        setGeneratingExpBusy(false);
+        setGeneratingExpProgress('');
+      }
+    }
+  };
+
+  const bulkSubjectTopics = useMemo(
+    () => topics.filter((t) => t.subjectId === bulkSubj).sort((a, b) => a.order - b.order),
+    [topics, bulkSubj]
+  );
+  const selectedBulkTopics = useMemo(
+    () => bulkSubjectTopics.filter((t) => bulkTopicIds.includes(t.id)),
+    [bulkSubjectTopics, bulkTopicIds]
+  );
+  const toggleBulkTopic = (topicId: string) => {
+    setBulkTopicIds((prev) =>
+      prev.includes(topicId) ? prev.filter((id) => id !== topicId) : [...prev, topicId]
+    );
+    setBulkResult(null);
+    setBulkMsg('');
+    setBulkError('');
+  };
+
+  const bulkDestinationBreakdown = useMemo(() => {
+    if (!bulkResult) return [];
+    const counts = new Map<string, { subjectId: SubjectId; topicName: string; sourceType: SourceType; count: number }>();
+    bulkResult.validQuestions.forEach((q) => {
+      const matchedTopic = topics.find((t) => t.id === q.topicId);
+      const topicName = matchedTopic?.name || q.topicId;
+      const key = `${q.subjectId}::${topicName}::${q.sourceType}`;
+      const existing = counts.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        counts.set(key, {
+          subjectId: q.subjectId,
+          topicName,
+          sourceType: q.sourceType,
+          count: 1,
+        });
+      }
+    });
+    return Array.from(counts.values());
+  }, [bulkResult, topics]);
+
+  const downloadTemplate = (format: 'csv' | 'xlsx') => {
+    const subjObj = subjects.find((s) => s.id === bulkSubj);
+    const useSelected = bulkMode === 'topic' && selectedBulkTopics.length > 0;
+    const targetSubjName = useSelected ? subjObj?.name || 'Biology' : 'Biology';
+    const targetSource = bulkMode === 'topic' ? bulkSourceType : 'past_verified';
+
+    const templateTopics = useSelected
+      ? selectedBulkTopics
+      : [
+          {
+            id: 'bio-cell',
+            name: 'Life & Cellular Organization',
+            subtopics: ['Cell Structure & Organelles'],
+          },
+        ];
+
+    const sampleRows = templateTopics.map((tp, idx) => ({
+      question_id: `${targetSubjName.slice(0, 3).toLowerCase()}-${String(idx + 1).padStart(3, '0')}`,
+      subject: targetSubjName,
+      topic: tp.name,
+      subtopic: tp.subtopics[0] || tp.name,
+      question_text: `Sample row for "${tp.name}" — replace with your question.`,
+      option_A: 'Option A text',
+      option_B: 'Option B text',
+      option_C: 'Option C text',
+      option_D: 'Option D text',
+      correct_answer: 'B',
+      explanation: 'Detailed explanation goes here.',
+      examination_year: targetSource === 'past_verified' ? '2019' : '',
+      source_type: targetSource,
+      source_reference:
+        targetSource === 'past_verified' ? 'Enter exact source reference' : 'Original practice item',
+      difficulty: 'medium',
+      image_url: '',
+      status: 'draft',
+    }));
+
+    const ws = XLSX.utils.json_to_sheet(sampleRows, { header: [...BULK_COLUMNS] });
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Questions');
+    const slug = useSelected
+      ? selectedBulkTopics.length === 1
+        ? `${bulkSubj}_${selectedBulkTopics[0].name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`
+        : `${bulkSubj}_${selectedBulkTopics.length}-topics`
+      : 'mixed_all-subjects';
+    if (format === 'csv') {
+      XLSX.writeFile(wb, `topicedge_${slug}_template.csv`, { bookType: 'csv' });
+    } else {
+      XLSX.writeFile(wb, `topicedge_${slug}_template.xlsx`);
+    }
+  };
+
+  const downloadErrorReport = () => {
+    if (!bulkResult || bulkResult.failedRows.length === 0) return;
+    const ws = XLSX.utils.json_to_sheet(bulkResult.failedRows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Errors');
+    XLSX.writeFile(wb, 'topicedge_bulk_errors.csv', { bookType: 'csv' });
+  };
+
+  const runAiAutoSortTopics = async (
+    targetQuestions: Question[],
+    subjectId: SubjectId
+  ) => {
+    const subjTopics = topics
+      .filter((t) => t.subjectId === subjectId)
+      .sort((a, b) => a.order - b.order);
+    if (subjTopics.length === 0 || targetQuestions.length === 0) return;
+
+    setAiSortingBusy(true);
+    setBulkError('');
+    const CHUNK = 25;
+    const assignedMap = new Map<number, string>();
+    let sortedCount = 0;
+
+    try {
+      const token = await getAuthIdToken();
+      for (let start = 0; start < targetQuestions.length; start += CHUNK) {
+        const end = Math.min(start + CHUNK, targetQuestions.length);
+        setAiSortProgress(
+          `AI is sorting questions ${start + 1}–${end} of ${targetQuestions.length} into ${getSubjectName(subjectId)} topics…`
+        );
+        const batch = targetQuestions.slice(start, end).map((q, offset) => ({
+          index: start + offset,
+          text: q.text,
+          optionsText: `A: ${q.options.A} | B: ${q.options.B} | C: ${q.options.C} | D: ${q.options.D}`,
+        }));
+
+        const resp = await fetch('/api/admin/sort-question-topics', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            ...(adminPinToken ? { 'x-admin-pin-token': adminPinToken } : {}),
+          },
+          body: JSON.stringify({
+            subjectId,
+            topics: subjTopics.map((t) => ({
+              id: t.id,
+              name: t.name,
+              subtopics: t.subtopics || [],
+            })),
+            questions: batch,
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          throw new Error(data.error || 'Could not auto-sort topics right now.');
+        }
+        const assignments = Array.isArray(data.assignments) ? data.assignments : [];
+        assignments.forEach((a: { index?: number; topicId?: string }) => {
+          if (typeof a.index === 'number' && a.topicId) {
+            assignedMap.set(a.index, a.topicId);
+            sortedCount += 1;
+          }
+        });
+      }
+
+      setBulkResult((prev) => {
+        if (!prev) return prev;
+        const nextValid = prev.validQuestions.map((q, idx) => {
+          const newTopicId = assignedMap.get(idx);
+          return newTopicId ? { ...q, topicId: newTopicId } : q;
+        });
+        return { ...prev, validQuestions: nextValid };
+      });
+      setShowBulkValidPreview(true);
+      setBulkMsg(
+        `AI sorted ${sortedCount} of ${targetQuestions.length} question(s) into matching ${getSubjectName(subjectId)} topics. Review or adjust any topic below before confirming upload.`
+      );
+    } catch (err) {
+      setBulkError(
+        err instanceof Error
+          ? err.message
+          : 'AI topic sorting failed. You can still pick topics manually below.'
+      );
+    } finally {
+      setAiSortingBusy(false);
+      setAiSortProgress('');
+    }
+  };
+
+  const runParsedRowsValidation = (
+    rows: Array<Record<string, unknown>>,
+    sourceLabel: string
+  ) => {
+    const existingKeys = new Set(
+      questions.map((q) => `${q.subjectId}::${q.text.trim().toLowerCase()}`)
+    );
+    const fallbackTopicName = bulkSubjectTopics[0]?.name || '';
+    const normalizedRows =
+      bulkMode === 'ai-sort'
+        ? rows.map((r) => ({
+            ...r,
+            subject: getSubjectName(bulkSubj),
+            topic: String(r.topic || '').trim() || fallbackTopicName,
+            source_type: String(r.source_type || '').trim() || bulkSourceType,
+          }))
+        : rows;
+    const override =
+      bulkMode === 'topic' && selectedBulkTopics.length > 0
+        ? {
+            subjectId: bulkSubj,
+            allowedTopics: selectedBulkTopics.map((t) => ({
+              id: t.id,
+              name: t.name,
+              subtopics: t.subtopics,
+            })),
+            sourceType: bulkSourceType,
+          }
+        : bulkMode === 'ai-sort' && bulkSubjectTopics.length > 0
+        ? {
+            subjectId: bulkSubj,
+            allowedTopics: bulkSubjectTopics.map((t) => ({
+              id: t.id,
+              name: t.name,
+              subtopics: t.subtopics,
+            })),
+            sourceType: bulkSourceType,
+          }
+        : undefined;
+    const res = validateBulkRows(normalizedRows, existingKeys, topics, override);
+    setBulkResult(res);
+    setBulkFileName(sourceLabel);
+    if (res.totalDetected === 0) {
+      setBulkError(
+        'No questions were detected. Make sure each question is numbered (1., 2., 3.) with options A–D and an Answer line.'
+      );
+      return;
+    }
+    if (bulkMode === 'ai-sort' && res.validQuestions.length > 0) {
+      void runAiAutoSortTopics(res.validQuestions, bulkSubj);
+    }
+  };
+
+  const handleBulkPdfFile = async (file: File | null) => {
+    setBulkMsg('');
+    setBulkError('');
+    setBulkResult(null);
+    setBulkFileName(file?.name || '');
+    if (!file) return;
+    if (bulkMode === 'topic' && selectedBulkTopics.length === 0) {
+      setBulkError('Please tick at least 1 topic in Step 1 before uploading your PDF.');
+      setBulkFileName('');
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+      setBulkError('Please choose a .PDF file, or switch to the CSV / Excel tab.');
+      setBulkFileName('');
+      return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      setBulkError('That PDF is larger than 8 MB. Split it into smaller parts or paste the text directly.');
+      setBulkFileName('');
+      return;
+    }
+    setBulkPdfBusy(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Could not read file.'));
+        reader.readAsDataURL(file);
+      });
+      const token = await getAuthIdToken();
+      const resp = await fetch('/api/admin/parse-pdf', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(adminPinToken ? { 'x-admin-pin-token': adminPinToken } : {}),
+        },
+        body: JSON.stringify({ dataUrl }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setBulkError(
+          data.error || 'Could not read this PDF. Try pasting the questions in the Paste Questions tab.'
+        );
+        setBulkFileName('');
+        return;
+      }
+      const subjName = getSubjectName(bulkSubj);
+      const parsed = parsePastedQuestions(String(data.text || ''), {
+        subjectName: subjName,
+        defaultTopicName:
+          bulkMode === 'topic' && selectedBulkTopics.length === 1
+            ? selectedBulkTopics[0].name
+            : bulkMode === 'ai-sort'
+            ? bulkSubjectTopics[0]?.name || ''
+            : '',
+        sourceType: bulkSourceType,
+        idPrefix: bulkSubj.slice(0, 3),
+      });
+      if (parsed.length === 0) {
+        setBulkError(
+          `Read ${data.totalPages || 1} page(s) from "${file.name}", but could not find numbered questions with options A–D. Download our PDF Template to see the clean format, or paste the text in the Paste Questions tab.`
+        );
+        return;
+      }
+      runParsedRowsValidation(
+        parsed as unknown as Array<Record<string, unknown>>,
+        `${file.name} (${data.totalPages || 1} pg PDF)`
+      );
+    } catch {
+      setBulkError('Could not process the PDF right now. Please try again or paste the text directly.');
+      setBulkFileName('');
+    } finally {
+      setBulkPdfBusy(false);
+    }
+  };
+
+  const handleParsePastedText = () => {
+    setBulkMsg('');
+    setBulkError('');
+    setBulkResult(null);
+    if (bulkMode === 'topic' && selectedBulkTopics.length === 0) {
+      setBulkError('Please tick at least 1 topic in Step 1 before previewing your questions.');
+      return;
+    }
+    if (!bulkPasteText.trim()) {
+      setBulkError('Paste your questions into the box first.');
+      return;
+    }
+    const subjName = getSubjectName(bulkSubj);
+    const parsed = parsePastedQuestions(bulkPasteText, {
+      subjectName: subjName,
+      defaultTopicName:
+        bulkMode === 'topic' && selectedBulkTopics.length === 1
+          ? selectedBulkTopics[0].name
+          : bulkMode === 'ai-sort'
+          ? bulkSubjectTopics[0]?.name || ''
+          : '',
+      sourceType: bulkSourceType,
+      idPrefix: bulkSubj.slice(0, 3),
+    });
+    if (parsed.length === 0) {
+      setBulkError(
+        'Could not detect any numbered questions with options A–D. Start each question with 1., 2., 3. and list A., B., C., D. followed by Answer: B.'
+      );
+      return;
+    }
+    runParsedRowsValidation(
+      parsed as unknown as Array<Record<string, unknown>>,
+      'Pasted Question Text'
+    );
+  };
+
+  const handleExportSelectedPdf = () => {
+    setBulkMsg('');
+    setBulkError('');
+    const pool = questions.filter((q) => {
+      if (bulkMode === 'mixed') return true;
+      if (q.subjectId !== bulkSubj) return false;
+      if (bulkMode === 'topic' && selectedBulkTopics.length > 0 && !bulkTopicIds.includes(q.topicId)) {
+        return false;
+      }
+      return true;
+    });
+    if (pool.length === 0) {
+      setBulkError(
+        'There are no saved questions in your selected topic(s) yet. Download the PDF Template instead to prepare new ones.'
+      );
+      return;
+    }
+    const title =
+      bulkMode === 'mixed'
+        ? 'All Subjects — Saved Question Bank'
+        : selectedBulkTopics.length === 1
+        ? `${getSubjectName(bulkSubj)} — ${selectedBulkTopics[0].name}`
+        : `${getSubjectName(bulkSubj)} — ${selectedBulkTopics.length || 'All'} Topic(s)`;
+    const slug =
+      bulkMode === 'mixed'
+        ? 'all_subjects_saved_questions'
+        : `${bulkSubj}_saved_questions`;
+    downloadQuestionsPdf({
+      title,
+      subtitle: `${pool.length} question(s) exported from TopicEdge UTME on ${new Date().toLocaleDateString()}`,
+      questions: pool,
+      topics,
+      filenameSlug: slug,
+    });
+    setBulkMsg(`Downloaded ${pool.length} saved question(s) as a clean PDF booklet.`);
+  };
+
+  const handleBulkFile = async (file: File | null) => {
+    setBulkMsg('');
+    setBulkError('');
+    setBulkResult(null);
+    setBulkFileName(file?.name || '');
+    if (!file) return;
+    if (bulkMode === 'topic' && selectedBulkTopics.length === 0) {
+      setBulkError('Please tick at least 1 topic in Step 1 before uploading your file.');
+      setBulkFileName('');
+      return;
+    }
+    try {
+      const buf = await file.arrayBuffer();
+      const wb = XLSX.read(buf, { type: 'array' });
+      const sheet = wb.Sheets[wb.SheetNames[0]];
+      const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
+      runParsedRowsValidation(rows, file.name);
+    } catch {
+      setBulkError('Could not read file. Upload a valid .csv or .xlsx spreadsheet.');
+    }
+  };
+
+  const removeBulkFailedRow = (targetIdx: number) => {
+    setBulkResult((prev) => {
+      if (!prev) return prev;
+      const nextFailed = prev.failedRows.filter((_, idx) => idx !== targetIdx);
+      return {
+        ...prev,
+        failedRows: nextFailed,
+        totalDetected: Math.max(
+          nextFailed.length + prev.validQuestions.length + prev.duplicateCount,
+          0
+        ),
+      };
+    });
+  };
+
+  const clearAllBulkFailedRows = () => {
+    setBulkResult((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        failedRows: [],
+        totalDetected: prev.validQuestions.length + prev.duplicateCount,
+      };
+    });
+  };
+
+  const removeBulkValidQuestion = (targetIdx: number) => {
+    setBulkResult((prev) => {
+      if (!prev) return prev;
+      const nextValid = prev.validQuestions.filter((_, idx) => idx !== targetIdx);
+      return {
+        ...prev,
+        validQuestions: nextValid,
+        totalDetected: Math.max(
+          prev.failedRows.length + nextValid.length + prev.duplicateCount,
+          0
+        ),
+      };
+    });
+  };
+
+  const clearBulkPreview = () => {
+    setBulkResult(null);
+    setBulkFileName('');
+    setShowBulkValidPreview(false);
+  };
+
+  const handleConfirmBulkImport = () => {
+    if (!bulkResult || bulkResult.validQuestions.length === 0) return;
+    const importTime = Date.now();
+    const mapped = bulkResult.validQuestions.map((q, idx) => ({
+      ...q,
+      status: bulkImportAsDraft ? ('draft' as QuestionStatus) : q.status,
+      createdAt: importTime + idx,
+    }));
+    onBulkImport(mapped);
+    const summary =
+      bulkMode === 'topic' && selectedBulkTopics.length === 1
+        ? `${getSubjectName(bulkSubj)} → ${selectedBulkTopics[0].name}`
+        : `${bulkDestinationBreakdown.length} topic group(s)`;
+    setBulkError('');
+    setBulkMsg(
+      `Imported ${mapped.length} questions into ${summary} (${bulkImportAsDraft ? 'saved as Draft for your review' : 'keeping row status'}).`
+    );
+    setBulkResult(null);
+    setBulkFileName('');
+    setBulkPasteText('');
+    setShowBulkValidPreview(false);
+  };
+
+  const handleGenerateAi = async () => {
+    setAiBusy(true);
+    setAiMsg('');
+    try {
+      const token = await getAuthIdToken();
+      const res = await fetch('/api/ai/generate-questions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(adminPinToken ? { 'x-admin-pin-token': adminPinToken } : {}),
+        },
+        body: JSON.stringify({
+          subjectId: aiSubj,
+          topicName: aiTopic,
+          subtopicName: aiSubtopic,
+          difficulty: aiDiff,
+          count: aiCount,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'AI generation failed.');
+      const incoming = (data.questions || []).map((q: Record<string, unknown>) => {
+        const matchedTopic = topics.find(
+          (t) =>
+            t.subjectId === aiSubj &&
+            t.name.toLowerCase() === String(q.topicName || aiTopic).toLowerCase()
+        );
+        return {
+          id: String(q.id),
+          subjectId: aiSubj,
+          topicId: matchedTopic?.id || `${aiSubj}-ai`,
+          subtopic: String(q.subtopic || aiTopic),
+          text: String(q.text || ''),
+          options: q.options as Record<OptionKey, string>,
+          correctAnswer: q.correctAnswer as OptionKey,
+          explanation: String(q.explanation || ''),
+          examYear: null,
+          sourceType: 'ai_possible' as SourceType,
+          sourceReference: String(q.sourceReference || 'AI-generated practice (Pending Review)'),
+          difficulty: aiDiff,
+          status: 'draft' as QuestionStatus,
+          isFree: aiMarkFree,
+          createdAt: Date.now(),
+        };
+      });
+      onBulkImport(incoming);
+      setAiMsg(`Generated ${incoming.length} original questions into the Draft Review Queue.`);
+    } catch (err) {
+      setAiMsg(err instanceof Error ? err.message : 'Generation error.');
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  return (
+    <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-[#E2E8F0] pb-5">
+        <div>
+          <span className="inline-flex items-center gap-1.5 rounded bg-[#0B1F3A] px-2.5 py-0.5 text-[11px] font-bold text-[#FDE047]">
+            <ShieldCheck className="h-3.5 w-3.5" /> Administrator Console
+          </span>
+          <h1 className="mt-2 font-display text-3xl font-bold text-[#0B1F3A]">
+            TopicEdge UTME Operations
+          </h1>
+          <div className="mt-1 flex flex-wrap items-center gap-2">
+            <p className="text-xs text-[#64748B]">Signed in as {actorEmail}</p>
+            {onLockConsole && (
+              <button
+                type="button"
+                onClick={onLockConsole}
+                className="inline-flex items-center gap-1 rounded-md border border-[#CBD5E1] bg-white px-2 py-0.5 text-[11px] font-bold text-[#0B1F3A] hover:bg-[#FEF9C3]"
+                title="Re-lock the Admin Console with your 4-digit PIN"
+              >
+                <Lock className="h-3 w-3" /> Lock Console
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          {[
+            { id: 'overview', label: 'Overview' },
+            {
+              id: 'payments',
+              label:
+                pendingPayments.length > 0
+                  ? `Payments (${pendingPayments.length} awaiting)`
+                  : `Payments (${payments.length})`,
+            },
+            {
+              id: 'referrals',
+              label: (() => {
+                const eligibleCount = referrals.filter((r) => r.airtimeStatus === 'eligible').length;
+                return eligibleCount > 0
+                  ? `Referrals & Airtime (${eligibleCount} owed)`
+                  : `Referrals & Airtime (${referrals.length})`;
+              })(),
+            },
+            {
+              id: 'groups',
+              label: (() => {
+                const pendingGroups = studyGroups.filter((g) => g.status === 'pending').length;
+                return pendingGroups > 0
+                  ? `Study Groups (${pendingGroups} pending)`
+                  : `Study Groups (${studyGroups.length})`;
+              })(),
+            },
+            { id: 'topics', label: 'Topics' },
+            { id: 'questions', label: `Questions (${draftQuestions.length} draft)` },
+            { id: 'bulk', label: 'Bulk Upload' },
+            { id: 'ai', label: 'AI Generator' },
+            { id: 'settings', label: 'Students & Settings' },
+          ].map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTab(t.id as AdminTab)}
+              className={`rounded-lg px-3 py-2 text-xs font-bold transition ${
+                tab === t.id
+                  ? 'bg-[#0B1F3A] text-[#FDE047]'
+                  : 'bg-white border border-[#CBD5E1] text-[#0B1F3A] hover:bg-[#F6F8FB]'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* OVERVIEW */}
+      {tab === 'overview' && (
+        <div className="mt-6 space-y-6">
+          {/* Primary Clickable KPI Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            <button
+              type="button"
+              onClick={() => {
+                setPayFilter('pending');
+                setTab('payments');
+              }}
+              className="text-left rounded-xl border border-amber-300 bg-amber-50/70 p-4 transition hover:border-amber-500"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold uppercase text-amber-900">
+                  Paid — Waiting for Verification
+                </span>
+                <Clock className="h-4 w-4 text-amber-700" />
+              </div>
+              <div className="mt-1 font-display text-3xl font-extrabold text-[#0B1F3A] tabular-nums">
+                {pendingPayments.length}
+              </div>
+              <div className="mt-1 text-xs text-amber-900/90">
+                Students who submitted payment proof and are waiting for you to verify &amp; unlock.
+              </div>
+              <div className="mt-2 inline-flex items-center gap-1 text-xs font-bold text-[#0B1F3A]">
+                Open Payments to Approve <ArrowRight className="h-3.5 w-3.5" />
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setPayFilter('approved');
+                setTab('payments');
+              }}
+              className="text-left rounded-xl border border-emerald-200 bg-emerald-50/60 p-4 transition hover:border-emerald-400"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold uppercase text-emerald-900">
+                  Approved Payments (Unlocked)
+                </span>
+                <CheckCircle2 className="h-4 w-4 text-emerald-700" />
+              </div>
+              <div className="mt-1 font-display text-3xl font-extrabold text-[#0B1F3A] tabular-nums">
+                {approvedPayments.length}
+                <span className="ml-2 text-xs font-semibold text-emerald-800">
+                  ({activeUnlockedCount} active access)
+                </span>
+              </div>
+              <div className="mt-1 text-xs text-emerald-900/90">
+                Verified revenue collected: <strong className="font-mono">{formatNaira(revenue)}</strong>
+              </div>
+              <div className="mt-2 inline-flex items-center gap-1 text-xs font-bold text-[#0B1F3A]">
+                View Approved Students <ArrowRight className="h-3.5 w-3.5" />
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setPayFilter('unpaid');
+                setTab('payments');
+              }}
+              className="text-left rounded-xl border border-[#CBD5E1] bg-white p-4 transition hover:border-[#0B1F3A]"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold uppercase text-[#475569]">
+                  Started — Not Paid Yet
+                </span>
+                <LockOpen className="h-4 w-4 text-[#64748B]" />
+              </div>
+              <div className="mt-1 font-display text-3xl font-extrabold text-[#0B1F3A] tabular-nums">
+                {unpaidPayments.length}
+              </div>
+              <div className="mt-1 text-xs text-[#475569]">
+                Students who opened bank details but have not uploaded transfer proof yet.
+              </div>
+              <div className="mt-2 inline-flex items-center gap-1 text-xs font-bold text-[#0B1F3A]">
+                Check Pending Claims <ArrowRight className="h-3.5 w-3.5" />
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setTab('settings')}
+              className="text-left rounded-xl border border-[#CBD5E1] bg-white p-4 transition hover:border-[#0B1F3A]"
+            >
+              <div className="text-[11px] font-bold uppercase text-[#64748B]">
+                Registered Students
+              </div>
+              <div className="mt-1 font-display text-2xl font-extrabold text-[#0B1F3A] tabular-nums">
+                {students.length}
+              </div>
+              <div className="mt-1 text-xs text-[#475569]">
+                Total student accounts signed up on TopicEdge UTME.
+              </div>
+            </button>
+
+            <div className="rounded-xl border border-[#CBD5E1] bg-white p-4">
+              <div className="text-[11px] font-bold uppercase text-[#64748B]">
+                Question Bank Loaded
+              </div>
+              <div className="mt-1 font-display text-2xl font-extrabold text-[#0B1F3A] tabular-nums">
+                {verifiedTotal} <span className="text-xs font-semibold text-emerald-700">verified past</span>
+              </div>
+              <div className="mt-1 text-xs text-[#475569]">
+                Plus <strong>{demoTotal}</strong> sample demo questions currently live for testing.
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setQFilterStatus('draft');
+                setTab('questions');
+              }}
+              className="text-left rounded-xl border border-sky-200 bg-sky-50/70 p-4 transition hover:border-sky-400"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold uppercase text-sky-900">
+                  Questions Awaiting Review
+                </span>
+                <HelpCircle className="h-4 w-4 text-sky-700" />
+              </div>
+              <div className="mt-1 font-display text-2xl font-extrabold text-[#0B1F3A] tabular-nums">
+                {draftQuestions.length}
+              </div>
+              <div className="mt-1 text-xs text-sky-900/90">
+                Uploaded or AI-generated <strong>draft questions</strong> hidden from students until you approve them.
+              </div>
+            </button>
+          </div>
+
+          {/* Plain-English Explainer: What "Awaiting Review" Means */}
+          <div className="rounded-2xl border border-[#CBD5E1] bg-[#F8FAFC] p-5">
+            <h2 className="font-display text-base font-bold text-[#0B1F3A]">
+              What does &ldquo;Awaiting Review&rdquo; mean?
+            </h2>
+            <div className="mt-3 grid gap-3 md:grid-cols-2 text-xs text-[#334155]">
+              <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5 space-y-1">
+                <div className="font-bold text-[#0B1F3A]">
+                  1. Payments Waiting for Verification ({pendingPayments.length})
+                </div>
+                <p>
+                  These are students who transferred money to your Union Bank account (
+                  <strong className="font-mono">{BANK_DETAILS.accountNumber}</strong>) and clicked
+                  submit. Check your bank alert, then open the <strong>Payments</strong> tab and
+                  click <strong>Approve &amp; Unlock</strong> to open their subject immediately.
+                </p>
+              </div>
+              <div className="rounded-xl border border-[#E2E8F0] bg-white p-3.5 space-y-1">
+                <div className="font-bold text-[#0B1F3A]">
+                  2. Draft Questions Awaiting Review ({draftQuestions.length})
+                </div>
+                <p>
+                  These are new questions from <strong>Bulk Upload</strong> or the{' '}
+                  <strong>AI Generator</strong> sitting in your private draft queue. Students
+                  cannot see them until you check the answers inside{' '}
+                  <strong>Questions → Draft</strong> and click <strong>Approve</strong>.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Quick Pending Payments Preview right on Overview */}
+          {pendingPayments.length > 0 && (
+            <div className="rounded-2xl border border-amber-300 bg-white overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-5 py-3">
+                <div className="font-display text-sm font-bold text-[#0B1F3A]">
+                  New Payments Waiting for You to Verify &amp; Open ({pendingPayments.length})
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPayFilter('pending');
+                    setTab('payments');
+                  }}
+                  className="rounded-lg bg-[#0B1F3A] px-3 py-1.5 text-xs font-bold text-[#FDE047]"
+                >
+                  Open Full Payments Queue
+                </button>
+              </div>
+              <div className="divide-y divide-[#E2E8F0]">
+                {pendingPayments.slice(0, 3).map((p) => (
+                  <div key={p.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-5 py-3.5 text-xs">
+                    <div>
+                      <div className="font-bold text-[#0B1F3A]">
+                        {p.studentName} · <span>{getPaymentSubjectsLabel(p)}</span> ({formatNaira(p.amount)})
+                      </div>
+                      <div className="text-[#475569]">
+                        Sender: <strong>{p.senderAccountName || 'Not entered'}</strong> · Ref:{' '}
+                        <span className="font-mono">{p.narration}</span>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      {p.proofUrl && (
+                        <button
+                          type="button"
+                          onClick={() => openFullReceipt(p)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
+                        >
+                          <Eye className="h-3.5 w-3.5" /> View Receipt
+                        </button>
+                      )}
+                      {p.proofUrl && (
+                        <button
+                          type="button"
+                          onClick={() => handleSaveReceipt(p)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
+                        >
+                          <Download className="h-3.5 w-3.5" /> Save
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPayFilter('pending');
+                          setTab('payments');
+                        }}
+                        className="rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700"
+                      >
+                        Verify &amp; Unlock
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-2xl border border-[#CBD5E1] bg-white overflow-hidden">
+            <div className="border-b border-[#E2E8F0] px-5 py-3.5 font-display text-base font-bold text-[#0B1F3A]">
+              Per-Subject Question Bank Progress (Target: 2,000 Authentic Questions Each)
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead className="bg-[#F6F8FB] text-xs uppercase text-[#475569]">
+                  <tr>
+                    <th className="px-4 py-3">Subject</th>
+                    <th className="px-4 py-3">Verified Past</th>
+                    <th className="px-4 py-3">Sample Demo</th>
+                    <th className="px-4 py-3">AI Possible (Target 200)</th>
+                    <th className="px-4 py-3">Draft Review</th>
+                    <th className="px-4 py-3">Remaining to 2,000</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E2E8F0] font-mono tabular-nums">
+                  {subjects.map((s) => {
+                    const st = computeSubjectStats(s.id, questions, s.targetQuestions);
+                    return (
+                      <tr key={s.id}>
+                        <td className="px-4 py-3 font-sans font-bold text-[#0B1F3A]">{s.name}</td>
+                        <td className="px-4 py-3 font-bold text-emerald-700">{st.verifiedPastCount}</td>
+                        <td className="px-4 py-3 text-sky-700">{st.demoSampleCount}</td>
+                        <td className="px-4 py-3 text-amber-700">
+                          {st.possibleCount} / {st.possibleTarget}
+                          <span className="ml-1.5 text-[10px] text-[#64748B]">
+                            ({st.possibleFreeCount} free · {st.possibleLockedCount} locked)
+                          </span>
+                        </td>
+                        <td className="px-4 py-3">{st.pendingReviewCount}</td>
+                        <td className="px-4 py-3 text-[#475569]">{st.remainingToTarget.toLocaleString()}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* PAYMENTS */}
+      {tab === 'payments' && (
+        <div className="mt-6 space-y-5">
+          {actionBanner && (
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-3 text-xs font-bold text-emerald-900">
+              <span className="inline-flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 text-emerald-700" />
+                {actionBanner}
+              </span>
+              <button
+                type="button"
+                onClick={() => setActionBanner('')}
+                className="text-emerald-800 hover:text-emerald-950"
+                aria-label="Dismiss message"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+
+          {/* How & Where to Open Subject Access Guide */}
+          <div className="rounded-2xl border border-[#CBD5E1] bg-[#0B1F3A] p-5 text-white">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div>
+                <h2 className="font-display text-lg font-bold text-[#FDE047]">
+                  How to Verify a Transfer &amp; Unlock a Student&rsquo;s Subject
+                </h2>
+                <p className="mt-1 text-xs text-slate-200">
+                  Receiving Account: <strong>{BANK_DETAILS.bankName}</strong> ·{' '}
+                  <strong className="font-mono">{BANK_DETAILS.accountNumber}</strong> ·{' '}
+                  {BANK_DETAILS.accountName}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-3 shrink-0">
+                <div className="rounded-xl bg-white/10 px-4 py-2.5 text-right">
+                  <div className="text-[10px] font-bold uppercase text-slate-300">Verified Revenue</div>
+                  <div className="font-display text-xl font-extrabold text-[#FDE047] tabular-nums">
+                    {formatNaira(revenue)}
+                  </div>
+                </div>
+                {onResetAllPayments && (payments.length > 0 || activeUnlockedCount > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResetConfirmText('');
+                      setResetIncludeUnlocks(true);
+                      setResetModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-red-300/60 bg-red-600/20 px-3.5 py-2.5 text-xs font-bold text-red-100 hover:bg-red-600/40"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Reset Test Records
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="mt-4 grid gap-3 md:grid-cols-3 text-xs">
+              <div className="rounded-xl bg-white/10 p-3">
+                <div className="font-bold text-[#FDE047]">Step 1: Confirm Bank Alert</div>
+                <div className="mt-0.5 text-slate-200">
+                  Match the student&rsquo;s <strong>Sender Account Name</strong> and{' '}
+                  <strong>Narration</strong> below against your Union Bank alert.
+                </div>
+              </div>
+              <div className="rounded-xl bg-white/10 p-3">
+                <div className="font-bold text-[#FDE047]">Step 2: Click &ldquo;Approve &amp; Unlock&rdquo;</div>
+                <div className="mt-0.5 text-slate-200">
+                  Press the green button on the student&rsquo;s payment card below (or use Quick
+                  Manual Unlock if they sent proof only on WhatsApp).
+                </div>
+              </div>
+              <div className="rounded-xl bg-white/10 p-3">
+                <div className="font-bold text-[#FDE047]">Step 3: Instant UTME Season Access</div>
+                <div className="mt-0.5 text-slate-200">
+                  Every selected subject&rsquo;s topics and AI Possible Questions open immediately on
+                  their account for one UTME Season (12 months, non-renewing).
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Clickable Payment Status Summary Cards */}
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+            {[
+              { id: 'all', label: 'All Records', count: payments.length, tone: 'border-[#CBD5E1] bg-white text-[#0B1F3A]' },
+              {
+                id: 'pending',
+                label: 'Awaiting Verification',
+                count: pendingPayments.length,
+                tone: 'border-amber-300 bg-amber-50 text-amber-900',
+              },
+              {
+                id: 'approved',
+                label: 'Approved (Unlocked)',
+                count: approvedPayments.length,
+                tone: 'border-emerald-200 bg-emerald-50 text-emerald-900',
+              },
+              {
+                id: 'unpaid',
+                label: 'Started / Not Paid',
+                count: unpaidPayments.length,
+                tone: 'border-slate-200 bg-slate-50 text-slate-800',
+              },
+              {
+                id: 'closed',
+                label: 'Rejected / Expired',
+                count: closedPayments.length,
+                tone: 'border-red-200 bg-red-50 text-red-800',
+              },
+            ].map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setPayFilter(item.id as PaymentFilter)}
+                className={`rounded-xl border p-3.5 text-left transition ${item.tone} ${
+                  payFilter === item.id ? 'ring-2 ring-[#0B1F3A]' : 'hover:opacity-90'
+                }`}
+              >
+                <div className="text-[11px] font-bold uppercase">{item.label}</div>
+                <div className="mt-1 font-display text-2xl font-extrabold tabular-nums">
+                  {item.count}
+                </div>
+              </button>
+            ))}
+          </div>
+
+          {/* Search Bar */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="relative flex-1 max-w-md">
+              <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[#64748B]" />
+              <input
+                type="text"
+                value={paySearch}
+                onChange={(e) => setPaySearch(e.target.value)}
+                placeholder="Search by student name, email, code, sender name, ref, or subject..."
+                className="w-full rounded-lg border border-[#CBD5E1] bg-white pl-9 pr-3 py-2 text-xs text-[#0B1F3A]"
+              />
+            </div>
+            <div className="text-xs font-semibold text-[#64748B]">
+              Showing {filteredPayments.length} of {payments.length} payment records
+            </div>
+          </div>
+
+          {/* Payment Cards */}
+          {filteredPayments.length === 0 ? (
+            <div className="rounded-2xl border border-[#CBD5E1] bg-white p-10 text-center text-sm text-[#64748B]">
+              {payments.length === 0
+                ? 'No student payment records yet. When students click Unlock on a subject, their details and transfer proof will appear here.'
+                : 'No payment records match this filter/search.'}
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {filteredPayments.map((p) => {
+                const pIds = getPaymentSubjectIds(p);
+                const subjLabel = getPaymentSubjectsLabel(p);
+                const subjShortAction = pIds.length > 1 ? `${pIds.length} Subjects` : subjLabel;
+                const ent = getStudentEntitlement(p.studentId, pIds[0]);
+                const isOpen = pIds.every((id) => isEntitlementActive(getStudentEntitlement(p.studentId, id), nowMs));
+                const waUrl = buildStudentWhatsAppUrl(p);
+                const statusBadge =
+                  p.status === 'approved'
+                    ? isOpen
+                      ? { label: 'Approved · Access Open', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' }
+                      : { label: 'Approved · Needs Re-sync', cls: 'bg-amber-100 text-amber-900 border-amber-300' }
+                    : p.status === 'proof_submitted' || p.status === 'under_review'
+                    ? { label: 'Awaiting Verification', cls: 'bg-amber-100 text-amber-900 border-amber-300' }
+                    : p.status === 'awaiting_payment'
+                    ? { label: 'Started (Not Paid Yet)', cls: 'bg-slate-100 text-slate-700 border-slate-200' }
+                    : p.status === 'rejected'
+                    ? { label: 'Rejected', cls: 'bg-red-100 text-red-800 border-red-200' }
+                    : { label: 'Expired', cls: 'bg-slate-200 text-slate-700 border-slate-300' };
+
+                return (
+                  <div
+                    key={p.id}
+                    className={`rounded-2xl border bg-white p-4 sm:p-5 space-y-3 ${
+                      p.status === 'proof_submitted' || p.status === 'under_review'
+                        ? 'border-amber-300 ring-1 ring-amber-200'
+                        : 'border-[#CBD5E1]'
+                    }`}
+                  >
+                    <div className="flex flex-col md:flex-row md:items-start justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-display text-base font-bold text-[#0B1F3A]">
+                            {p.studentName}
+                          </span>
+                          <span className="rounded bg-[#EEF2F7] px-2 py-0.5 font-mono text-[11px] font-bold text-[#0B1F3A]">
+                            {p.studentCode || 'NO CODE'}
+                          </span>
+                          <span className={`rounded border px-2 py-0.5 text-[11px] font-bold ${statusBadge.cls}`}>
+                            {statusBadge.label}
+                          </span>
+                          {pIds.length > 1 && (
+                            <span className="rounded bg-[#FEF9C3] px-2 py-0.5 text-[11px] font-bold text-[#0B1F3A]">
+                              {pIds.length}-Subject Bundle
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#475569]">
+                          <span>{p.studentEmail}</span>
+                          {p.studentWhatsapp && (
+                            <span className="font-mono">WhatsApp: {p.studentWhatsapp}</span>
+                          )}
+                          <span>
+                            {p.submittedAt ? 'Submitted' : 'Started'}:{' '}
+                            {new Date(p.submittedAt || p.createdAt).toLocaleString()}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-3 md:text-right shrink-0">
+                        <div>
+                          <div className="text-xs font-bold uppercase text-[#64748B]">
+                            {pIds.length > 1 ? 'Subjects to Unlock' : 'Subject to Unlock'}
+                          </div>
+                          <div className="font-display text-sm sm:text-base font-extrabold text-[#0B1F3A]">
+                            {subjLabel} · <span className="font-mono">{formatNaira(p.amount)}</span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Verification Details Grid */}
+                    <div className="grid gap-2.5 sm:grid-cols-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs">
+                      <div>
+                        <div className="text-[10px] font-bold uppercase text-[#64748B]">
+                          Sender Bank Account Name
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-1.5 font-bold text-[#0B1F3A]">
+                          <span className="truncate">{p.senderAccountName || 'Not submitted yet'}</span>
+                          {p.senderAccountName && (
+                            <button
+                              type="button"
+                              onClick={() => copyText(p.senderAccountName, `${p.id}-sender`)}
+                              className="shrink-0 text-[#475569] hover:text-[#0B1F3A]"
+                              title="Copy sender name"
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {copiedKey === `${p.id}-sender` && (
+                            <span className="text-[10px] text-emerald-700">Copied</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="text-[10px] font-bold uppercase text-[#64748B]">
+                          Payment Narration / Ref
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-1.5 font-mono font-semibold text-[#0B1F3A]">
+                          <span className="truncate">{p.narration || '—'}</span>
+                          {p.narration && (
+                            <button
+                              type="button"
+                              onClick={() => copyText(p.narration, `${p.id}-ref`)}
+                              className="shrink-0 text-[#475569] hover:text-[#0B1F3A]"
+                              title="Copy narration"
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {copiedKey === `${p.id}-ref` && (
+                            <span className="text-[10px] font-sans text-emerald-700">Copied</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="text-[10px] font-bold uppercase text-[#64748B]">
+                          Transaction ID &amp; Receipt
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-[#0B1F3A]">
+                            {p.transactionRef || 'No Ref ID'}
+                          </span>
+                          {p.proofUrl ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openFullReceipt(p)}
+                                className="group relative h-10 w-10 shrink-0 overflow-hidden rounded-md border border-[#CBD5E1] bg-white hover:border-[#0B1F3A]"
+                                title="Click to open clear full-size receipt"
+                              >
+                                <img
+                                  src={p.proofUrl}
+                                  alt={`Receipt from ${p.studentName}`}
+                                  className="h-full w-full object-cover transition group-hover:scale-105"
+                                />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openFullReceipt(p)}
+                                className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
+                              >
+                                <Maximize2 className="h-3 w-3" /> Clear View
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setProofModal(p)}
+                                className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
+                              >
+                                <Eye className="h-3 w-3" /> Details
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleSaveReceipt(p)}
+                                className="inline-flex items-center gap-1 rounded border border-emerald-300 bg-emerald-50 px-2 py-1 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100"
+                              >
+                                <Download className="h-3 w-3" /> Save
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-[#94A3B8]">No screenshot</span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {p.rejectionReason && p.status === 'rejected' && (
+                      <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                        <strong>Rejection note:</strong> {p.rejectionReason}
+                      </div>
+                    )}
+                    {(p.studentId === 'guest' || p.studentId.startsWith('local-')) && (
+                      <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+                        <strong>Note:</strong> This payment was created before the student signed
+                        in with Google. If it matches their Google email, Re-sync automatically
+                        unlocks their Google account too — or click <strong>All 5</strong> beside
+                        their name in Students.
+                      </div>
+                    )}
+
+                    {/* Action Row */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        {isOpen && ent && (
+                          <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1 font-semibold text-emerald-800">
+                            <LockOpen className="h-3.5 w-3.5" />
+                            Unlocked until {new Date(ent.expiresAt).toLocaleDateString()}
+                          </span>
+                        )}
+                        {p.reviewedBy && (
+                          <span className="text-[11px] text-[#64748B]">
+                            Reviewed by {p.reviewedBy}
+                            {p.reviewedAt ? ` · ${new Date(p.reviewedAt).toLocaleString()}` : ''}
+                          </span>
+                        )}
+                        {waUrl && (
+                          <a
+                            href={waUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 font-bold text-emerald-800 hover:bg-emerald-100"
+                          >
+                            <MessageCircle className="h-3.5 w-3.5" /> WhatsApp Student
+                          </a>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {p.status === 'approved' && isOpen ? (
+                          <button
+                            type="button"
+                            disabled={approvingPaymentId === p.id}
+                            onClick={() => void triggerApprovePayment(p)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-bold text-emerald-700 hover:bg-emerald-50 disabled:opacity-60"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />{' '}
+                            {approvingPaymentId === p.id
+                              ? 'Unlocking...'
+                              : `Re-sync / Renew ${subjShortAction}`}
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              disabled={approvingPaymentId === p.id}
+                              onClick={() => void triggerApprovePayment(p)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-60"
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5" />{' '}
+                              {approvingPaymentId === p.id
+                                ? 'Unlocking...'
+                                : `Approve & Unlock ${subjShortAction}`}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRejectTarget(p);
+                                setRejectReason('');
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-3 py-2 text-xs font-bold text-white hover:bg-red-700"
+                            >
+                              <XCircle className="h-3.5 w-3.5" /> Reject
+                            </button>
+                          </>
+                        )}
+                        {onDeletePayment && (
+                          <button
+                            type="button"
+                            disabled={deletingPaymentId === p.id}
+                            onClick={() => setDeleteTarget(p)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:border-red-300 hover:bg-red-50 hover:text-red-700 disabled:opacity-60"
+                            title="Delete this payment record"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Delete
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Direct Manual Unlock Card (for WhatsApp / direct transfers) */}
+          <div className="rounded-2xl border border-[#CBD5E1] bg-white p-5 space-y-3">
+            <div>
+              <h3 className="inline-flex items-center gap-2 font-display text-base font-bold text-[#0B1F3A]">
+                <LockOpen className="h-4 w-4 text-emerald-700" />
+                Manual Unlock (If Student Sent Proof on WhatsApp)
+              </h3>
+              <p className="mt-0.5 text-xs text-[#475569]">
+                Pick a registered student and the subject they paid for to unlock it immediately
+                for 1 UTME Season (non-renewing).
+              </p>
+            </div>
+            <div className="grid gap-3 md:grid-cols-4">
+              <select
+                value={manualStudentId}
+                onChange={(e) => setManualStudentId(e.target.value)}
+                className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-medium text-[#0B1F3A]"
+              >
+                <option value="">Select student...</option>
+                {students.map((st) => (
+                  <option key={st.uid} value={st.uid}>
+                    {st.fullName} ({st.email})
+                  </option>
+                ))}
+              </select>
+              <select
+                value={manualSubjectId}
+                onChange={(e) => setManualSubjectId(e.target.value as SubjectId)}
+                className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-medium text-[#0B1F3A]"
+              >
+                {subjects.map((sub) => (
+                  <option key={sub.id} value={sub.id}>
+                    {sub.name} ({formatAccessLabel(sub.accessDays)})
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                value={manualNote}
+                onChange={(e) => setManualNote(e.target.value)}
+                placeholder="Optional note / transfer ref"
+                className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs text-[#0B1F3A]"
+              />
+              <button
+                type="button"
+                disabled={!manualStudentId}
+                onClick={handleManualUnlockSubmit}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0B1F3A] px-4 py-2 text-xs font-bold text-[#FDE047] disabled:opacity-40"
+              >
+                <LockOpen className="h-3.5 w-3.5" /> Unlock {getSubjectName(manualSubjectId)}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TOPICS */}
+      {tab === 'topics' && (
+        <div className="mt-6 space-y-6">
+          <div className="rounded-2xl border border-[#CBD5E1] bg-white p-5">
+            <h2 className="font-display text-lg font-bold text-[#0B1F3A]">Add Syllabus Topic</h2>
+            <div className="mt-3 grid gap-3 sm:grid-cols-4">
+              <select
+                value={topicSubj}
+                onChange={(e) => setTopicSubj(e.target.value as SubjectId)}
+                className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm"
+              >
+                {subjects.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+              <input
+                placeholder="Topic name"
+                value={topicName}
+                onChange={(e) => setTopicName(e.target.value)}
+                className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm"
+              />
+              <input
+                placeholder="Description"
+                value={topicDesc}
+                onChange={(e) => setTopicDesc(e.target.value)}
+                className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm"
+              />
+              <input
+                placeholder="Subtopics (comma separated)"
+                value={topicSubtopics}
+                onChange={(e) => setTopicSubtopics(e.target.value)}
+                className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (!topicName.trim()) return;
+                onUpsertTopic({
+                  id: `${topicSubj}-${topicName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+                  subjectId: topicSubj,
+                  name: topicName.trim(),
+                  description: topicDesc.trim() || 'Official UTME syllabus topic.',
+                  subtopics: topicSubtopics
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                  order: topics.filter((t) => t.subjectId === topicSubj).length + 1,
+                  isFree: false,
+                });
+                setTopicName('');
+                setTopicDesc('');
+                setTopicSubtopics('');
+              }}
+              className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-4 py-2 text-xs font-bold text-[#FDE047]"
+            >
+              <Plus className="h-3.5 w-3.5" /> Add Topic
+            </button>
+          </div>
+
+          <div className="rounded-2xl border border-[#CBD5E1] bg-white overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="bg-[#F6F8FB] text-xs uppercase text-[#475569]">
+                <tr>
+                  <th className="px-4 py-2.5">Subject</th>
+                  <th className="px-4 py-2.5">Topic</th>
+                  <th className="px-4 py-2.5">Subtopics</th>
+                  <th className="px-4 py-2.5">Free Starter Toggle</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0]">
+                {topics.map((t) => (
+                  <tr key={t.id}>
+                    <td className="px-4 py-2.5 capitalize text-xs font-semibold text-[#64748B]">
+                      {t.subjectId}
+                    </td>
+                    <td className="px-4 py-2.5 font-semibold text-[#0B1F3A]">{t.name}</td>
+                    <td className="px-4 py-2.5 text-xs text-[#475569]">{t.subtopics.length}</td>
+                    <td className="px-4 py-2.5">
+                      <button
+                        type="button"
+                        onClick={() => onUpsertTopic({ ...t, isFree: !t.isFree })}
+                        className={`rounded px-2.5 py-1 text-xs font-bold border ${
+                          t.isFree
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                            : 'bg-slate-50 border-slate-200 text-slate-600'
+                        }`}
+                      >
+                        {t.isFree ? 'Free Starter' : 'Paid'}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* QUESTIONS */}
+      {tab === 'questions' && (
+        <div className="mt-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap gap-2">
+              <select
+                value={qFilterSubj}
+                onChange={(e) => {
+                  setQFilterSubj(e.target.value as SubjectId | 'all');
+                  setQFilterTopic('all');
+                  setSelectedQIds([]);
+                  setConfirmDeleteBatch(null);
+                  setConfirmDeleteDrafts(false);
+                  setConfirmApproveDrafts(false);
+                }}
+                className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-semibold"
+              >
+                <option value="all">All Subjects</option>
+                {subjects.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={qFilterTopic}
+                onChange={(e) => {
+                  setQFilterTopic(e.target.value);
+                  setSelectedQIds([]);
+                  setConfirmDeleteBatch(null);
+                  setConfirmDeleteDrafts(false);
+                  setConfirmApproveDrafts(false);
+                }}
+                className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-semibold max-w-[240px]"
+              >
+                <option value="all">All Topics</option>
+                {topics
+                  .filter((t) => qFilterSubj === 'all' || t.subjectId === qFilterSubj)
+                  .sort((a, b) => a.order - b.order)
+                  .map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {qFilterSubj === 'all' ? `${getSubjectName(t.subjectId)} · ` : ''}
+                      {t.order}. {t.name}
+                    </option>
+                  ))}
+              </select>
+              <select
+                value={qFilterStatus}
+                onChange={(e) => {
+                  setQFilterStatus(e.target.value as QuestionStatus | 'all');
+                  setSelectedQIds([]);
+                  setConfirmDeleteBatch(null);
+                  setConfirmDeleteDrafts(false);
+                  setConfirmApproveDrafts(false);
+                }}
+                className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-semibold"
+              >
+                <option value="all">All Statuses</option>
+                <option value="draft">Draft (Awaiting Review)</option>
+                <option value="approved">Approved</option>
+                <option value="rejected">Rejected</option>
+              </select>
+              <select
+                value={qFilterDate}
+                onChange={(e) => {
+                  setQFilterDate(e.target.value as UploadDateBucket | 'all');
+                  setSelectedQIds([]);
+                  setConfirmDeleteBatch(null);
+                  setConfirmDeleteDrafts(false);
+                  setConfirmApproveDrafts(false);
+                }}
+                className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-semibold"
+                aria-label="Filter by upload date"
+              >
+                <option value="all">All Upload Dates</option>
+                <option value="today">Uploaded Today</option>
+                <option value="yesterday">Uploaded Yesterday</option>
+                <option value="week">Last 7 Days</option>
+                <option value="earlier">Earlier</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => {
+                  setQFilterDiagram((v) => (v === 'missing' ? 'all' : 'missing'));
+                  setSelectedQIds([]);
+                  setConfirmDeleteBatch(null);
+                }}
+                className={`inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-bold transition ${
+                  qFilterDiagram === 'missing'
+                    ? 'border-emerald-700 bg-emerald-600 text-white shadow-sm'
+                    : 'border-emerald-400 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                }`}
+              >
+                <span
+                  className={`h-2.5 w-2.5 rounded-full ${
+                    qFilterDiagram === 'missing' ? 'bg-[#FDE047]' : 'bg-emerald-500 animate-pulse'
+                  }`}
+                />
+                Diagram Required · Not Added ({missingDiagramInScopeCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setQFilterDiagram((v) => (v === 'added' ? 'all' : 'added'));
+                  setSelectedQIds([]);
+                  setConfirmDeleteBatch(null);
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-bold transition ${
+                  qFilterDiagram === 'added'
+                    ? 'border-teal-700 bg-teal-600 text-white shadow-sm'
+                    : 'border-teal-300 bg-teal-50 text-teal-900 hover:bg-teal-100'
+                }`}
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                Diagram Added ({diagramAddedInScopeCount})
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={scanningDiagramsBusy}
+                onClick={() => void handleScanMissingDiagrams()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500 bg-white px-3 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-50 disabled:opacity-60"
+              >
+                <Wand2 className={`h-3.5 w-3.5 ${scanningDiagramsBusy ? 'animate-pulse' : ''}`} />
+                {scanningDiagramsBusy
+                  ? `Scanning… ${scanningDiagramsProgress}`
+                  : 'AI Scan Missing Diagrams'}
+              </button>
+              {filteredQuestions.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const subjLabel =
+                      qFilterSubj === 'all' ? 'All Subjects' : getSubjectName(qFilterSubj);
+                    const statusLabel =
+                      qFilterStatus === 'all' ? 'All Statuses' : qFilterStatus;
+                    downloadQuestionsPdf({
+                      title: `${subjLabel} — Question Bank`,
+                      subtitle: `${filteredQuestions.length} question(s) · Filter: ${statusLabel} · Exported ${new Date().toLocaleDateString()}`,
+                      questions: filteredQuestions,
+                      topics,
+                      filenameSlug: `${qFilterSubj}_${qFilterStatus}_questions`,
+                    });
+                    setQActionMsg(`Downloaded ${filteredQuestions.length} question(s) as PDF.`);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-bold text-[#0B1F3A] hover:bg-[#F6F8FB]"
+                >
+                  <FileText className="h-3.5 w-3.5" /> Download PDF
+                </button>
+              )}
+              {filteredMissingExpQs.length > 0 && (
+                <button
+                  type="button"
+                  disabled={generatingExpBusy}
+                  onClick={() => void handleGenerateExplanationsForList(filteredMissingExpQs)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-2 text-xs font-bold text-indigo-800 hover:bg-indigo-100 disabled:opacity-60"
+                >
+                  <Sparkles className={`h-3.5 w-3.5 ${generatingExpBusy ? 'animate-pulse' : ''}`} />
+                  {generatingExpBusy
+                    ? `Writing reasons… ${generatingExpProgress}`
+                    : `Add ${filteredMissingExpQs.length} Short Explanation${filteredMissingExpQs.length === 1 ? '' : 's'}`}
+                </button>
+              )}
+              {filteredDraftIds.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmDeleteBatch(null);
+                      setConfirmDeleteDrafts(false);
+                      setConfirmApproveDrafts(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400 bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-700"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" /> Approve {filteredDraftIds.length} Draft
+                    {filteredDraftIds.length === 1 ? '' : 's'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmDeleteBatch(null);
+                      setConfirmApproveDrafts(false);
+                      setConfirmDeleteDrafts(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-100"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" /> Delete {filteredDraftIds.length} Draft
+                    {filteredDraftIds.length === 1 ? '' : 's'}
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => setQFormOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-4 py-2 text-xs font-bold text-[#FDE047]"
+              >
+                <Plus className="h-3.5 w-3.5" /> Add Individual Question
+              </button>
+            </div>
+          </div>
+
+          {/* Selection & Delete Bar (works even AFTER questions are Approved!) */}
+          {filteredQuestions.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-3.5 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (selectedVisibleIds.length === filteredQuestions.length) {
+                      setSelectedQIds([]);
+                    } else {
+                      setSelectedQIds(filteredQuestions.map((q) => q.id));
+                    }
+                    setConfirmDeleteBatch(null);
+                  }}
+                  className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1 font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
+                >
+                  {selectedVisibleIds.length === filteredQuestions.length
+                    ? 'Clear Selection'
+                    : `Select All Shown (${filteredQuestions.length})`}
+                </button>
+                {selectedVisibleIds.length > 0 && (
+                  <span className="font-semibold text-[#334155]">
+                    {selectedVisibleIds.length} selected
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedVisibleIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmDeleteDrafts(false);
+                      setConfirmApproveDrafts(false);
+                      setConfirmDeleteBatch('selected');
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md bg-red-600 px-3 py-1 font-bold text-white hover:bg-red-700"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" /> Delete Selected ({selectedVisibleIds.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmDeleteDrafts(false);
+                    setConfirmApproveDrafts(false);
+                    setConfirmDeleteBatch('shown');
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-red-300 bg-red-50 px-3 py-1 font-bold text-red-700 hover:bg-red-100"
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> Delete All Shown ({filteredQuestions.length})
+                </button>
+              </div>
+            </div>
+          )}
+
+          {confirmDeleteBatch && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-950">
+              <span>
+                Permanently delete{' '}
+                <strong>
+                  {confirmDeleteBatch === 'selected'
+                    ? selectedVisibleIds.length
+                    : filteredQuestions.length}
+                </strong>{' '}
+                question
+                {(confirmDeleteBatch === 'selected'
+                  ? selectedVisibleIds.length
+                  : filteredQuestions.length) === 1
+                  ? ''
+                  : 's'}{' '}
+                (including any <strong>approved</strong> questions shown) from both this app and the
+                online database? This cannot be undone.
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteBatch(null)}
+                  className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-1.5 font-bold text-[#0B1F3A]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ids =
+                      confirmDeleteBatch === 'selected'
+                        ? [...selectedVisibleIds]
+                        : filteredQuestions.map((q) => q.id);
+                    if (ids.length === 0) return;
+                    if (onDeleteQuestionsBatch) {
+                      onDeleteQuestionsBatch(ids);
+                    } else {
+                      ids.forEach((id) => onDeleteQuestion(id));
+                    }
+                    setSelectedQIds([]);
+                    setConfirmDeleteBatch(null);
+                    setQActionMsg(
+                      `Deleted ${ids.length} question${ids.length === 1 ? '' : 's'} from the system and online database. You can upload fresh questions anytime.`
+                    );
+                  }}
+                  className="rounded-lg bg-red-600 px-3 py-1.5 font-bold text-white hover:bg-red-700"
+                >
+                  Yes, Delete Permanently
+                </button>
+              </div>
+            </div>
+          )}
+
+          {confirmApproveDrafts && filteredDraftIds.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-3 text-xs text-emerald-950">
+              <span>
+                Approve all <strong>{filteredDraftIds.length}</strong> draft question
+                {filteredDraftIds.length === 1 ? '' : 's'} matching your current filter so they
+                appear immediately for students in CBT &amp; Past Questions?
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setConfirmApproveDrafts(false)}
+                  className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-1.5 font-bold text-[#0B1F3A]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ids = [...filteredDraftIds];
+                    if (onApproveQuestionsBatch) {
+                      onApproveQuestionsBatch(ids);
+                    } else {
+                      const idSet = new Set(ids);
+                      questions
+                        .filter((q) => idSet.has(q.id))
+                        .forEach((q) => onUpsertQuestion({ ...q, status: 'approved' }));
+                    }
+                    setConfirmApproveDrafts(false);
+                    setQActionMsg(
+                      `Approved ${ids.length} draft question(s). They are now live for students!`
+                    );
+                  }}
+                  className="rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700"
+                >
+                  Yes, Approve All {filteredDraftIds.length}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {confirmDeleteDrafts && filteredDraftIds.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-900">
+              <span>
+                Permanently delete <strong>{filteredDraftIds.length}</strong> draft question
+                {filteredDraftIds.length === 1 ? '' : 's'} matching your current filter from the
+                system and online database? This cannot be undone.
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteDrafts(false)}
+                  className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-1.5 font-bold text-[#0B1F3A]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ids = [...filteredDraftIds];
+                    if (onDeleteQuestionsBatch) {
+                      onDeleteQuestionsBatch(ids);
+                    } else {
+                      ids.forEach((id) => onDeleteQuestion(id));
+                    }
+                    setConfirmDeleteDrafts(false);
+                    setQActionMsg(`Permanently deleted ${ids.length} draft question(s).`);
+                  }}
+                  className="rounded-lg bg-red-600 px-3 py-1.5 font-bold text-white hover:bg-red-700"
+                >
+                  Yes, Delete Permanently
+                </button>
+              </div>
+            </div>
+          )}
+
+          {qActionMsg && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-800">
+              {qActionMsg}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#475569]">
+            <span>
+              Showing{' '}
+              <strong>
+                {qShowAll ? filteredQuestions.length : Math.min(40, filteredQuestions.length)}
+              </strong>{' '}
+              of <strong>{filteredQuestions.length}</strong> question
+              {filteredQuestions.length === 1 ? '' : 's'}
+            </span>
+            {filteredQuestions.length > 40 && (
+              <button
+                type="button"
+                onClick={() => setQShowAll((v) => !v)}
+                className="font-bold text-[#0B1F3A] underline"
+              >
+                {qShowAll ? 'Show first 40 only' : `Show all ${filteredQuestions.length}`}
+              </button>
+            )}
+          </div>
+
+          {qFormOpen && (
+            <div className="rounded-2xl border border-[#CBD5E1] bg-white p-5 space-y-3">
+              <div className="grid gap-3 sm:grid-cols-4">
+                <select
+                  value={qForm.subjectId}
+                  onChange={(e) => {
+                    const sid = e.target.value as SubjectId;
+                    const firstTopic = topics.find((t) => t.subjectId === sid);
+                    setQForm((f) => ({ ...f, subjectId: sid, topicId: firstTopic?.id || '' }));
+                  }}
+                  className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs"
+                >
+                  {subjects.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={qForm.topicId}
+                  onChange={(e) => setQForm((f) => ({ ...f, topicId: e.target.value }))}
+                  className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs"
+                >
+                  {topics
+                    .filter((t) => t.subjectId === qForm.subjectId)
+                    .map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                </select>
+                <select
+                  value={qForm.sourceType}
+                  onChange={(e) => setQForm((f) => ({ ...f, sourceType: e.target.value as SourceType }))}
+                  className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs"
+                >
+                  <option value="past_verified">Verified Past Question</option>
+                  <option value="demo_sample">Sample Demo Question</option>
+                  <option value="ai_possible">AI Possible Practice</option>
+                </select>
+                <input
+                  placeholder="Exam Year (optional)"
+                  value={qForm.examYear}
+                  onChange={(e) => setQForm((f) => ({ ...f, examYear: e.target.value }))}
+                  className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs"
+                />
+              </div>
+              <textarea
+                rows={2}
+                placeholder="Question text (supports LaTeX like $x^2 + 1$)"
+                value={qForm.text}
+                onChange={(e) => setQForm((f) => ({ ...f, text: e.target.value }))}
+                className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm"
+              />
+              <div className="grid gap-2 sm:grid-cols-4">
+                {(['A', 'B', 'C', 'D'] as OptionKey[]).map((k) => (
+                  <input
+                    key={k}
+                    placeholder={`Option ${k}`}
+                    value={qForm[`opt${k}` as 'optA' | 'optB' | 'optC' | 'optD']}
+                    onChange={(e) =>
+                      setQForm((f) => ({ ...f, [`opt${k}`]: e.target.value }))
+                    }
+                    className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs"
+                  />
+                ))}
+              </div>
+              <div className="grid gap-2 sm:grid-cols-4">
+                <select
+                  value={qForm.correctAnswer}
+                  onChange={(e) => setQForm((f) => ({ ...f, correctAnswer: e.target.value as OptionKey }))}
+                  className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs"
+                >
+                  {['A', 'B', 'C', 'D'].map((k) => (
+                    <option key={k} value={k}>
+                      Correct Answer: {k}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={qForm.status}
+                  onChange={(e) => setQForm((f) => ({ ...f, status: e.target.value as QuestionStatus }))}
+                  className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs font-semibold"
+                >
+                  <option value="approved">Save as Approved (Live)</option>
+                  <option value="draft">Save as Draft (Review)</option>
+                </select>
+                <input
+                  placeholder="Source Reference"
+                  value={qForm.sourceReference}
+                  onChange={(e) => setQForm((f) => ({ ...f, sourceReference: e.target.value }))}
+                  className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs"
+                />
+                <label className="inline-flex items-center gap-2 text-xs font-semibold px-2">
+                  <input
+                    type="checkbox"
+                    checked={qForm.isFree}
+                    onChange={(e) => setQForm((f) => ({ ...f, isFree: e.target.checked }))}
+                  />
+                  Mark as Free Question
+                </label>
+              </div>
+              <textarea
+                rows={2}
+                placeholder="Step-by-step explanation"
+                value={qForm.explanation}
+                onChange={(e) => setQForm((f) => ({ ...f, explanation: e.target.value }))}
+                className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs"
+              />
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]">
+                  <ImageIcon className="h-3.5 w-3.5 text-[#D4A017]" />
+                  {qForm.imageUrl ? 'Replace Diagram / Image' : 'Attach Diagram / Image (Optional)'}
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/jpg,image/webp,image/gif"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!f) return;
+                      try {
+                        const dataUrl = await compressQuestionImage(f);
+                        setQForm((prev) => ({ ...prev, imageUrl: dataUrl }));
+                        setQActionMsg('Image attached to form — click Save Question to store it.');
+                      } catch (err) {
+                        setQActionMsg(
+                          err instanceof Error ? err.message : 'Could not load that image.'
+                        );
+                      }
+                    }}
+                  />
+                </label>
+                {qForm.imageUrl && (
+                  <div className="flex items-center gap-2">
+                    <img
+                      src={qForm.imageUrl}
+                      alt="Preview"
+                      className="h-12 w-12 rounded border border-[#CBD5E1] bg-white object-contain"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setQForm((prev) => ({ ...prev, imageUrl: '' }))}
+                      className="text-xs font-bold text-red-600 hover:underline"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!qForm.text.trim() || !qForm.explanation.trim()) return;
+                  onUpsertQuestion({
+                    id: `q-${Date.now()}`,
+                    subjectId: qForm.subjectId,
+                    topicId: qForm.topicId,
+                    subtopic: qForm.subtopic || 'General',
+                    text: qForm.text.trim(),
+                    options: { A: qForm.optA, B: qForm.optB, C: qForm.optC, D: qForm.optD },
+                    correctAnswer: qForm.correctAnswer,
+                    explanation: qForm.explanation.trim(),
+                    examYear: /^\d{4}$/.test(qForm.examYear) ? Number(qForm.examYear) : null,
+                    sourceType: qForm.sourceType,
+                    sourceReference: qForm.sourceReference.trim(),
+                    difficulty: qForm.difficulty,
+                    ...(qForm.imageUrl
+                      ? { imageUrl: qForm.imageUrl, diagramAddedAt: Date.now(), diagramRequired: false }
+                      : {}),
+                    status: qForm.status,
+                    isFree: qForm.isFree,
+                    createdAt: Date.now(),
+                  });
+                  setQForm((prev) => ({
+                    ...prev,
+                    text: '',
+                    optA: '',
+                    optB: '',
+                    optC: '',
+                    optD: '',
+                    explanation: '',
+                    sourceReference: '',
+                    imageUrl: '',
+                  }));
+                  setQFormOpen(false);
+                }}
+                className="rounded-lg bg-[#0B1F3A] px-4 py-2 text-xs font-bold text-[#FDE047]"
+              >
+                Save Question
+              </button>
+            </div>
+          )}
+
+          <div className="space-y-2.5">
+            {(qShowAll ? filteredQuestions : filteredQuestions.slice(0, 40)).map((q, idx) => {
+              const topicLabel = topics.find((t) => t.id === q.topicId)?.name || q.topicId;
+              const uploadInfo = formatUploadDateInfo(q.createdAt, nowForDates);
+              const needsDiagram = isDiagramMissing(q);
+              const missingReason = needsDiagram ? getDiagramMissingReason(q) : '';
+              const isSelected = selectedQIds.includes(q.id);
+              return (
+                <div
+                  key={q.id}
+                  className={`flex flex-col sm:flex-row sm:items-start justify-between gap-3 rounded-xl border p-4 transition ${
+                    isSelected
+                      ? 'border-red-400 bg-red-50/40'
+                      : needsDiagram
+                      ? 'border-emerald-400 bg-emerald-50/35'
+                      : 'border-[#CBD5E1] bg-white'
+                  }`}
+                >
+                  <div className="flex items-start gap-3 min-w-0 flex-1">
+                    <input
+                      type="checkbox"
+                      aria-label={`Select question ${idx + 1}`}
+                      checked={isSelected}
+                      onChange={() => toggleSelectQ(q.id)}
+                      className="mt-1 h-4 w-4 shrink-0 accent-[#0B1F3A] cursor-pointer"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+                        <span className="rounded bg-[#0B1F3A] px-2 py-0.5 font-mono text-[#FDE047]">
+                          #{idx + 1}
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 rounded px-2 py-0.5 ${
+                            uploadInfo.bucket === 'today'
+                              ? 'bg-sky-100 text-sky-900 border border-sky-300'
+                              : uploadInfo.bucket === 'yesterday'
+                              ? 'bg-indigo-50 text-indigo-900 border border-indigo-200'
+                              : 'bg-slate-100 text-slate-700 border border-slate-200'
+                          }`}
+                        >
+                          <Calendar className="h-3 w-3" />
+                          {uploadInfo.label}
+                        </span>
+                        {q.examYear && (
+                          <span className="rounded border border-amber-300 bg-amber-100 px-2 py-0.5 font-mono text-amber-950">
+                            Year: {q.examYear}
+                          </span>
+                        )}
+                        {getPublicSourceReference(q.sourceReference) && (
+                          <span className="rounded border border-[#CBD5E1] bg-[#F8FAFC] px-2 py-0.5 font-mono text-[#334155]">
+                            {getPublicSourceReference(q.sourceReference)}
+                          </span>
+                        )}
+                        <span className="capitalize rounded bg-[#EEF2F7] px-2 py-0.5 text-[#0B1F3A]">
+                          {q.subjectId}
+                        </span>
+                        <span className="rounded bg-[#F1F5F9] px-2 py-0.5 text-[#334155]">
+                          {topicLabel}
+                        </span>
+                        <span className="rounded bg-sky-50 px-2 py-0.5 text-sky-800">{q.sourceType}</span>
+                        <span
+                          className={`rounded px-2 py-0.5 ${
+                            q.status === 'approved'
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : q.status === 'draft'
+                              ? 'bg-amber-50 text-amber-800'
+                              : 'bg-red-50 text-red-700'
+                          }`}
+                        >
+                          {q.status}
+                        </span>
+                        {q.imageUrl?.trim() && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteDiagramId(null);
+                              setDiagramModalQ(q);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-full border border-teal-400 bg-teal-50 px-2.5 py-0.5 text-[11px] font-bold text-teal-900 hover:bg-teal-100 transition"
+                            title="Click to preview, replace, or delete this diagram"
+                          >
+                            <CheckCircle2 className="h-3 w-3 text-teal-700" />
+                            {q.diagramAddedAt
+                              ? `Diagram Added · ${formatUploadDateInfo(q.diagramAddedAt, nowForDates).shortLabel} ${formatUploadDateInfo(q.diagramAddedAt, nowForDates).timeText}`
+                              : 'Diagram Attached'}
+                          </button>
+                        )}
+                        {needsDiagram && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteDiagramId(null);
+                              setDiagramModalQ(q);
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500 bg-emerald-100 px-2.5 py-0.5 text-[11px] font-extrabold text-emerald-950 hover:bg-emerald-200 transition"
+                            title="Click to inspect question, year, topic and upload missing diagram"
+                          >
+                            <span className="h-2 w-2 rounded-full bg-emerald-600 animate-pulse" />
+                            Diagram Required · Not Added
+                          </button>
+                        )}
+                      </div>
+                      {needsDiagram && missingReason && (
+                        <div className="mt-1 text-[11px] font-semibold text-emerald-800">
+                          {missingReason}{' '}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteDiagramId(null);
+                              setDiagramModalQ(q);
+                            }}
+                            className="underline font-bold text-emerald-950"
+                          >
+                            View &amp; Upload Diagram
+                          </button>
+                        </div>
+                      )}
+                      <div className="mt-1.5 text-sm font-medium text-[#0B1F3A]">
+                        <MathText text={q.text} />
+                      </div>
+                      {q.imageUrl && (
+                        <div className="mt-2 flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteDiagramId(null);
+                              setDiagramModalQ(q);
+                            }}
+                            className="group relative overflow-hidden rounded-lg border border-[#CBD5E1] bg-white p-1 hover:border-teal-500 transition"
+                            title="Click to view, replace, or delete diagram"
+                          >
+                            <img
+                              src={q.imageUrl}
+                              alt={`Diagram for question ${idx + 1}`}
+                              className="max-h-36 max-w-full object-contain"
+                            />
+                            <span className="mt-1 block text-center text-[10px] font-bold text-teal-800 group-hover:underline">
+                              Click to View / Change
+                            </span>
+                          </button>
+                          {confirmDeleteDiagramId === q.id ? (
+                            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-2.5 py-1.5">
+                              <span className="text-[10px] font-bold text-red-900">Delete diagram?</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const updated = { ...q };
+                                  delete updated.imageUrl;
+                                  delete updated.diagramAddedAt;
+                                  onUpsertQuestion(updated);
+                                  setConfirmDeleteDiagramId(null);
+                                  setQActionMsg('Diagram deleted. You can upload a replacement anytime.');
+                                }}
+                                className="rounded bg-red-600 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-red-700"
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteDiagramId(null)}
+                                className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-bold text-slate-700 hover:bg-slate-100"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex flex-col gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmDeleteDiagramId(null);
+                                  setDiagramModalQ(q);
+                                }}
+                                className="rounded border border-teal-300 bg-teal-50 px-2.5 py-1 text-[10px] font-bold text-teal-900 hover:bg-teal-100"
+                              >
+                                View / Change
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteDiagramId(q.id)}
+                                className="rounded border border-red-200 px-2.5 py-1 text-[10px] font-bold text-red-600 hover:bg-red-50"
+                              >
+                                Delete Diagram
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      <div className="mt-1.5 text-xs leading-relaxed text-[#475569]">
+                        <span className="font-bold text-[#0B1F3A]">Answer {q.correctAnswer}: </span>
+                        {isPlaceholderExplanation(q.explanation) ? (
+                          <span className="italic text-amber-700">
+                            No short explanation added yet.
+                          </span>
+                        ) : (
+                          <MathText text={q.explanation} />
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-[#CBD5E1] bg-[#F8FAFC] px-2.5 py-1.5 text-xs font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]">
+                      <ImageIcon className="h-3.5 w-3.5 text-[#D4A017]" />
+                      {q.imageUrl ? 'Change Img' : 'Add Image'}
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/jpg,image/webp,image/gif"
+                        className="hidden"
+                        onChange={async (e) => {
+                          const f = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!f) return;
+                          try {
+                            const dataUrl = await compressQuestionImage(f);
+                            onUpsertQuestion({
+                              ...q,
+                              imageUrl: dataUrl,
+                              diagramAddedAt: Date.now(),
+                              diagramRequired: false,
+                              diagramNote: undefined,
+                            });
+                            setQActionMsg(
+                              'Diagram added and saved! Check the "Diagram Added" filter anytime to see your latest diagrams.'
+                            );
+                          } catch (err) {
+                            setQActionMsg(
+                              err instanceof Error ? err.message : 'Could not attach image.'
+                            );
+                          }
+                        }}
+                      />
+                    </label>
+                    {isPlaceholderExplanation(q.explanation) && (
+                      <button
+                        type="button"
+                        disabled={singleExpBusyId === q.id || generatingExpBusy}
+                        onClick={() => void handleGenerateExplanationsForList([q], q.id)}
+                        className="inline-flex items-center gap-1 rounded border border-indigo-300 bg-indigo-50 px-2.5 py-1.5 text-xs font-bold text-indigo-800 hover:bg-indigo-100 disabled:opacity-60"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        {singleExpBusyId === q.id ? 'Writing…' : 'Add Reason'}
+                      </button>
+                    )}
+                    {q.status !== 'approved' && (
+                      <button
+                        type="button"
+                        onClick={() => onUpsertQuestion({ ...q, status: 'approved' })}
+                        className="rounded bg-emerald-600 px-2.5 py-1.5 text-xs font-bold text-white"
+                      >
+                        Approve
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDeleteQuestion(q.id);
+                        setSelectedQIds((prev) => prev.filter((id) => id !== q.id));
+                        setQActionMsg('Deleted 1 question from the system and online database.');
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-red-200 px-2.5 py-1.5 text-xs font-bold text-red-600 hover:bg-red-50"
+                      aria-label="Delete question"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" /> Delete
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+            {filteredQuestions.length === 0 && (
+              <div className="rounded-xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-8 text-center text-xs text-[#64748B]">
+                No questions match the selected filters.
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* BULK UPLOAD */}
+      {tab === 'bulk' && (
+        <div className="mt-6 space-y-5">
+          <div className="rounded-2xl border border-[#CBD5E1] bg-white p-6 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h2 className="inline-flex items-center gap-2 font-display text-xl font-bold text-[#0B1F3A]">
+                  <FileSpreadsheet className="h-5 w-5 text-[#15803D]" />
+                  Upload Questions (CSV / Excel XLSX)
+                </h2>
+                <p className="mt-1 text-xs text-[#475569]">
+                  Tick <strong>one topic or several topics</strong> (e.g., 3 Biology topics at once)
+                  and upload one file — every question is sorted automatically into its matching
+                  topic.
+                </p>
+              </div>
+              <div className="inline-flex flex-wrap rounded-lg border border-[#CBD5E1] bg-[#F6F8FB] p-1 text-xs font-bold shrink-0 gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBulkMode('topic');
+                    setBulkResult(null);
+                    setBulkMsg('');
+                    setBulkError('');
+                  }}
+                  className={`rounded-md px-3 py-1.5 transition ${
+                    bulkMode === 'topic' ? 'bg-[#0B1F3A] text-[#FDE047]' : 'text-[#475569]'
+                  }`}
+                >
+                  Select Topics
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBulkMode('ai-sort');
+                    setBulkResult(null);
+                    setBulkMsg('');
+                    setBulkError('');
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-md px-3 py-1.5 transition ${
+                    bulkMode === 'ai-sort'
+                      ? 'bg-[#0B1F3A] text-[#FDE047]'
+                      : 'text-[#475569]'
+                  }`}
+                >
+                  <Wand2 className="h-3.5 w-3.5" /> AI Auto-Sort Topics
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBulkMode('mixed');
+                    setBulkResult(null);
+                    setBulkMsg('');
+                    setBulkError('');
+                  }}
+                  className={`rounded-md px-3 py-1.5 transition ${
+                    bulkMode === 'mixed' ? 'bg-[#0B1F3A] text-[#FDE047]' : 'text-[#475569]'
+                  }`}
+                >
+                  Mixed Bulk File
+                </button>
+              </div>
+            </div>
+
+            {bulkMode === 'topic' ? (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 space-y-4">
+                <div className="text-xs font-bold text-emerald-950">
+                  Step 1: Choose Subject, Question Type &amp; Click Every Topic Included in Your File
+                </div>
+                <div className="grid gap-3 md:grid-cols-2">
+                  <div>
+                    <label className="block text-[11px] font-bold uppercase text-[#475569] mb-1">
+                      Subject
+                    </label>
+                    <select
+                      value={bulkSubj}
+                      onChange={(e) => {
+                        const sid = e.target.value as SubjectId;
+                        setBulkSubj(sid);
+                        const first = topics
+                          .filter((t) => t.subjectId === sid)
+                          .sort((a, b) => a.order - b.order)[0];
+                        setBulkTopicIds(first ? [first.id] : []);
+                        setBulkResult(null);
+                        setBulkMsg('');
+                      }}
+                      className="w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-bold text-[#0B1F3A]"
+                    >
+                      {subjects.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold uppercase text-[#475569] mb-1">
+                      Question Type
+                    </label>
+                    <select
+                      value={bulkSourceType}
+                      onChange={(e) => {
+                        setBulkSourceType(e.target.value as SourceType);
+                        setBulkResult(null);
+                        setBulkMsg('');
+                      }}
+                      className="w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-bold text-[#0B1F3A]"
+                    >
+                      <option value="past_verified">Verified JAMB Past Questions</option>
+                      <option value="ai_possible">AI Possible Questions</option>
+                      <option value="demo_sample">Sample Demo Questions</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Clickable multi-topic selector grid */}
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase text-[#475569]">
+                      Click Topics to Include ({selectedBulkTopics.length} of{' '}
+                      {bulkSubjectTopics.length} selected)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBulkTopicIds(bulkSubjectTopics.map((t) => t.id));
+                          setBulkResult(null);
+                          setBulkMsg('');
+                        }}
+                        className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
+                      >
+                        Select All
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBulkTopicIds([]);
+                          setBulkResult(null);
+                          setBulkMsg('');
+                        }}
+                        className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-bold text-[#475569] hover:bg-[#F1F5F9]"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 max-h-72 overflow-y-auto pr-1">
+                    {bulkSubjectTopics.map((t) => {
+                      const active = bulkTopicIds.includes(t.id);
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => toggleBulkTopic(t.id)}
+                          className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-left text-xs transition ${
+                            active
+                              ? 'border-[#0B1F3A] bg-[#0B1F3A] text-white shadow-sm'
+                              : 'border-[#CBD5E1] bg-white text-[#0B1F3A] hover:border-[#0B1F3A]/50 hover:bg-[#F8FAFC]'
+                          }`}
+                        >
+                          <span
+                            className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border text-[10px] font-bold ${
+                              active
+                                ? 'border-[#FDE047] bg-[#FDE047] text-[#0B1F3A]'
+                                : 'border-[#94A3B8] bg-white text-transparent'
+                            }`}
+                          >
+                            ✓
+                          </span>
+                          <span className="leading-snug font-semibold">
+                            {t.order}. {t.name}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <p className="text-[11px] text-emerald-900">
+                  {selectedBulkTopics.length === 0 ? (
+                    <strong>Tick at least 1 topic above before uploading your file.</strong>
+                  ) : selectedBulkTopics.length === 1 ? (
+                    <>
+                      Every row you upload will be placed strictly under{' '}
+                      <strong>
+                        {getSubjectName(bulkSubj)} → {selectedBulkTopics[0].name}
+                      </strong>
+                      .
+                    </>
+                  ) : (
+                    <>
+                      Your bulk file will automatically sort each row by its{' '}
+                      <strong>topic</strong> column into your{' '}
+                      <strong>{selectedBulkTopics.length} selected {getSubjectName(bulkSubj)} topics</strong>
+                      : {selectedBulkTopics.map((t) => t.name).join(' · ')}. Rows belonging to any
+                      other subject or unselected topic will be flagged before saving.
+                    </>
+                  )}
+                </p>
+              </div>
+            ) : bulkMode === 'ai-sort' ? (
+              <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-4 space-y-4">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-indigo-950">
+                  <Wand2 className="h-4 w-4 text-indigo-700" />
+                  <span>
+                    Step 1: AI Auto-Sort Mode — Just pick the Subject &amp; upload your mixed questions!
+                  </span>
+                </div>
+                <div className="grid gap-3 md:grid-cols-2">
+                  <div>
+                    <label className="block text-[11px] font-bold uppercase text-[#475569] mb-1">
+                      Subject to Sort Into
+                    </label>
+                    <select
+                      value={bulkSubj}
+                      onChange={(e) => {
+                        const sid = e.target.value as SubjectId;
+                        setBulkSubj(sid);
+                        const first = topics
+                          .filter((t) => t.subjectId === sid)
+                          .sort((a, b) => a.order - b.order)[0];
+                        setBulkTopicIds(first ? [first.id] : []);
+                        setBulkResult(null);
+                        setBulkMsg('');
+                      }}
+                      className="w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-bold text-[#0B1F3A]"
+                    >
+                      {subjects.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold uppercase text-[#475569] mb-1">
+                      Question Type
+                    </label>
+                    <select
+                      value={bulkSourceType}
+                      onChange={(e) => {
+                        setBulkSourceType(e.target.value as SourceType);
+                        setBulkResult(null);
+                        setBulkMsg('');
+                      }}
+                      className="w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-bold text-[#0B1F3A]"
+                    >
+                      <option value="past_verified">Verified JAMB Past Questions</option>
+                      <option value="ai_possible">AI Possible Questions</option>
+                      <option value="demo_sample">Sample Demo Questions</option>
+                    </select>
+                  </div>
+                </div>
+                <p className="text-[11px] text-indigo-900 leading-relaxed">
+                  You do <strong>not</strong> need to tick any topics. Upload a mixed PDF, pasted text, or spreadsheet for{' '}
+                  <strong>{getSubjectName(bulkSubj)}</strong> — AI will read every question and sort it into the best-matching topic among all{' '}
+                  <strong>{bulkSubjectTopics.length} {getSubjectName(bulkSubj)} syllabus topics</strong> automatically. You can review or change any question&apos;s topic before saving.
+                </p>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 text-xs text-amber-950">
+                <strong>Mixed Bulk Mode:</strong> Each row in your file must fill in the{' '}
+                <strong>subject</strong> and <strong>topic</strong> columns. The uploader reads
+                every row and separates Biology, Chemistry, Physics, English Language, and
+                Mathematics automatically — and you will see the full breakdown before confirming.
+              </div>
+            )}
+
+            <div className="space-y-2.5">
+              <div className="text-xs font-bold text-[#0B1F3A]">
+                Step 2: Download a clean PDF format (no spreadsheet stress)
+                {bulkMode === 'topic' && selectedBulkTopics.length === 1
+                  ? ` — ready for ${getSubjectName(bulkSubj)} → ${selectedBulkTopics[0].name}`
+                  : bulkMode === 'topic' && selectedBulkTopics.length > 1
+                  ? ` — ready for your ${selectedBulkTopics.length} selected topics`
+                  : ''}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBulkError('');
+                    setBulkMsg('');
+                    const tplTopics =
+                      bulkMode === 'topic' && selectedBulkTopics.length > 0
+                        ? selectedBulkTopics
+                        : bulkSubjectTopics.slice(0, 3);
+                    downloadTemplatePdf({
+                      subjectName: getSubjectName(bulkSubj),
+                      subjectId: bulkSubj,
+                      topics: tplTopics,
+                    });
+                    setBulkMsg(
+                      `Downloaded a ready-to-use PDF template with ${tplTopics.length} topic section(s).`
+                    );
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-4 py-2.5 text-xs font-bold text-[#FDE047] hover:bg-[#132C4E]"
+                >
+                  <FileText className="h-4 w-4" /> Download PDF Template
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportSelectedPdf}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#0B1F3A] bg-white px-3.5 py-2.5 text-xs font-bold text-[#0B1F3A] hover:bg-[#F6F8FB]"
+                >
+                  <Download className="h-3.5 w-3.5" /> Export Saved Questions (PDF)
+                </button>
+                <span className="hidden sm:inline text-[11px] text-[#94A3B8] px-1">or</span>
+                <button
+                  type="button"
+                  onClick={() => downloadTemplate('csv')}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#E2E8F0] px-2.5 py-2 text-[11px] font-semibold text-[#64748B] hover:bg-[#F6F8FB]"
+                >
+                  <Download className="h-3 w-3" /> CSV Template
+                </button>
+                <button
+                  type="button"
+                  onClick={() => downloadTemplate('xlsx')}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#E2E8F0] px-2.5 py-2 text-[11px] font-semibold text-[#64748B] hover:bg-[#F6F8FB]"
+                >
+                  <Download className="h-3 w-3" /> Excel Template
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <div className="text-xs font-bold text-[#0B1F3A]">
+                Step 3: Upload your questions in the easiest way for you
+              </div>
+
+              <div className="inline-flex flex-wrap gap-1.5 rounded-xl bg-[#F1F5F9] p-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBulkInputTab('pdf');
+                    setBulkError('');
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition ${
+                    bulkInputTab === 'pdf'
+                      ? 'bg-[#0B1F3A] text-[#FDE047] shadow-sm'
+                      : 'text-[#475569] hover:text-[#0B1F3A]'
+                  }`}
+                >
+                  <FileText className="h-3.5 w-3.5" /> Upload PDF File
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBulkInputTab('paste');
+                    setBulkError('');
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition ${
+                    bulkInputTab === 'paste'
+                      ? 'bg-[#0B1F3A] text-[#FDE047] shadow-sm'
+                      : 'text-[#475569] hover:text-[#0B1F3A]'
+                  }`}
+                >
+                  <Copy className="h-3.5 w-3.5" /> Paste Questions
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBulkInputTab('sheet');
+                    setBulkError('');
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition ${
+                    bulkInputTab === 'sheet'
+                      ? 'bg-[#0B1F3A] text-[#FDE047] shadow-sm'
+                      : 'text-[#475569] hover:text-[#0B1F3A]'
+                  }`}
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5" /> CSV / Excel
+                </button>
+              </div>
+
+              {bulkInputTab === 'pdf' && (
+                <div className="space-y-2 rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] p-4">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <label
+                      className={`inline-flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-[#0B1F3A] bg-white px-4 py-3 text-xs font-bold text-[#0B1F3A] hover:bg-[#EEF2F7] ${
+                        bulkPdfBusy ? 'opacity-60 pointer-events-none' : ''
+                      }`}
+                    >
+                      <Upload className="h-4 w-4" />
+                      {bulkPdfBusy
+                        ? 'Reading PDF pages…'
+                        : bulkFileName
+                        ? `Selected: ${bulkFileName}`
+                        : 'Choose Your .PDF Question Sheet'}
+                      <input
+                        type="file"
+                        accept=".pdf,application/pdf"
+                        disabled={bulkPdfBusy}
+                        onChange={(e) => {
+                          handleBulkPdfFile(e.target.files?.[0] || null);
+                          e.target.value = '';
+                        }}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+                  <p className="text-[11px] text-[#64748B]">
+                    Works with typed or exported digital PDFs (up to 8 MB). Use <strong>Topic: Topic Name</strong> headings to sort questions into multiple selected topics automatically. PDF import reads <strong>text only</strong> — for questions that include diagrams or pictures, click <strong>Add Image</strong> on that question inside the <strong>Questions</strong> tab after importing.
+                  </p>
+                </div>
+              )}
+
+              {bulkInputTab === 'paste' && (
+                <div className="space-y-2.5 rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] p-4">
+                  <textarea
+                    rows={8}
+                    value={bulkPasteText}
+                    onChange={(e) => setBulkPasteText(e.target.value)}
+                    placeholder={`Topic: ${selectedBulkTopics[0]?.name || 'Life & Cellular Organization'}\n1. Which organelle is responsible for producing ATP in a cell?\nA. Ribosome\nB. Mitochondrion\nC. Lysosome\nD. Golgi body\nAnswer: B\nExplanation: The mitochondrion carries out cellular respiration to generate ATP.`}
+                    className="w-full rounded-lg border border-[#CBD5E1] bg-white p-3 font-mono text-xs text-[#0F172A] focus:border-[#0B1F3A] focus:outline-none"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-[#64748B]">
+                      Paste straight from WhatsApp, Word, notes, or any PDF — no formatting tables required.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleParsePastedText}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-4 py-2 text-xs font-bold text-[#FDE047] hover:bg-[#132C4E]"
+                    >
+                      <Eye className="h-3.5 w-3.5" /> Preview Pasted Questions
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {bulkInputTab === 'sheet' && (
+                <div className="space-y-2 rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] p-4">
+                  <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-[#0B1F3A] bg-white px-4 py-3 text-xs font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]">
+                    <Upload className="h-4 w-4" />
+                    {bulkFileName ? `Selected: ${bulkFileName}` : 'Choose .CSV or .XLSX File'}
+                    <input
+                      type="file"
+                      accept=".csv,.xlsx,.xls"
+                      onChange={(e) => {
+                        handleBulkFile(e.target.files?.[0] || null);
+                        e.target.value = '';
+                      }}
+                      className="hidden"
+                    />
+                  </label>
+                  <p className="text-[11px] text-[#64748B]">
+                    Supported columns: {BULK_COLUMNS.join(', ')}
+                  </p>
+                </div>
+              )}
+
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#334155]">
+                <input
+                  type="checkbox"
+                  checked={bulkImportAsDraft}
+                  onChange={(e) => setBulkImportAsDraft(e.target.checked)}
+                />
+                Import all valid rows as Draft for administrator review
+              </label>
+            </div>
+
+            {bulkError && (
+              <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs font-semibold text-red-800">
+                <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{bulkError}</span>
+              </div>
+            )}
+
+            {bulkMsg && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-50 border border-emerald-200 p-3 text-xs font-bold text-emerald-800">
+                <span>{bulkMsg}</span>
+                {bulkMsg.startsWith('Imported ') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQFilterSubj(bulkSubj);
+                      setQFilterTopic('all');
+                      setQFilterStatus(bulkImportAsDraft ? 'draft' : 'all');
+                      setTab('questions');
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-800"
+                  >
+                    View Uploaded Questions Now <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            )}
+
+            {aiSortingBusy && (
+              <div className="flex items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-xs font-bold text-indigo-900">
+                <Wand2 className="h-4 w-4 animate-pulse text-indigo-700" />
+                <span>{aiSortProgress || 'AI is sorting questions into matching topics…'}</span>
+              </div>
+            )}
+
+            {bulkResult && (
+              <div className="rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] p-4 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
+                    <div>Detected: <strong>{bulkResult.totalDetected}</strong></div>
+                    <div className="text-emerald-700">Valid: <strong>{bulkResult.validQuestions.length}</strong></div>
+                    <div className="text-red-700">Failed: <strong>{bulkResult.failedRows.length}</strong></div>
+                    <div className="text-amber-700">Duplicates: <strong>{bulkResult.duplicateCount}</strong></div>
+                  </div>
+                  {bulkResult.validQuestions.length > 0 && bulkMode !== 'mixed' && (
+                    <button
+                      type="button"
+                      disabled={aiSortingBusy}
+                      onClick={() => void runAiAutoSortTopics(bulkResult.validQuestions, bulkSubj)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-800 disabled:opacity-50"
+                    >
+                      <Wand2 className="h-3.5 w-3.5" />
+                      {aiSortingBusy ? 'AI Sorting…' : 'AI Auto-Sort Topics Now'}
+                    </button>
+                  )}
+                </div>
+
+                {/* Subject & Topic Destination Breakdown */}
+                {bulkDestinationBreakdown.length > 0 && (
+                  <div className="rounded-lg border border-[#E2E8F0] bg-white overflow-hidden">
+                    <div className="bg-[#EEF2F7] px-3 py-2 text-[11px] font-bold uppercase text-[#0B1F3A]">
+                      Where These Questions Will Be Saved (Check Before Confirming)
+                    </div>
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-[#E2E8F0] text-[#64748B]">
+                        <tr>
+                          <th className="px-3 py-2">Subject</th>
+                          <th className="px-3 py-2">Topic</th>
+                          <th className="px-3 py-2">Type</th>
+                          <th className="px-3 py-2 text-right">Questions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E2E8F0]">
+                        {bulkDestinationBreakdown.map((row) => (
+                          <tr key={`${row.subjectId}-${row.topicName}-${row.sourceType}`}>
+                            <td className="px-3 py-2 font-bold text-[#0B1F3A]">
+                              {getSubjectName(row.subjectId)}
+                            </td>
+                            <td className="px-3 py-2 font-medium text-[#334155]">
+                              {row.topicName}
+                            </td>
+                            <td className="px-3 py-2 text-[#64748B]">{row.sourceType}</td>
+                            <td className="px-3 py-2 text-right font-mono font-bold text-emerald-700">
+                              {row.count}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {/* Failed Rows Inline Summary (clickable to remove individually or all at once) */}
+                {bulkResult.failedRows.length > 0 && (
+                  <div className="rounded-lg border border-red-200 bg-red-50 p-3 space-y-2 text-xs text-red-900">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-bold">
+                        Rows with errors / skipped ({bulkResult.failedRows.length}) — click Remove to clear any row:
+                      </div>
+                      <button
+                        type="button"
+                        onClick={clearAllBulkFailedRows}
+                        className="inline-flex items-center gap-1 rounded-md border border-red-300 bg-white px-2.5 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100"
+                      >
+                        <Trash2 className="h-3 w-3" /> Remove All Errors
+                      </button>
+                    </div>
+                    <div className="max-h-60 overflow-y-auto space-y-1.5 pr-1">
+                      {bulkResult.failedRows.map((f, idx) => (
+                        <div
+                          key={`${f.rowNumber}-${f.questionId}-${idx}`}
+                          className="flex items-start justify-between gap-2 rounded-md border border-red-200/80 bg-white px-2.5 py-2"
+                        >
+                          <div className="font-mono text-[11px] text-red-900 leading-snug">
+                            <strong>Row {f.rowNumber}</strong> ({f.questionId}): {f.reason}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => removeBulkFailedRow(idx)}
+                            title="Remove this error row"
+                            className="inline-flex shrink-0 items-center gap-1 rounded-md bg-red-50 px-2 py-1 text-[11px] font-bold text-red-700 hover:bg-red-600 hover:text-white transition"
+                          >
+                            <X className="h-3 w-3" /> Remove
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Optional Valid Questions Preview (remove individual questions before confirming) */}
+                {bulkResult.validQuestions.length > 0 && (
+                  <div className="rounded-lg border border-[#E2E8F0] bg-white overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setShowBulkValidPreview((v) => !v)}
+                      className="flex w-full items-center justify-between bg-[#F1F5F9] px-3 py-2 text-left text-[11px] font-bold text-[#0B1F3A] hover:bg-[#E2E8F0] transition"
+                    >
+                      <span>
+                        Review / Remove Valid Questions Before Saving ({bulkResult.validQuestions.length})
+                      </span>
+                      <span className="text-[#475569]">
+                        {showBulkValidPreview ? 'Hide List ▲' : 'Show List ▼'}
+                      </span>
+                    </button>
+                    {showBulkValidPreview && (
+                      <div className="max-h-96 overflow-y-auto divide-y divide-[#E2E8F0]">
+                        {bulkResult.validQuestions.map((q, idx) => {
+                          const subjTopics = topics
+                            .filter((t) => t.subjectId === q.subjectId)
+                            .sort((a, b) => a.order - b.order);
+                          return (
+                            <div
+                              key={`${q.id}-${idx}`}
+                              className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 px-3 py-2.5 text-xs"
+                            >
+                              <div className="space-y-1.5 min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-2 text-[10px] font-semibold text-[#64748B]">
+                                  <select
+                                    aria-label={`Topic for question ${idx + 1}`}
+                                    value={q.topicId}
+                                    onChange={(e) => {
+                                      const nextTopicId = e.target.value;
+                                      setBulkResult((prev) => {
+                                        if (!prev) return prev;
+                                        const nextValid = prev.validQuestions.map((item, i) =>
+                                          i === idx ? { ...item, topicId: nextTopicId } : item
+                                        );
+                                        return { ...prev, validQuestions: nextValid };
+                                      });
+                                    }}
+                                    className="max-w-[260px] rounded border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] font-bold text-[#0B1F3A] focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                  >
+                                    {subjTopics.map((tp) => (
+                                      <option key={tp.id} value={tp.id}>
+                                        {tp.order}. {tp.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <span className="font-mono">Ans: {q.correctAnswer}</span>
+                                </div>
+                                <div className="text-[#0F172A] leading-snug">
+                                  <strong className="mr-1">{idx + 1}.</strong>
+                                  {q.text}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => removeBulkValidQuestion(idx)}
+                                title="Remove this question from the upload"
+                                className="inline-flex shrink-0 items-center gap-1 self-start rounded-md border border-red-200 bg-red-50 px-2 py-1 text-[11px] font-bold text-red-700 hover:bg-red-600 hover:text-white transition"
+                              >
+                                <Trash2 className="h-3 w-3" /> Remove
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {bulkResult.validQuestions.length === 0 && bulkResult.failedRows.length === 0 && (
+                  <div className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2.5 text-xs text-[#475569]">
+                    All rows have been removed from this preview. Upload or paste a new set of questions when you are ready.
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={bulkResult.validQuestions.length === 0}
+                    onClick={handleConfirmBulkImport}
+                    className="rounded-lg bg-[#0B1F3A] px-4 py-2 text-xs font-bold text-[#FDE047] disabled:opacity-40"
+                  >
+                    Confirm Upload ({bulkResult.validQuestions.length} Valid)
+                  </button>
+                  {bulkResult.failedRows.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={downloadErrorReport}
+                      className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-100"
+                    >
+                      Download Error Report (CSV)
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={clearBulkPreview}
+                    className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-bold text-[#475569] hover:bg-[#F1F5F9]"
+                  >
+                    Discard Preview
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* AI POSSIBLE QUESTION GENERATOR */}
+      {tab === 'ai' && (
+        <div className="mt-6 rounded-2xl border border-[#CBD5E1] bg-white p-6 space-y-4 max-w-2xl">
+          <h2 className="inline-flex items-center gap-2 font-display text-xl font-bold text-[#0B1F3A]">
+            <Sparkles className="h-5 w-5 text-[#D4A017]" />
+            Generate Possible JAMB Practice Questions
+          </h2>
+          <p className="text-xs text-[#475569]">
+            Uses server-side Gemini API to generate original, syllabus-aligned practice items
+            placed strictly into the <strong>Draft Review Queue</strong> (never labelled as past
+            questions).
+          </p>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <select
+              value={aiSubj}
+              onChange={(e) => {
+                const sid = e.target.value as SubjectId;
+                setAiSubj(sid);
+                const first = topics.find((t) => t.subjectId === sid);
+                if (first) setAiTopic(first.name);
+              }}
+              className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm"
+            >
+              {subjects.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+            <input
+              value={aiTopic}
+              onChange={(e) => setAiTopic(e.target.value)}
+              placeholder="Topic name"
+              className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm"
+            />
+            <input
+              value={aiSubtopic}
+              onChange={(e) => setAiSubtopic(e.target.value)}
+              placeholder="Subtopic (optional)"
+              className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm"
+            />
+            <div className="flex gap-2">
+              <select
+                value={aiDiff}
+                onChange={(e) => setAiDiff(e.target.value as DifficultyLevel)}
+                className="flex-1 rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm"
+              >
+                <option value="easy">Easy</option>
+                <option value="medium">Medium</option>
+                <option value="hard">Hard</option>
+              </select>
+              <select
+                value={aiCount}
+                onChange={(e) => setAiCount(Number(e.target.value))}
+                className="w-20 rounded-lg border border-[#CBD5E1] px-2 py-2 text-sm"
+              >
+                {[1, 2, 3, 5, 8, 10].map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+          <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#334155]">
+            <input
+              type="checkbox"
+              checked={aiMarkFree}
+              onChange={(e) => setAiMarkFree(e.target.checked)}
+            />
+            Make generated questions free preview (leave unchecked so only 2 stay free and the rest lock behind subject payment)
+          </label>
+          <button
+            type="button"
+            disabled={aiBusy}
+            onClick={handleGenerateAi}
+            className="rounded-lg bg-[#0B1F3A] px-5 py-2.5 text-sm font-bold text-[#FDE047] disabled:opacity-50"
+          >
+            {aiBusy ? 'Generating...' : 'Generate into Draft Queue'}
+          </button>
+          {aiMsg && (
+            <div className="rounded-lg border border-sky-200 bg-sky-50 p-3 text-xs font-semibold text-sky-900">
+              {aiMsg}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* REFERRALS & ₦100 AIRTIME */}
+      {tab === 'referrals' && (() => {
+        const totalInvites = referrals.length;
+        const waitingCount = referrals.filter((r) => !r.subscribed && r.airtimeStatus === 'waiting').length;
+        const eligibleCount = referrals.filter((r) => r.airtimeStatus === 'eligible').length;
+        const paidCount = referrals.filter((r) => r.airtimeStatus === 'paid').length;
+        return (
+          <div className="mt-6 space-y-5">
+            <div className="rounded-2xl border border-[#CBD5E1] bg-white p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="inline-flex items-center gap-2 font-display text-xl font-bold text-[#0B1F3A]">
+                    <Gift className="h-5 w-5 text-[#D4A017]" />
+                    Student Referrals &amp; ₦100 Airtime Rewards
+                  </h2>
+                  <p className="mt-1 text-xs text-[#475569]">
+                    When a student invites a friend using their personal referral link and the friend subscribes to the ₦2,000 4-subject pack, the inviter earns <strong>₦100 airtime</strong>.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4">
+                  <div className="text-[11px] font-bold uppercase text-[#64748B]">Total Invites</div>
+                  <div className="mt-1 font-display text-2xl font-extrabold text-[#0B1F3A] tabular-nums">
+                    {totalInvites}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+                  <div className="text-[11px] font-bold uppercase text-slate-600">Awaiting Payment</div>
+                  <div className="mt-1 font-display text-2xl font-extrabold text-slate-800 tabular-nums">
+                    {waitingCount}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-amber-300 bg-amber-50 p-4">
+                  <div className="text-[11px] font-bold uppercase text-amber-900">₦100 Airtime Owed</div>
+                  <div className="mt-1 font-display text-2xl font-extrabold text-amber-950 tabular-nums">
+                    {eligibleCount}
+                    <span className="ml-1.5 text-xs font-mono font-bold text-amber-800">
+                      ({formatNaira(eligibleCount * 100)})
+                    </span>
+                  </div>
+                </div>
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
+                  <div className="text-[11px] font-bold uppercase text-emerald-900">Airtime Sent</div>
+                  <div className="mt-1 font-display text-2xl font-extrabold text-emerald-950 tabular-nums">
+                    {paidCount}
+                    <span className="ml-1.5 text-xs font-mono font-bold text-emerald-800">
+                      ({formatNaira(paidCount * 100)})
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {referrals.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-8 text-center text-xs text-[#64748B]">
+                  No referrals recorded yet. As students share their invite links from the Student Dashboard, every new registration and phone number will appear here automatically.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {referrals.map((ref) => {
+                    const inviterStudent = students.find(
+                      (s) =>
+                        (s.studentCode || '').trim().toUpperCase() ===
+                        (ref.referrerCode || '').trim().toUpperCase()
+                    );
+                    const inviterName = ref.referrerName || inviterStudent?.fullName || `Code ${ref.referrerCode}`;
+                    const inviterPhone = ref.referrerPhone || inviterStudent?.whatsapp || 'Not added yet';
+                    const inviterWaDigits = inviterPhone.replace(/\D/g, '');
+                    const inviteeWaDigits = (ref.referredPhone || '').replace(/\D/g, '');
+                    const statusBadge =
+                      ref.airtimeStatus === 'paid'
+                        ? { cls: 'bg-emerald-100 text-emerald-900 border-emerald-300', label: '₦100 Airtime Sent' }
+                        : ref.airtimeStatus === 'eligible'
+                        ? { cls: 'bg-amber-100 text-amber-950 border-amber-300', label: 'Subscribed · Send ₦100' }
+                        : { cls: 'bg-slate-100 text-slate-700 border-slate-300', label: 'Waiting for Subscription' };
+                    return (
+                      <div
+                        key={ref.id}
+                        className="rounded-xl border border-[#CBD5E1] bg-white p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                      >
+                        <div className="grid gap-3 sm:grid-cols-2 flex-1 text-xs">
+                          <div className="rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] p-3 space-y-1">
+                            <div className="text-[10px] font-bold uppercase text-[#64748B]">
+                              Inviter (Earns ₦100 Airtime)
+                            </div>
+                            <div className="font-bold text-[#0B1F3A]">{inviterName}</div>
+                            <div className="font-mono text-[11px] text-[#475569]">
+                              Code: <strong>{ref.referrerCode}</strong>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                              <span className="inline-flex items-center gap-1 font-mono font-bold text-[#0B1F3A]">
+                                <Phone className="h-3 w-3 text-[#15803D]" /> {inviterPhone}
+                              </span>
+                              {inviterWaDigits.length >= 10 && (
+                                <button
+                                  type="button"
+                                  onClick={() => copyText(`inviter-${ref.id}`, inviterPhone)}
+                                  className="rounded border border-[#CBD5E1] bg-white px-1.5 py-0.5 text-[10px] font-bold text-[#0B1F3A]"
+                                >
+                                  {copiedKey === `inviter-${ref.id}` ? 'Copied' : 'Copy'}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] p-3 space-y-1">
+                            <div className="text-[10px] font-bold uppercase text-[#64748B]">
+                              Invited Student (New Registration)
+                            </div>
+                            <div className="font-bold text-[#0B1F3A]">{ref.referredName || 'Student'}</div>
+                            <div className="text-[11px] text-[#475569] break-all">{ref.referredEmail}</div>
+                            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                              <span className="inline-flex items-center gap-1 font-mono font-bold text-[#0B1F3A]">
+                                <Phone className="h-3 w-3 text-sky-700" /> {ref.referredPhone || 'Missing'}
+                              </span>
+                              {inviteeWaDigits.length >= 10 && (
+                                <a
+                                  href={`https://wa.me/${inviteeWaDigits.startsWith('0') ? `234${inviteeWaDigits.slice(1)}` : inviteeWaDigits}`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800 hover:bg-emerald-100"
+                                >
+                                  <MessageCircle className="h-3 w-3" /> WhatsApp
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row lg:flex-col items-start sm:items-center lg:items-end gap-2 shrink-0">
+                          <span className={`rounded-full border px-2.5 py-1 text-[11px] font-bold ${statusBadge.cls}`}>
+                            {statusBadge.label}
+                          </span>
+                          <span className="text-[10px] text-[#64748B]">
+                            Joined {new Date(ref.createdAt).toLocaleDateString()}
+                          </span>
+                          {ref.airtimeStatus !== 'paid' && onMarkReferralPaid && (
+                            <button
+                              type="button"
+                              disabled={payingReferralId === ref.id}
+                              onClick={async () => {
+                                setPayingReferralId(ref.id);
+                                const res = await onMarkReferralPaid({
+                                  ...ref,
+                                  referrerUid: ref.referrerUid || inviterStudent?.uid,
+                                  referrerName: inviterName,
+                                  referrerPhone: inviterPhone === 'Not added yet' ? '' : inviterPhone,
+                                });
+                                setPayingReferralId(null);
+                                if (res.message) setActionBanner(res.message);
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3 py-1.5 text-xs font-bold text-[#FDE047] hover:bg-[#132C4E] disabled:opacity-50"
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              {payingReferralId === ref.id ? 'Saving…' : 'Mark ₦100 Airtime Sent'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* STUDY GROUPS VERIFICATION */}
+      {tab === 'groups' && (() => {
+        const pendingCount = studyGroups.filter((g) => g.status === 'pending').length;
+        const approvedCount = studyGroups.filter((g) => g.status === 'approved').length;
+        const rejectedCount = studyGroups.filter((g) => g.status === 'rejected').length;
+        const liveCount = studyGroups.filter((g) => g.isLive).length;
+        const filteredGroups = studyGroups.filter((g) =>
+          groupFilter === 'all' ? true : g.status === groupFilter
+        );
+        const subjectLabel = (sid: string) =>
+          sid === 'all'
+            ? 'All Science Subjects'
+            : subjects.find((s) => s.id === sid)?.name || sid;
+        const officialGroup = studyGroups.find(
+          (g) => g.id === 'official-topicedge-utme'
+        );
+        const competitionGroup = studyGroups.find(
+          (g) => g.id === 'official-topicedge-competition'
+        );
+
+        return (
+          <div className="mt-6 space-y-5">
+            {/* Official TopicEdge UTME Owner Hub Card */}
+            <div className="rounded-2xl border-2 border-[#D4A017] bg-[#0B1F3A] p-5 text-white space-y-4">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                <div className="space-y-1.5 max-w-2xl">
+                  <div className="inline-flex items-center gap-1.5 rounded-full bg-[#D4A017]/20 border border-[#D4A017]/60 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#FDE047]">
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    {officialGroup ? 'Official Verified · Active' : 'Owner Hub Setup'}
+                  </div>
+                  <h2 className="font-display text-xl font-extrabold">
+                    TopicEdge UTME — Official Verified Group
+                  </h2>
+                  <p className="text-xs text-slate-200 leading-relaxed">
+                    {officialGroup
+                      ? 'Your official app-owner group is pinned at the top of Study Chat with a permanent Verified badge. Keep it on Announcements Only so only you post updates (zero spam), or switch to Open Q&A whenever you want student replies.'
+                      : 'Create your official verified group named "TopicEdge UTME". It is permanently verified right away (no 200-member wait) and defaults to Announcements Only so you do not have to run daily lesson classes.'}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {!officialGroup && onCreateOfficialGroup && (
+                    <button
+                      type="button"
+                      disabled={groupBusyId === 'official-create'}
+                      onClick={async () => {
+                        setGroupBusyId('official-create');
+                        const res = await onCreateOfficialGroup();
+                        setGroupBusyId(null);
+                        if (res.ok) {
+                          setActionBanner('Official Verified "TopicEdge UTME" group created and pinned at the top of Study Chat.');
+                        } else {
+                          setActionBanner(res.error || 'Could not create official group.');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[#D4A017] px-4 py-2.5 text-xs font-extrabold text-[#0B1F3A] hover:bg-[#FDE047] disabled:opacity-50"
+                    >
+                      <ShieldCheck className="h-4 w-4" />
+                      {groupBusyId === 'official-create' ? 'Creating…' : 'Create Official Group'}
+                    </button>
+                  )}
+
+                  {officialGroup && onToggleGroupPostMode && (
+                    <button
+                      type="button"
+                      disabled={groupBusyId === officialGroup.id}
+                      onClick={async () => {
+                        const nextMode =
+                          officialGroup.postMode === 'announcements' ? 'open' : 'announcements';
+                        setGroupBusyId(officialGroup.id);
+                        const res = await onToggleGroupPostMode(officialGroup.id, nextMode);
+                        setGroupBusyId(null);
+                        if (res.ok) {
+                          setActionBanner(
+                            nextMode === 'announcements'
+                              ? '"TopicEdge UTME" is now set to Announcements Only (only you can post).'
+                              : '"TopicEdge UTME" is now set to Open Q&A (Pure English Only).'
+                          );
+                        } else {
+                          setActionBanner(res.error || 'Could not change posting mode.');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-white/25 bg-white/10 px-3.5 py-2.5 text-xs font-bold text-white hover:bg-white/20 disabled:opacity-50"
+                    >
+                      <Megaphone className="h-3.5 w-3.5 text-[#FDE047]" />
+                      {officialGroup.postMode === 'announcements'
+                        ? 'Mode: Announcements Only'
+                        : 'Mode: Open Q&A'}
+                    </button>
+                  )}
+
+                  {officialGroup && onOpenStudyGroup && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenStudyGroup(officialGroup.id)}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[#D4A017] px-4 py-2.5 text-xs font-extrabold text-[#0B1F3A] hover:bg-[#FDE047]"
+                    >
+                      Open Group <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4 text-[11px]">
+                <div className="rounded-xl border border-white/15 bg-white/5 p-3">
+                  <div className="font-bold text-[#FDE047]">App &amp; Question Drops</div>
+                  <div className="mt-0.5 text-slate-200">Alert students when new past questions, diagrams, or mock sets go live.</div>
+                </div>
+                <div className="rounded-xl border border-white/15 bg-white/5 p-3">
+                  <div className="font-bold text-[#FDE047]">Exam &amp; Mock Reminders</div>
+                  <div className="mt-0.5 text-slate-200">Share JAMB date updates, study checklists, and weekend Full Mock reminders.</div>
+                </div>
+                <div className="rounded-xl border border-white/15 bg-white/5 p-3">
+                  <div className="font-bold text-[#FDE047]">Payments &amp; Referrals</div>
+                  <div className="mt-0.5 text-slate-200">Explain unlock steps, ₦100 airtime referral rules, and general support notices.</div>
+                </div>
+                <div className="rounded-xl border border-white/15 bg-white/5 p-3">
+                  <div className="font-bold text-[#FDE047]">Quick Voice Updates</div>
+                  <div className="mt-0.5 text-slate-200">Drop short 30-second voice notes or host occasional Q&amp;A check-ins — no full classes needed.</div>
+                </div>
+              </div>
+            </div>
+
+            {/* Official TopicEdge Competition Weekly Hub Card */}
+            <div className="rounded-2xl border-2 border-amber-400 bg-gradient-to-r from-[#0B1F3A] via-[#132E54] to-[#0B1F3A] p-5 text-white flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="space-y-1.5 max-w-2xl">
+                <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-400/20 border border-amber-400/60 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  {competitionGroup ? '3★ Official · Competition Live' : 'Weekly Competition Setup'}
+                </div>
+                <h2 className="font-display text-xl font-extrabold">
+                  TopicEdge Competition — Weekly Saturday Contest (₦200 Airtime)
+                </h2>
+                <p className="text-xs text-slate-200 leading-relaxed">
+                  {competitionGroup
+                    ? 'Your second official 3-star group is live! Open it to publish Saturday rounds (100 Qs: English 40 + 3×20, 66m 40s, 40s per question, /400), crown the #1 winner with a Nigerian male AI voice note, and mark ₦200 airtime paid.'
+                    : 'Launch your dedicated official 3-star "TopicEdge Competition" group without affecting existing TopicEdge UTME members. Everyone takes the exact same weekly questions, sees live scores over 400, and celebrates the Saturday champion!'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {!competitionGroup && onCreateCompetitionGroup && (
+                  <button
+                    type="button"
+                    disabled={groupBusyId === 'competition-create'}
+                    onClick={async () => {
+                      setGroupBusyId('competition-create');
+                      const res = await onCreateCompetitionGroup();
+                      setGroupBusyId(null);
+                      if (res.ok) {
+                        setActionBanner('Official Verified "TopicEdge Competition" group created and pinned at the top of Study Chat!');
+                      } else {
+                        setActionBanner(res.error || 'Could not create TopicEdge Competition group.');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2.5 text-xs font-extrabold text-[#0B1F3A] hover:bg-amber-300 disabled:opacity-50"
+                  >
+                    <ShieldCheck className="h-4 w-4" />
+                    {groupBusyId === 'competition-create' ? 'Creating…' : 'Create Competition Group'}
+                  </button>
+                )}
+                {competitionGroup && onOpenStudyGroup && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenStudyGroup(competitionGroup.id)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2.5 text-xs font-extrabold text-[#0B1F3A] hover:bg-amber-300"
+                  >
+                    Open Competition Hub <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-[#CBD5E1] bg-white p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="inline-flex items-center gap-2 font-display text-xl font-bold text-[#0B1F3A]">
+                    <Users className="h-5 w-5 text-[#D4A017]" />
+                    Study Groups Verification
+                  </h2>
+                  <p className="mt-1 text-xs text-[#475569]">
+                    Every student-requested study group requires your approval before opening. Stars are awarded <strong>automatically</strong> by member count (no manual approval needed): <strong>1★ at 200+</strong>, <strong>2★ at 500+</strong>, and <strong>3★ at 2,000+</strong>. Your official <strong>TopicEdge UTME</strong> account always carries <strong>3★</strong> and hides your personal name and email.
+                  </p>
+                </div>
+                {liveCount > 0 && (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-red-300 bg-red-50 px-3 py-1 text-xs font-bold text-red-800">
+                    <Radio className="h-3.5 w-3.5 animate-pulse" />
+                    {liveCount} Live Voice Lesson{liveCount === 1 ? '' : 's'}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                <button
+                  type="button"
+                  onClick={() => setGroupFilter('all')}
+                  className={`text-left rounded-xl border p-4 transition ${
+                    groupFilter === 'all'
+                      ? 'border-[#0B1F3A] bg-[#F1F5F9]'
+                      : 'border-[#E2E8F0] bg-[#F8FAFC] hover:border-[#94A3B8]'
+                  }`}
+                >
+                  <div className="text-[11px] font-bold uppercase text-[#64748B]">All Requests</div>
+                  <div className="mt-1 font-display text-2xl font-extrabold text-[#0B1F3A] tabular-nums">
+                    {studyGroups.length}
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGroupFilter('pending')}
+                  className={`text-left rounded-xl border p-4 transition ${
+                    groupFilter === 'pending'
+                      ? 'border-amber-500 bg-amber-100/70'
+                      : 'border-amber-300 bg-amber-50 hover:border-amber-500'
+                  }`}
+                >
+                  <div className="text-[11px] font-bold uppercase text-amber-900">Pending Review</div>
+                  <div className="mt-1 font-display text-2xl font-extrabold text-amber-950 tabular-nums">
+                    {pendingCount}
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGroupFilter('approved')}
+                  className={`text-left rounded-xl border p-4 transition ${
+                    groupFilter === 'approved'
+                      ? 'border-emerald-500 bg-emerald-100/70'
+                      : 'border-emerald-200 bg-emerald-50 hover:border-emerald-500'
+                  }`}
+                >
+                  <div className="text-[11px] font-bold uppercase text-emerald-900">Verified &amp; Live</div>
+                  <div className="mt-1 font-display text-2xl font-extrabold text-emerald-950 tabular-nums">
+                    {approvedCount}
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGroupFilter('rejected')}
+                  className={`text-left rounded-xl border p-4 transition ${
+                    groupFilter === 'rejected'
+                      ? 'border-red-500 bg-red-100/70'
+                      : 'border-red-200 bg-red-50 hover:border-red-400'
+                  }`}
+                >
+                  <div className="text-[11px] font-bold uppercase text-red-900">Rejected</div>
+                  <div className="mt-1 font-display text-2xl font-extrabold text-red-950 tabular-nums">
+                    {rejectedCount}
+                  </div>
+                </button>
+              </div>
+
+              {filteredGroups.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-8 text-center text-xs text-[#64748B]">
+                  {groupFilter === 'all'
+                    ? 'No study group requests submitted yet. When students apply from Study Chat, their requests will appear here for verification.'
+                    : `No ${groupFilter} study groups found.`}
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {filteredGroups.map((g) => {
+                    const isOfficialRow = Boolean(
+                      g.isOfficial ||
+                        g.id === 'official-topicedge-utme' ||
+                        g.id === 'official-topicedge-competition'
+                    );
+                    const creator = students.find((s) => s.uid === g.creatorUid);
+                    const creatorDisplayName = isOfficialRow ? 'TopicEdge UTME' : g.creatorName;
+                    const creatorEmail = isOfficialRow
+                      ? 'Hidden (Official Brand Account)'
+                      : creator?.email || 'Lookup unavailable';
+                    const creatorPhone = isOfficialRow
+                      ? 'Official Channel'
+                      : creator?.whatsapp || 'Not provided';
+                    const waDigits = isOfficialRow ? '' : creatorPhone.replace(/\D/g, '');
+                    const isRejecting = rejectGroupId === g.id;
+                    const isConfirmingDelete = confirmDeleteGroupId === g.id;
+                    const badgeClass =
+                      g.status === 'approved'
+                        ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                        : g.status === 'rejected'
+                        ? 'bg-red-100 text-red-900 border-red-300'
+                        : 'bg-amber-100 text-amber-950 border-amber-300';
+
+                    return (
+                      <div
+                        key={g.id}
+                        className="rounded-xl border border-[#CBD5E1] bg-white p-4 space-y-3"
+                      >
+                        <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
+                          <div className="space-y-2 flex-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h3 className="font-display text-base font-bold text-[#0B1F3A]">
+                                {g.name}
+                              </h3>
+                              {isOfficialRow ? (
+                                <span className="inline-flex items-center gap-1 rounded-full border border-[#D4A017] bg-[#0B1F3A] px-2.5 py-0.5 text-[10px] font-bold uppercase text-[#FDE047]">
+                                  <span className="inline-flex items-center gap-0.5">
+                                    <Star className="h-2.5 w-2.5 fill-current" />
+                                    <Star className="h-2.5 w-2.5 fill-current" />
+                                    <Star className="h-2.5 w-2.5 fill-current" />
+                                  </span>
+                                  Official Verified
+                                </span>
+                              ) : (
+                                <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase ${badgeClass}`}>
+                                  {g.status === 'approved' ? 'Accepted' : g.status}
+                                </span>
+                              )}
+                              {g.postMode === 'announcements' && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-200 px-2.5 py-0.5 text-[10px] font-bold text-amber-900">
+                                  <Megaphone className="h-3 w-3" /> Announcements Only
+                                </span>
+                              )}
+                              <span className="rounded-full bg-[#EEF2F7] px-2.5 py-0.5 text-[10px] font-bold text-[#0B1F3A]">
+                                {subjectLabel(g.subject)}
+                              </span>
+                              {g.isLive && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-red-600 px-2.5 py-0.5 text-[10px] font-bold text-white">
+                                  <Radio className="h-3 w-3" /> Live Voice Now
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs text-[#334155] space-y-1">
+                              <div className="text-[10px] font-bold uppercase text-[#64748B]">
+                                Reason for Creating Group
+                              </div>
+                              <p className="leading-relaxed whitespace-pre-wrap">{g.reason}</p>
+                            </div>
+
+                            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 text-xs">
+                              <div className="rounded-lg border border-[#E2E8F0] px-3 py-2">
+                                <div className="text-[10px] font-bold uppercase text-[#64748B]">Creator</div>
+                                <div className="font-bold text-[#0B1F3A] truncate">{creatorDisplayName}</div>
+                                <div className="text-[11px] text-[#475569] break-all">{creatorEmail}</div>
+                              </div>
+                              <div className="rounded-lg border border-[#E2E8F0] px-3 py-2">
+                                <div className="text-[10px] font-bold uppercase text-[#64748B]">Phone / WhatsApp</div>
+                                <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                                  <span className="inline-flex items-center gap-1 font-mono font-bold text-[#0B1F3A]">
+                                    <Phone className="h-3 w-3 text-[#15803D]" /> {creatorPhone}
+                                  </span>
+                                  {waDigits.length >= 10 && (
+                                    <a
+                                      href={`https://wa.me/${waDigits.startsWith('0') ? `234${waDigits.slice(1)}` : waDigits}`}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800 hover:bg-emerald-100"
+                                    >
+                                      <MessageCircle className="h-3 w-3" /> WhatsApp
+                                    </a>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="rounded-lg border border-[#E2E8F0] px-3 py-2">
+                                <div className="text-[10px] font-bold uppercase text-[#64748B]">Group Size</div>
+                                <div className="font-bold text-[#0B1F3A]">
+                                  Planned: <span className="font-mono">{g.plannedMembers}</span> members
+                                </div>
+                                <div className="text-[11px] text-[#475569]">
+                                  Voice cap: <span className="font-mono">{g.maxListeners || 200}</span> · Requested {new Date(g.createdAt).toLocaleDateString()}
+                                </div>
+                              </div>
+                            </div>
+
+                            {g.status === 'rejected' && g.rejectionReason && (
+                              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-900">
+                                <strong>Rejection Reason:</strong> {g.rejectionReason}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap lg:flex-col items-stretch gap-2 shrink-0 lg:w-44">
+                            {g.status !== 'approved' && onReviewStudyGroup && (
+                              <button
+                                type="button"
+                                disabled={groupBusyId === g.id}
+                                onClick={async () => {
+                                  setGroupBusyId(g.id);
+                                  const res = await onReviewStudyGroup(g.id, 'approved');
+                                  setGroupBusyId(null);
+                                  if (res.ok) {
+                                    setActionBanner(`Verified "${g.name}". It is now visible to students in Study Chat.`);
+                                  } else {
+                                    setActionBanner(res.error || 'Could not approve study group.');
+                                  }
+                                }}
+                                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                              >
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                {groupBusyId === g.id ? 'Saving…' : 'Approve (Verify)'}
+                              </button>
+                            )}
+
+                            {g.status !== 'rejected' && onReviewStudyGroup && !isRejecting && (
+                              <button
+                                type="button"
+                                disabled={groupBusyId === g.id}
+                                onClick={() => {
+                                  setRejectGroupId(g.id);
+                                  setRejectGroupReason('');
+                                  setConfirmDeleteGroupId(null);
+                                }}
+                                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-50 disabled:opacity-50"
+                              >
+                                <XCircle className="h-3.5 w-3.5" /> Reject
+                              </button>
+                            )}
+
+                            {onDeleteStudyGroup && !isConfirmingDelete && (
+                              <button
+                                type="button"
+                                disabled={groupBusyId === g.id}
+                                onClick={() => {
+                                  setConfirmDeleteGroupId(g.id);
+                                  setRejectGroupId(null);
+                                }}
+                                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-3 py-2 text-xs font-bold text-[#475569] hover:bg-slate-100 hover:text-red-700 disabled:opacity-50"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" /> Delete
+                              </button>
+                            )}
+
+                            {onDeleteStudyGroup && isConfirmingDelete && (
+                              <div className="rounded-lg border border-red-300 bg-red-50 p-2 space-y-2 text-[11px] text-red-900">
+                                <div className="font-bold">Delete this group permanently?</div>
+                                <div className="flex gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={groupBusyId === g.id}
+                                    onClick={async () => {
+                                      setGroupBusyId(g.id);
+                                      const res = await onDeleteStudyGroup(g.id);
+                                      setGroupBusyId(null);
+                                      setConfirmDeleteGroupId(null);
+                                      if (res.ok) {
+                                        setActionBanner(`Deleted study group "${g.name}".`);
+                                      } else {
+                                        setActionBanner(res.error || 'Could not delete group.');
+                                      }
+                                    }}
+                                    className="flex-1 rounded bg-red-600 px-2 py-1 font-bold text-white hover:bg-red-700 disabled:opacity-50"
+                                  >
+                                    {groupBusyId === g.id ? 'Deleting…' : 'Confirm'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteGroupId(null)}
+                                    className="flex-1 rounded border border-[#CBD5E1] bg-white px-2 py-1 font-bold text-[#334155]"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {isRejecting && onReviewStudyGroup && (
+                          <div className="rounded-lg border border-red-200 bg-red-50 p-3 space-y-2">
+                            <label className="block text-xs font-bold text-red-950">
+                              Reason for rejecting &ldquo;{g.name}&rdquo;
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={rejectGroupReason}
+                              onChange={(e) => setRejectGroupReason(e.target.value)}
+                              placeholder="e.g. Please explain your study schedule and confirm how you will gather 50+ science students."
+                              className="w-full rounded-lg border border-red-300 bg-white p-2 text-xs focus:outline-none focus:ring-2 focus:ring-red-400"
+                            />
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                disabled={groupBusyId === g.id}
+                                onClick={async () => {
+                                  setGroupBusyId(g.id);
+                                  const reason =
+                                    rejectGroupReason.trim() ||
+                                    'Please provide a clearer study plan and confirm 50+ planned members.';
+                                  const res = await onReviewStudyGroup(g.id, 'rejected', reason);
+                                  setGroupBusyId(null);
+                                  setRejectGroupId(null);
+                                  setRejectGroupReason('');
+                                  if (res.ok) {
+                                    setActionBanner(`Rejected "${g.name}" with feedback.`);
+                                  } else {
+                                    setActionBanner(res.error || 'Could not reject group.');
+                                  }
+                                }}
+                                className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-50"
+                              >
+                                {groupBusyId === g.id ? 'Saving…' : 'Confirm Rejection'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRejectGroupId(null);
+                                  setRejectGroupReason('');
+                                }}
+                                className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-bold text-[#334155]"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* SETTINGS & STUDENTS */}
+      {tab === 'settings' && (
+        <div className="mt-6 space-y-6">
+          {/* 4-Digit Admin PIN Security */}
+          <div className="rounded-2xl border border-[#CBD5E1] bg-white p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="flex items-center gap-2 font-display text-lg font-bold text-[#0B1F3A]">
+                <KeyRound className="h-5 w-5 text-[#D4A017]" />
+                4-Digit Admin PIN Security
+              </h2>
+              {onLockConsole && (
+                <button
+                  type="button"
+                  onClick={onLockConsole}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-3 py-1.5 text-xs font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
+                >
+                  <Lock className="h-3.5 w-3.5" /> Lock Now
+                </button>
+              )}
+            </div>
+            {adminPinSource === 'env' ? (
+              <p className="rounded-lg border border-sky-200 bg-sky-50 px-3.5 py-2.5 text-xs text-sky-900">
+                Your 4-digit Admin PIN is currently managed via <strong>ADMIN_PIN</strong> in{' '}
+                <strong>Settings → Secrets</strong>. Update it there anytime to change your PIN.
+              </p>
+            ) : (
+              <form
+                className="grid gap-3 sm:grid-cols-4 sm:items-end"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setPinMsg(null);
+                  if (!/^\d{4}$/.test(curPin) || !/^\d{4}$/.test(newPin)) {
+                    setPinMsg({ type: 'err', text: 'Enter exactly 4 numbers for both PIN fields.' });
+                    return;
+                  }
+                  if (newPin !== confirmNewPin) {
+                    setPinMsg({ type: 'err', text: 'New PIN and confirmation do not match.' });
+                    return;
+                  }
+                  setPinBusy(true);
+                  try {
+                    const idToken = await getAuthIdToken();
+                    const res = await fetch('/api/admin/pin/change', {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+                        ...(adminPinToken ? { 'x-admin-pin-token': adminPinToken } : {}),
+                      },
+                      body: JSON.stringify({ currentPin: curPin, newPin }),
+                    });
+                    const data = (await res.json()) as { token?: string; error?: string };
+                    if (!res.ok) throw new Error(data.error || 'Could not change PIN.');
+                    if (data.token && onPinTokenUpdated) onPinTokenUpdated(data.token);
+                    setCurPin('');
+                    setNewPin('');
+                    setConfirmNewPin('');
+                    setPinMsg({ type: 'ok', text: 'Your 4-digit Admin PIN has been updated.' });
+                  } catch (err) {
+                    setPinMsg({
+                      type: 'err',
+                      text: err instanceof Error ? err.message : 'PIN update failed.',
+                    });
+                  } finally {
+                    setPinBusy(false);
+                  }
+                }}
+              >
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-[#64748B]">
+                    Current PIN
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={4}
+                    value={curPin}
+                    onChange={(e) => setCurPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                    placeholder="••••"
+                    className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-center font-mono text-sm tracking-[0.35em]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-[#64748B]">
+                    New 4-Digit PIN
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={4}
+                    value={newPin}
+                    onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                    placeholder="••••"
+                    className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-center font-mono text-sm tracking-[0.35em]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold uppercase text-[#64748B]">
+                    Confirm New PIN
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={4}
+                    value={confirmNewPin}
+                    onChange={(e) => setConfirmNewPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                    placeholder="••••"
+                    className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-center font-mono text-sm tracking-[0.35em]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={pinBusy}
+                  className="rounded-lg bg-[#0B1F3A] px-4 py-2 text-xs font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
+                >
+                  {pinBusy ? 'Saving...' : 'Update PIN'}
+                </button>
+              </form>
+            )}
+            {pinMsg && (
+              <div
+                className={`rounded-lg border px-3 py-2 text-xs font-medium ${
+                  pinMsg.type === 'ok'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                    : 'border-red-200 bg-red-50 text-red-800'
+                }`}
+              >
+                {pinMsg.text}
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-2xl border border-[#CBD5E1] bg-white p-6 space-y-4">
+            <h2 className="font-display text-lg font-bold text-[#0B1F3A]">
+              CBT & Pricing Settings
+            </h2>
+            <label className="inline-flex items-center gap-2.5 text-sm font-medium text-[#334155]">
+              <input
+                type="checkbox"
+                checked={settings.allowCalculatorInStrictCbt}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    ...settings,
+                    allowCalculatorInStrictCbt: e.target.checked,
+                  })
+                }
+              />
+              Allow scientific calculator inside Strict JAMB CBT mode (disabled by default)
+            </label>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 pt-2">
+              {subjects.map((s) => (
+                <div key={s.id} className="rounded-xl border border-[#E2E8F0] p-3.5 space-y-2">
+                  <div className="font-bold text-sm text-[#0B1F3A]">{s.name}</div>
+                  <div className="flex gap-2">
+                    <input
+                      type="number"
+                      value={s.priceNaira}
+                      onChange={(e) =>
+                        onUpdateSubject({ ...s, priceNaira: Math.max(0, Number(e.target.value)) })
+                      }
+                      className="w-24 rounded border border-[#CBD5E1] px-2 py-1 text-xs font-mono"
+                      aria-label={`${s.name} price`}
+                    />
+                    <input
+                      type="number"
+                      value={s.accessDays}
+                      onChange={(e) =>
+                        onUpdateSubject({ ...s, accessDays: Math.max(1, Number(e.target.value)) })
+                      }
+                      className="w-20 rounded border border-[#CBD5E1] px-2 py-1 text-xs font-mono"
+                      aria-label={`${s.name} access days`}
+                    />
+                    <span className="self-center text-[11px] text-[#64748B]">days</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-[#CBD5E1] bg-white overflow-x-auto">
+            <div className="border-b border-[#E2E8F0] px-5 py-3.5 font-display text-base font-bold text-[#0B1F3A]">
+              Registered Students ({students.length})
+            </div>
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[#F6F8FB] uppercase text-[#475569]">
+                <tr>
+                  <th className="px-4 py-2.5">Student</th>
+                  <th className="px-4 py-2.5">Code</th>
+                  <th className="px-4 py-2.5">Unlocked</th>
+                  <th className="px-4 py-2.5">Manual Grant</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0]">
+                {students.map((st) => {
+                  const unlocked = entitlements
+                    .filter((e) => e.studentId === st.uid && e.active)
+                    .map((e) => e.subjectId)
+                    .join(', ');
+                  return (
+                    <tr key={st.uid}>
+                      <td className="px-4 py-2.5 font-semibold text-[#0B1F3A]">
+                        {st.fullName}
+                        <div className="font-normal text-[#64748B]">{st.email}</div>
+                      </td>
+                      <td className="px-4 py-2.5 font-mono">{st.studentCode}</td>
+                      <td className="px-4 py-2.5 capitalize">{unlocked || 'Free only'}</td>
+                      <td className="px-4 py-2.5 flex flex-wrap gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            subjects.forEach((sub) =>
+                              onGrantManualEntitlement(
+                                st.uid,
+                                sub.id,
+                                `Unlocked all 5 subjects for ${st.fullName}`
+                              )
+                            );
+                            setActionBanner(
+                              `Unlocked all ${subjects.length} subjects for ${st.fullName}!`
+                            );
+                          }}
+                          className="rounded border border-emerald-400 bg-emerald-600 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-emerald-700"
+                        >
+                          All 5
+                        </button>
+                        {subjects.map((sub) => (
+                          <button
+                            key={sub.id}
+                            type="button"
+                            onClick={() => onGrantManualEntitlement(st.uid, sub.id)}
+                            className="rounded border border-[#CBD5E1] px-2 py-0.5 text-[10px] font-bold hover:bg-[#FEF9C3]"
+                          >
+                            +{sub.shortName.slice(0, 4)}
+                          </button>
+                        ))}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="rounded-2xl border border-[#CBD5E1] bg-white p-5">
+            <h3 className="font-display text-base font-bold text-[#0B1F3A] mb-3">
+              Admin Audit Log
+            </h3>
+            <div className="space-y-1.5 text-xs font-mono text-[#334155]">
+              {auditLogs.slice(0, 10).map((log) => (
+                <div key={log.id} className="rounded bg-[#F8FAFC] px-3 py-1.5 border border-[#E2E8F0]">
+                  [{new Date(log.createdAt).toLocaleString()}] {log.actorEmail} — {log.action} ({log.targetId}) {log.note}
+                </div>
+              ))}
+              {auditLogs.length === 0 && <div className="text-[#94A3B8]">No audit entries yet.</div>}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Proof Preview Modal */}
+      {proofModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          onClick={() => setProofModal(null)}
+        >
+          <div
+            className="w-full max-w-3xl max-h-[92vh] overflow-y-auto rounded-2xl bg-white p-5 space-y-3 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-display text-lg font-bold text-[#0B1F3A]">
+                Payment Proof — {proofModal.studentName}
+              </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                {proofModal.proofUrl && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => openFullReceipt(proofModal)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-3 py-1.5 text-xs font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
+                    >
+                      <Maximize2 className="h-3.5 w-3.5" /> Full Clear View
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSaveReceipt(proofModal)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#0B1F3A] px-3 py-1.5 text-xs font-bold text-[#FDE047] hover:bg-[#132C50]"
+                    >
+                      <Download className="h-3.5 w-3.5" /> Save Receipt
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setProofModal(null)}
+                  className="rounded-lg p-1 text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0B1F3A]"
+                  aria-label="Close proof preview"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs">
+              <div>
+                <div className="text-[10px] font-bold uppercase text-[#64748B]">Subject &amp; Amount</div>
+                <div className="font-bold text-[#0B1F3A]">
+                  {getPaymentSubjectsLabel(proofModal)} · {formatNaira(proofModal.amount)}
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] font-bold uppercase text-[#64748B]">Sender Name</div>
+                <div className="font-bold text-[#0B1F3A]">{proofModal.senderAccountName || '—'}</div>
+              </div>
+              <div>
+                <div className="text-[10px] font-bold uppercase text-[#64748B]">Account Email</div>
+                <div className="font-semibold text-[#0B1F3A] break-all">{proofModal.studentEmail || '—'}</div>
+              </div>
+              <div>
+                <div className="text-[10px] font-bold uppercase text-[#64748B]">Narration / Reference</div>
+                <div className="font-mono text-[#0B1F3A] break-all">{proofModal.narration || '—'}</div>
+              </div>
+            </div>
+            {proofModal.proofUrl ? (
+              <button
+                type="button"
+                onClick={() => openFullReceipt(proofModal)}
+                className="group relative block w-full overflow-hidden rounded-xl border border-[#CBD5E1] bg-[#0F172A]/5 p-2 text-center hover:border-[#0B1F3A]"
+                title="Click to inspect full-size receipt with zoom and rotate"
+              >
+                <img
+                  src={proofModal.proofUrl}
+                  alt="Student bank transfer screenshot"
+                  className="mx-auto max-h-[60vh] w-auto max-w-full rounded-lg object-contain"
+                />
+                <span className="mt-2 inline-flex items-center gap-1 rounded-full bg-[#0B1F3A] px-3 py-1 text-[11px] font-bold text-white opacity-95 group-hover:opacity-100">
+                  <ZoomIn className="h-3.5 w-3.5" /> Click receipt image to zoom &amp; view clearly
+                </span>
+              </button>
+            ) : (
+              <div className="rounded-xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-6 text-center text-xs text-[#64748B]">
+                No receipt screenshot attached to this payment record.
+              </div>
+            )}
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = proofModal;
+                  setProofModal(null);
+                  setRejectTarget(target);
+                  setRejectReason('');
+                }}
+                className="rounded-lg bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700"
+              >
+                Reject
+              </button>
+              <button
+                type="button"
+                disabled={approvingPaymentId === proofModal.id}
+                onClick={() => {
+                  const target = proofModal;
+                  setProofModal(null);
+                  void triggerApprovePayment(target);
+                }}
+                className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-60"
+              >
+                {approvingPaymentId === proofModal.id
+                  ? 'Unlocking...'
+                  : `Approve & Unlock ${
+                      getPaymentSubjectIds(proofModal).length > 1
+                        ? `${getPaymentSubjectIds(proofModal).length} Subjects`
+                        : getSubjectName(proofModal.subjectId)
+                    }`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Full-Screen Clear Receipt Lightbox (Zoom, Rotate & Save) */}
+      {fullReceiptView && fullReceiptView.proofUrl && (
+        <div
+          className="fixed inset-0 z-[60] flex flex-col bg-[#020617]/95 text-white"
+          onClick={() => setFullReceiptView(null)}
+        >
+          {/* Top toolbar */}
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-white/15 bg-[#0B1F3A]/95 px-4 py-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="min-w-0">
+              <div className="truncate font-display text-sm sm:text-base font-bold text-white">
+                {fullReceiptView.studentName} · {formatNaira(fullReceiptView.amount)}
+              </div>
+              <div className="truncate text-[11px] text-slate-300">
+                {getPaymentSubjectsLabel(fullReceiptView)} · Sender:{' '}
+                <span className="font-semibold text-white">{fullReceiptView.senderAccountName || '—'}</span>
+                {fullReceiptView.narration ? ` · ${fullReceiptView.narration}` : ''}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+              <button
+                type="button"
+                onClick={() => setReceiptZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+                className="inline-flex items-center justify-center rounded-lg border border-white/20 bg-white/10 px-2.5 py-1.5 text-xs font-bold hover:bg-white/20"
+                title="Zoom out"
+              >
+                <ZoomOut className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setReceiptZoom(1);
+                  setReceiptRotate(0);
+                }}
+                className="rounded-lg border border-white/20 bg-white/10 px-2.5 py-1.5 text-xs font-bold tabular-nums hover:bg-white/20"
+                title="Reset zoom and rotation"
+              >
+                {Math.round(receiptZoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() => setReceiptZoom((z) => Math.min(3, Number((z + 0.25).toFixed(2))))}
+                className="inline-flex items-center justify-center rounded-lg border border-white/20 bg-white/10 px-2.5 py-1.5 text-xs font-bold hover:bg-white/20"
+                title="Zoom in"
+              >
+                <ZoomIn className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setReceiptRotate((r) => (r + 90) % 360)}
+                className="inline-flex items-center gap-1 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1.5 text-xs font-bold hover:bg-white/20"
+                title="Rotate 90 degrees"
+              >
+                <RotateCw className="h-4 w-4" />
+                <span className="hidden sm:inline">Rotate</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSaveReceipt(fullReceiptView)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#FDE047] px-3 py-1.5 text-xs font-bold text-[#0B1F3A] hover:bg-[#FEF08A]"
+              >
+                <Download className="h-4 w-4" /> Save Image
+              </button>
+              <button
+                type="button"
+                onClick={() => setFullReceiptView(null)}
+                className="inline-flex items-center justify-center rounded-lg border border-white/20 bg-white/10 p-1.5 hover:bg-white/20"
+                aria-label="Close full receipt view"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Scrollable high-resolution image canvas */}
+          <div
+            className="flex-1 overflow-auto p-4 sm:p-6"
+            onClick={() => setFullReceiptView(null)}
+          >
+            <div className="flex min-h-full min-w-full items-center justify-center">
+              <img
+                src={fullReceiptView.proofUrl}
+                alt={`Clear receipt screenshot from ${fullReceiptView.studentName}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setReceiptZoom((z) => (z < 1.5 ? 2 : 1));
+                }}
+                style={{
+                  width: receiptRotate % 180 === 0 && receiptZoom !== 1 ? `${Math.round(receiptZoom * 100)}%` : undefined,
+                  maxWidth: receiptRotate % 180 === 0 && receiptZoom > 1 ? 'none' : '100%',
+                  maxHeight: receiptZoom <= 1 && receiptRotate % 180 === 0 ? '82vh' : 'none',
+                  transform: receiptRotate !== 0 || (receiptRotate % 180 !== 0 && receiptZoom !== 1)
+                    ? `${receiptRotate % 180 !== 0 ? `scale(${receiptZoom}) ` : ''}rotate(${receiptRotate}deg)`
+                    : undefined,
+                  transformOrigin: 'center center',
+                }}
+                className={`m-auto rounded-lg bg-white shadow-2xl transition-all duration-150 ${
+                  receiptZoom < 1.5 ? 'cursor-zoom-in' : 'cursor-zoom-out'
+                }`}
+              />
+            </div>
+          </div>
+
+          {/* Quick verify footer */}
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-white/15 bg-[#0B1F3A]/95 px-4 py-2.5 text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="text-slate-300">
+              Account Email:{' '}
+              <strong className="text-white">{fullReceiptView.studentEmail || '—'}</strong> · Tap the image to toggle 2× zoom · Press Esc to close
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = fullReceiptView;
+                  setFullReceiptView(null);
+                  setProofModal(null);
+                  setRejectTarget(target);
+                  setRejectReason('');
+                }}
+                className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-red-700"
+              >
+                Reject
+              </button>
+              <button
+                type="button"
+                disabled={approvingPaymentId === fullReceiptView.id}
+                onClick={() => {
+                  const target = fullReceiptView;
+                  setFullReceiptView(null);
+                  setProofModal(null);
+                  void triggerApprovePayment(target);
+                }}
+                className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-60"
+              >
+                {approvingPaymentId === fullReceiptView.id ? 'Unlocking...' : 'Approve & Unlock'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Reject Reason Modal */}
+      {rejectTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-5 space-y-3">
+            <h3 className="font-display text-lg font-bold text-[#0B1F3A]">
+              Reject Payment
+            </h3>
+            <textarea
+              rows={3}
+              placeholder="Enter clear reason (e.g. amount mismatch, unclear screenshot, transfer not received)"
+              value={rejectReason}
+              onChange={(e) => setRejectReason(e.target.value)}
+              className="w-full rounded-lg border border-[#CBD5E1] p-2.5 text-sm"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRejectTarget(null)}
+                className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onUpdatePayment(
+                    rejectTarget,
+                    'rejected',
+                    rejectReason.trim() || 'Transfer could not be verified.'
+                  );
+                  setRejectTarget(null);
+                }}
+                className="rounded-lg bg-red-600 px-4 py-2 text-xs font-bold text-white"
+              >
+                Confirm Rejection
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Single Payment Record Modal */}
+      {deleteTarget && onDeletePayment && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-5 space-y-3">
+            <h3 className="font-display text-lg font-bold text-[#0B1F3A]">
+              Delete Payment Record?
+            </h3>
+            <p className="text-xs leading-relaxed text-[#475569]">
+              This will permanently remove{' '}
+              <strong>{deleteTarget.studentName}</strong>&rsquo;s{' '}
+              <span className="font-mono">{formatNaira(deleteTarget.amount)}</span> ({deleteTarget.status})
+              record from your payment history and revenue total.
+            </p>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs font-semibold text-[#0B1F3A]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingPaymentId === deleteTarget.id}
+                onClick={async () => {
+                  const target = deleteTarget;
+                  setDeletingPaymentId(target.id);
+                  const res = await onDeletePayment(target);
+                  setDeletingPaymentId(null);
+                  setDeleteTarget(null);
+                  setActionBanner(
+                    res.ok
+                      ? `Deleted payment record for ${target.studentName}.`
+                      : res.message || 'Could not delete payment record.'
+                  );
+                }}
+                className="rounded-lg bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-60"
+              >
+                {deletingPaymentId === deleteTarget.id ? 'Deleting...' : 'Delete Record'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Reset All Test Payments & Revenue Modal */}
+      {resetModalOpen && onResetAllPayments && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white p-6 space-y-4">
+            <div className="space-y-1">
+              <h3 className="font-display text-lg font-bold text-[#0B1F3A]">
+                Reset All Test Payments &amp; Revenue
+              </h3>
+              <p className="text-xs leading-relaxed text-[#475569]">
+                This wipes all <strong className="text-[#0B1F3A]">{payments.length}</strong> payment
+                records (approved, rejected, pending, and unpaid) and resets Verified Revenue back to{' '}
+                <strong className="font-mono text-[#0B1F3A]">₦0</strong> so you can start completely
+                fresh. Your questions, topics, and student accounts are <strong>NOT</strong> deleted.
+              </p>
+            </div>
+
+            <label className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={resetIncludeUnlocks}
+                onChange={(e) => setResetIncludeUnlocks(e.target.checked)}
+                className="mt-0.5 h-4 w-4 accent-[#0B1F3A]"
+              />
+              <span>
+                <strong>Also clear all {activeUnlockedCount} active test subject unlocks</strong>{' '}
+                (recommended so you can re-test approving &amp; unlocking from scratch).
+              </span>
+            </label>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="reset-confirm-input"
+                className="block text-xs font-bold text-[#0B1F3A]"
+              >
+                Type <span className="font-mono text-red-700">RESET</span> to confirm:
+              </label>
+              <input
+                id="reset-confirm-input"
+                type="text"
+                value={resetConfirmText}
+                onChange={(e) => setResetConfirmText(e.target.value)}
+                placeholder="Type RESET"
+                className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-red-500"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={resetBusy}
+                onClick={() => setResetModalOpen(false)}
+                className="rounded-lg border border-[#CBD5E1] px-3.5 py-2 text-xs font-semibold text-[#0B1F3A]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={resetBusy || resetConfirmText.trim().toUpperCase() !== 'RESET'}
+                onClick={async () => {
+                  setResetBusy(true);
+                  const res = await onResetAllPayments(resetIncludeUnlocks);
+                  setResetBusy(false);
+                  setResetModalOpen(false);
+                  setResetConfirmText('');
+                  setPayFilter('all');
+                  setActionBanner(
+                    res.ok
+                      ? res.message || 'All test payment records cleared. Revenue is now ₦0.'
+                      : res.message || 'Could not reset records right now.'
+                  );
+                }}
+                className="rounded-lg bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {resetBusy ? 'Clearing...' : 'Confirm Fresh Reset'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Diagram View / Replace / Delete / Missing Upload Modal */}
+      {diagramModalQ && (() => {
+        const hasExistingDiagram = Boolean(diagramModalQ.imageUrl?.trim());
+        const modalTopic = topics.find((t) => t.id === diagramModalQ.topicId)?.name || diagramModalQ.topicId;
+        const modalDate = formatUploadDateInfo(diagramModalQ.createdAt, nowForDates);
+        const modalDiagramDate = diagramModalQ.diagramAddedAt
+          ? formatUploadDateInfo(diagramModalQ.diagramAddedAt, nowForDates)
+          : null;
+        const modalReason = hasExistingDiagram ? '' : getDiagramMissingReason(diagramModalQ);
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/65 p-4 backdrop-blur-sm"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="diagram-modal-title"
+          >
+            <div
+              className={`my-auto w-full max-w-xl rounded-2xl border bg-white p-5 sm:p-6 shadow-2xl space-y-4 ${
+                hasExistingDiagram ? 'border-teal-400' : 'border-emerald-400'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-1">
+                  {hasExistingDiagram ? (
+                    <div className="inline-flex items-center gap-1.5 rounded-full border border-teal-400 bg-teal-50 px-2.5 py-0.5 text-[11px] font-extrabold text-teal-900">
+                      <CheckCircle2 className="h-3.5 w-3.5 text-teal-700" />
+                      {modalDiagramDate
+                        ? `Diagram Added · ${modalDiagramDate.shortLabel} ${modalDiagramDate.timeText}`
+                        : 'Diagram Attached'}
+                    </div>
+                  ) : (
+                    <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500 bg-emerald-100 px-2.5 py-0.5 text-[11px] font-extrabold text-emerald-950">
+                      <span className="h-2 w-2 rounded-full bg-emerald-600" />
+                      Diagram Required · Not Added Yet
+                    </div>
+                  )}
+                  <h3 id="diagram-modal-title" className="font-display text-lg font-extrabold text-[#0B1F3A]">
+                    {hasExistingDiagram ? 'Review, Replace or Delete Diagram' : 'Missing Diagram Question Details'}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmDeleteDiagramId(null);
+                    setDiagramModalQ(null);
+                  }}
+                  className="rounded-lg border border-[#CBD5E1] p-1.5 text-[#475569] hover:bg-[#F1F5F9]"
+                  aria-label="Close"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
+                  <div className="text-[10px] font-bold uppercase text-[#64748B]">Subject</div>
+                  <div className="font-bold capitalize text-[#0B1F3A]">{diagramModalQ.subjectId}</div>
+                </div>
+                <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2.5">
+                  <div className="text-[10px] font-bold uppercase text-[#64748B]">Exam Year</div>
+                  <div className="font-mono font-bold text-amber-900">
+                    {diagramModalQ.examYear ?? 'Not specified'}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-2.5 sm:col-span-2">
+                  <div className="text-[10px] font-bold uppercase text-[#64748B]">Uploaded</div>
+                  <div className="font-semibold text-[#0B1F3A]">{modalDate.label}</div>
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs">
+                <div className="text-[10px] font-bold uppercase text-[#64748B]">Topic</div>
+                <div className="font-bold text-[#0B1F3A]">{modalTopic}</div>
+              </div>
+
+              {hasExistingDiagram && diagramModalQ.imageUrl && (
+                <div className="rounded-xl border border-teal-200 bg-teal-50/40 p-3 text-center">
+                  <div className="mb-2 text-[10px] font-bold uppercase tracking-wider text-teal-800">
+                    Current Uploaded Diagram
+                  </div>
+                  <img
+                    src={diagramModalQ.imageUrl}
+                    alt="Current question diagram"
+                    className="mx-auto max-h-64 w-auto max-w-full rounded-lg border border-[#CBD5E1] bg-white object-contain p-1.5"
+                  />
+                </div>
+              )}
+
+              {modalReason && (
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-900">
+                  {modalReason}
+                </div>
+              )}
+
+              <div className="space-y-2 rounded-xl border border-[#CBD5E1] bg-white p-4">
+                <div className="text-sm font-semibold text-[#0B1F3A] leading-relaxed">
+                  <MathText text={diagramModalQ.text} />
+                </div>
+                <div className="grid gap-1.5 sm:grid-cols-2 text-xs pt-1">
+                  {(['A', 'B', 'C', 'D'] as OptionKey[]).map((optKey) => (
+                    <div
+                      key={optKey}
+                      className={`rounded-md border px-2.5 py-1.5 ${
+                        diagramModalQ.correctAnswer === optKey
+                          ? 'border-emerald-300 bg-emerald-50 font-bold text-emerald-950'
+                          : 'border-[#E2E8F0] bg-[#F8FAFC] text-[#334155]'
+                      }`}
+                    >
+                      <span className="font-mono font-bold mr-1.5">{optKey}.</span>
+                      <MathText text={diagramModalQ.options[optKey]} />
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                {hasExistingDiagram ? (
+                  confirmDeleteDiagramId === diagramModalQ.id ? (
+                    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-red-300 bg-red-50 px-3 py-1.5">
+                      <span className="text-xs font-bold text-red-900">Delete this diagram?</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const updated = { ...diagramModalQ };
+                          delete updated.imageUrl;
+                          delete updated.diagramAddedAt;
+                          onUpsertQuestion(updated);
+                          setConfirmDeleteDiagramId(null);
+                          setDiagramModalQ(updated);
+                          setQActionMsg('Diagram deleted. Upload a new diagram below if needed.');
+                        }}
+                        className="rounded-md bg-red-600 px-2.5 py-1 text-xs font-bold text-white hover:bg-red-700"
+                      >
+                        Yes, Delete
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteDiagramId(null)}
+                        className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-700"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteDiagramId(diagramModalQ.id)}
+                      className="rounded-lg border border-red-300 bg-red-50 px-3.5 py-2 text-xs font-bold text-red-700 hover:bg-red-100"
+                    >
+                      Delete Diagram
+                    </button>
+                  )
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onUpsertQuestion({
+                        ...diagramModalQ,
+                        diagramRequired: false,
+                        diagramNote: undefined,
+                      });
+                      setDiagramModalQ(null);
+                      setQActionMsg('Dismissed missing-diagram flag for this question.');
+                    }}
+                    className="rounded-lg border border-[#CBD5E1] bg-white px-3.5 py-2 text-xs font-bold text-[#475569] hover:bg-[#F1F5F9]"
+                  >
+                    No Diagram Needed (Dismiss)
+                  </button>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700">
+                    <ImageIcon className="h-4 w-4" />
+                    {hasExistingDiagram ? 'Replace / Change Diagram' : 'Upload Diagram Image'}
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/jpg,image/webp,image/gif"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = '';
+                        if (!f) return;
+                        try {
+                          const dataUrl = await compressQuestionImage(f);
+                          const updated: Question = {
+                            ...diagramModalQ,
+                            imageUrl: dataUrl,
+                            diagramAddedAt: Date.now(),
+                            diagramRequired: false,
+                            diagramNote: undefined,
+                          };
+                          onUpsertQuestion(updated);
+                          setConfirmDeleteDiagramId(null);
+                          setDiagramModalQ(updated);
+                          setQActionMsg(
+                            hasExistingDiagram
+                              ? 'Diagram replaced and saved! Updated immediately for students.'
+                              : 'Diagram uploaded and saved! It now appears under "Diagram Added" and for students.'
+                          );
+                        } catch (err) {
+                          setQActionMsg(
+                            err instanceof Error ? err.message : 'Could not attach image.'
+                          );
+                        }
+                      }}
+                    />
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+    </div>
+  );
+}

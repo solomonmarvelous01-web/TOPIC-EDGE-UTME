@@ -1,0 +1,3227 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Ban,
+  Check,
+  CheckCheck,
+  CheckCircle2,
+  Clock,
+  Copy,
+  Crown,
+  Eye,
+  Headphones,
+  LogOut,
+  Megaphone,
+  MessageCircle,
+  Mic,
+  MicOff,
+  PhoneOff,
+  Play,
+  Plus,
+  Radio,
+  RotateCcw,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  Star,
+  Trash2,
+  Trophy,
+  UserCheck,
+  UserMinus,
+  UserPlus,
+  Users,
+  Volume2,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import {
+  CompetitionRound,
+  GroupMember,
+  GroupMessage,
+  GroupReadState,
+  Question,
+  StudyGroup,
+  StudyGroupSubject,
+  UserProfile,
+  VoiceParticipant,
+} from '../types';
+import {
+  OFFICIAL_COMPETITION_GROUP_ID,
+  OFFICIAL_GROUP_ID,
+  createOfficialCompetitionGroup,
+  createOfficialStudyGroup,
+  createStudyGroupRequest,
+  deleteGroupMessage,
+  fetchApprovedMemberCount,
+  getAuthIdToken,
+  joinStudyGroup,
+  joinVoiceParticipant,
+  leaveStudyGroup,
+  leaveVoiceParticipant,
+  markGroupMessagesSeen,
+  sendGroupMessage,
+  setStudyGroupLiveState,
+  setStudyGroupPostMode,
+  subscribeCompetitionRounds,
+  subscribeGroupMembers,
+  subscribeGroupMessages,
+  subscribeGroupReadStates,
+  subscribeStudyGroups,
+  subscribeVoiceParticipants,
+  updateGroupMemberStatus,
+} from '../lib/firebase';
+import { useOnlineStatus } from '../hooks/usePWA';
+import { getInitials } from '../utils/profileImage';
+import { checkPureEnglishText } from '../utils/englishModeration';
+import {
+  GroupStarTier,
+  OFFICIAL_BRAND_NAME,
+  OFFICIAL_COMPETITION_GROUP_NAME,
+  getGroupStarTier,
+  getPublicDisplayName,
+  isOfficialStudyGroup,
+} from '../utils/groupBadges';
+import { CompetitionPanel } from './CompetitionPanel';
+
+interface StudyChatPageProps {
+  user: UserProfile | null;
+  isAdmin: boolean;
+  isCloudSignedIn: boolean;
+  initialGroupId?: string | null;
+  allQuestions?: Question[];
+  cloudUsers?: UserProfile[];
+  onRequireLogin: () => void;
+  onGoPractice: () => void;
+}
+
+const SUBJECT_LABELS: Record<StudyGroupSubject, string> = {
+  all: 'All Science Subjects',
+  biology: 'Biology',
+  chemistry: 'Chemistry',
+  physics: 'Physics',
+  english: 'English Language',
+  mathematics: 'Mathematics',
+};
+
+const MAX_VOICE_NOTE_SECONDS = 45;
+const MAX_LISTENERS = 200;
+
+function StarIcons({ count, className = 'h-2.5 w-2.5' }: { count: number; className?: string }) {
+  if (count <= 0) return null;
+  return (
+    <span className="inline-flex items-center gap-0.5" aria-label={`${count} stars`}>
+      {Array.from({ length: count }).map((_, i) => (
+        <Star key={i} className={`${className} fill-current`} />
+      ))}
+    </span>
+  );
+}
+
+function StarBadge({ tier }: { tier: GroupStarTier }) {
+  if (tier.badgeTone === 'official') {
+    return (
+      <span className="shrink-0 inline-flex items-center gap-1 rounded-full bg-[#0B1F3A] border border-[#D4A017] px-2.5 py-0.5 text-[10px] font-bold text-[#FDE047]">
+        <StarIcons count={3} />
+        Official Verified
+      </span>
+    );
+  }
+  if (tier.badgeTone === 'verified3') {
+    return (
+      <span className="shrink-0 inline-flex items-center gap-1 rounded-full bg-amber-100 border border-amber-400 px-2.5 py-0.5 text-[10px] font-bold text-amber-950">
+        <StarIcons count={3} />
+        Verified (2k+)
+      </span>
+    );
+  }
+  if (tier.badgeTone === 'verified2') {
+    return (
+      <span className="shrink-0 inline-flex items-center gap-1 rounded-full bg-emerald-100 border border-emerald-400 px-2.5 py-0.5 text-[10px] font-bold text-emerald-950">
+        <StarIcons count={2} />
+        Verified (500+)
+      </span>
+    );
+  }
+  if (tier.badgeTone === 'verified1') {
+    return (
+      <span className="shrink-0 inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-300 px-2.5 py-0.5 text-[10px] font-bold text-emerald-900">
+        <StarIcons count={1} />
+        Verified (200+)
+      </span>
+    );
+  }
+  return (
+    <span className="shrink-0 inline-flex items-center gap-1 rounded-full bg-sky-50 border border-sky-200 px-2 py-0.5 text-[10px] font-bold text-sky-800">
+      <CheckCircle2 className="h-3 w-3" /> Accepted
+    </span>
+  );
+}
+
+function Avatar({
+  name,
+  photoUrl,
+  size = 'sm',
+  ringClass = '',
+}: {
+  name: string;
+  photoUrl?: string;
+  size?: 'xs' | 'sm' | 'md' | 'lg';
+  ringClass?: string;
+}) {
+  const dim =
+    size === 'lg'
+      ? 'h-28 w-28 sm:h-32 sm:w-32 text-3xl'
+      : size === 'md'
+      ? 'h-12 w-12 text-base'
+      : size === 'xs'
+      ? 'h-7 w-7 text-[10px]'
+      : 'h-9 w-9 text-xs';
+  return (
+    <div
+      className={`${dim} ${ringClass} shrink-0 overflow-hidden rounded-full bg-[#0B1F3A] flex items-center justify-center font-display font-bold text-[#FDE047] border border-white shadow-sm`}
+    >
+      {photoUrl ? (
+        <img src={photoUrl} alt={name} className="h-full w-full object-cover" />
+      ) : (
+        getInitials(name)
+      )}
+    </div>
+  );
+}
+
+function formatTime(ts: number): string {
+  try {
+    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
+function formatDuration(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  const mins = Math.floor(s / 60);
+  const secs = s % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function pickSupportedAudioMime(): string {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+    return '';
+  }
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/mp4',
+    'audio/ogg;codecs=opus',
+  ];
+  return candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+}
+
+function createSafeMediaRecorder(stream: MediaStream, bitsPerSecond = 24000): MediaRecorder {
+  const mime = pickSupportedAudioMime();
+  if (mime) {
+    try {
+      return new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: bitsPerSecond });
+    } catch {
+      try {
+        return new MediaRecorder(stream, { mimeType: mime });
+      } catch {
+        // fall through to default
+      }
+    }
+  }
+  return new MediaRecorder(stream);
+}
+
+async function requestMicStreamWithTimeout(timeoutMs = 7000): Promise<MediaStream> {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error('MIC_UNSUPPORTED');
+  }
+  let timedOut = false;
+  let timerId = 0;
+  const micPromise = navigator.mediaDevices.getUserMedia({ audio: true });
+  const timeoutPromise = new Promise<MediaStream>((_, reject) => {
+    timerId = window.setTimeout(() => {
+      timedOut = true;
+      reject(new Error('MIC_TIMEOUT'));
+    }, timeoutMs);
+  });
+  try {
+    const stream = await Promise.race([micPromise, timeoutPromise]);
+    window.clearTimeout(timerId);
+    return stream;
+  } catch (err) {
+    window.clearTimeout(timerId);
+    if (timedOut) {
+      // Stop any late-resolving stream so the mic indicator doesn't leak
+      void micPromise.then((s) => s.getTracks().forEach((t) => t.stop())).catch(() => {});
+    }
+    throw err;
+  }
+}
+
+function formatMicErrorMessage(err: unknown): string {
+  const code = err instanceof Error ? err.message : '';
+  const name = err instanceof Error ? err.name : '';
+  if (code === 'MIC_UNSUPPORTED') {
+    return 'Microphone access is not available in this view. Tap "Pick Audio" to send a voice clip, or open the app in Chrome / Safari.';
+  }
+  if (code === 'MIC_TIMEOUT') {
+    return 'Your browser took too long to open the microphone. Refresh the page, allow mic access in your address bar, or tap "Pick Audio" below.';
+  }
+  if (name === 'NotAllowedError' || name === 'SecurityError') {
+    return 'Microphone permission is blocked by this window/browser. Allow Microphone for this site (lock icon in the address bar) and refresh, or tap "Pick Audio" below.';
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return 'No microphone was found on this device. You can still tap "Pick Audio" to send a voice note.';
+  }
+  return 'Could not open the microphone right now. Tap "Try Again" or use "Pick Audio" below.';
+}
+
+function buildVoiceWsUrl(): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/api/voice-ws`;
+}
+
+export function StudyChatPage({
+  user,
+  isAdmin,
+  isCloudSignedIn,
+  initialGroupId = null,
+  allQuestions = [],
+  cloudUsers = [],
+  onRequireLogin,
+  onGoPractice,
+}: StudyChatPageProps) {
+  const isOnline = useOnlineStatus();
+  const [groups, setGroups] = useState<StudyGroup[]>([]);
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(initialGroupId);
+  const [subjectFilter, setSubjectFilter] = useState<'all' | StudyGroupSubject>('all');
+  const [officialBusy, setOfficialBusy] = useState(false);
+  const [competitionBusy, setCompetitionBusy] = useState(false);
+  const [competitionRounds, setCompetitionRounds] = useState<CompetitionRound[]>([]);
+  const [competitionTab, setCompetitionTab] = useState<'competition' | 'chat'>('competition');
+
+  const [members, setMembers] = useState<GroupMember[]>([]);
+  const [messages, setMessages] = useState<GroupMessage[]>([]);
+  const [readStates, setReadStates] = useState<GroupReadState[]>([]);
+  const [voiceParticipants, setVoiceParticipants] = useState<VoiceParticipant[]>([]);
+  const [groupCounts, setGroupCounts] = useState<Record<string, number>>({});
+  const [viewersModalMsg, setViewersModalMsg] = useState<GroupMessage | null>(null);
+  const lastSeenWriteRef = useRef<number>(0);
+
+  // Live subscription to weekly Saturday competition rounds (for winner banner + Competition tab)
+  useEffect(() => {
+    if (!isOnline || !isCloudSignedIn) return;
+    const unsub = subscribeCompetitionRounds((list) => {
+      setCompetitionRounds(list);
+    });
+    return () => unsub();
+  }, [isOnline, isCloudSignedIn]);
+
+  // Reset to Competition tab whenever opening the official Competition group
+  useEffect(() => {
+    if (activeGroupId === OFFICIAL_COMPETITION_GROUP_ID) {
+      setCompetitionTab('competition');
+    }
+  }, [activeGroupId]);
+
+  const latestWinnerRound = useMemo(
+    () => competitionRounds.find((r) => r.winner && r.winner.uid) || null,
+    [competitionRounds]
+  );
+
+  const [notice, setNotice] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [createForm, setCreateForm] = useState({
+    name: '',
+    subject: 'biology' as StudyGroupSubject,
+    description: '',
+    reason: '',
+    plannedMembers: '50',
+  });
+  const [createBusy, setCreateBusy] = useState(false);
+
+  // Composer state
+  const [draftText, setDraftText] = useState('');
+  const [sending, setSending] = useState(false);
+  const [startingRec, setStartingRec] = useState(false);
+  const [micError, setMicError] = useState('');
+  const [recording, setRecording] = useState(false);
+  const [recSeconds, setRecSeconds] = useState(0);
+  const [recordedAudioUrl, setRecordedAudioUrl] = useState<string | null>(null);
+  const [recordedDuration, setRecordedDuration] = useState(0);
+  const mediaRecRef = useRef<MediaRecorder | null>(null);
+  const recStreamRef = useRef<MediaStream | null>(null);
+  const recChunksRef = useRef<Blob[]>([]);
+  const recTimerRef = useRef<number | null>(null);
+  const micCancelledRef = useRef(false);
+  const audioFileInputRef = useRef<HTMLInputElement | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+
+  // Owner-only Nigerian Male AI Voice Studio state
+  const [showAiVoicePanel, setShowAiVoicePanel] = useState(false);
+  const [aiVoiceMode, setAiVoiceMode] = useState<'text' | 'audio'>('text');
+  const [aiVoiceText, setAiVoiceText] = useState('');
+  const [aiVoiceActor, setAiVoiceActor] = useState<'Charon' | 'Fenrir' | 'Puck'>('Charon');
+  const [aiVoiceBusy, setAiVoiceBusy] = useState(false);
+  const [aiVoiceError, setAiVoiceError] = useState('');
+  const [aiVoicePreview, setAiVoicePreview] = useState<{
+    audioUrl: string;
+    transcript: string;
+    durationSec: number;
+  } | null>(null);
+
+  // Live Voice Room state
+  const [voiceModalOpen, setVoiceModalOpen] = useState(false);
+  const [showGoLiveTitleModal, setShowGoLiveTitleModal] = useState(false);
+  const [goLiveTitle, setGoLiveTitle] = useState('');
+  const [goLiveError, setGoLiveError] = useState('');
+  const [startingLive, setStartingLive] = useState(false);
+  const [liveElapsedSec, setLiveElapsedSec] = useState(0);
+  const [inVoiceRole, setInVoiceRole] = useState<'host' | 'listener' | null>(null);
+  const [hostMuted, setHostMuted] = useState(false);
+  const [wsListenerCount, setWsListenerCount] = useState(0);
+  const [wsHostOnline, setWsHostOnline] = useState(false);
+  const [wsHostMuted, setWsHostMuted] = useState(false);
+  const [audioStatusMsg, setAudioStatusMsg] = useState('');
+  const voiceWsRef = useRef<WebSocket | null>(null);
+  const hostMicStreamRef = useRef<MediaStream | null>(null);
+  const hostMicRecRef = useRef<MediaRecorder | null>(null);
+  const mseSourceRef = useRef<MediaSource | null>(null);
+  const mseBufferRef = useRef<SourceBuffer | null>(null);
+  const mseQueueRef = useRef<ArrayBuffer[]>([]);
+  const listenerAudioRef = useRef<HTMLAudioElement | null>(null);
+  const listenerMimeRef = useRef<string>('audio/webm;codecs=opus');
+
+  // Moderation & Members Modal state
+  const [showMembersModal, setShowMembersModal] = useState(false);
+  const [membersTab, setMembersTab] = useState<'approved' | 'pending' | 'removed'>('approved');
+  const [memberActionBusy, setMemberActionBusy] = useState<string | null>(null);
+  const [moderationError, setModerationError] = useState<{ reason: string; suggestion?: string } | null>(null);
+  const [checkingModeration, setCheckingModeration] = useState(false);
+  const [inviteCopied, setInviteCopied] = useState(false);
+  const [urlInviteMeta, setUrlInviteMeta] = useState<{ groupId: string; uid: string; name: string } | null>(null);
+
+  const showNotice = (type: 'ok' | 'err', msg: string) => {
+    setNotice({ type, msg });
+    window.setTimeout(() => setNotice(null), 5000);
+  };
+
+  // Support group invite links (?group=<id>&invUid=<uid>&invName=<name>)
+  useEffect(() => {
+    if (initialGroupId) {
+      setActiveGroupId(initialGroupId);
+      return;
+    }
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const gid = (params.get('group') || '').trim();
+      const invUid = (params.get('invUid') || '').trim();
+      const invName = (params.get('invName') || '').trim();
+      if (gid && /^[a-zA-Z0-9_-]{3,128}$/.test(gid)) {
+        setActiveGroupId(gid);
+        if (invUid && invName) {
+          setUrlInviteMeta({ groupId: gid, uid: invUid.slice(0, 128), name: invName.slice(0, 80) });
+        }
+      }
+    } catch {
+      // ignore URL parsing issues
+    }
+  }, [initialGroupId]);
+
+  // Subscribe to approved groups + current user's own pending/rejected requests
+  useEffect(() => {
+    if (!isOnline) return;
+    const unsub = subscribeStudyGroups({
+      uid: user?.uid || null,
+      isAdmin,
+      onUpdate: setGroups,
+    });
+    return () => unsub();
+  }, [isOnline, user?.uid, isAdmin]);
+
+  const activeGroup = useMemo(
+    () => groups.find((g) => g.id === activeGroupId) || null,
+    [groups, activeGroupId]
+  );
+
+  // Subscribe to members, messages, read receipts, and voice room participants when inside an approved group
+  useEffect(() => {
+    if (!activeGroup || activeGroup.status !== 'approved' || !isOnline || !isCloudSignedIn) {
+      setMembers([]);
+      setMessages([]);
+      setReadStates([]);
+      setVoiceParticipants([]);
+      return;
+    }
+    const unsubMem = subscribeGroupMembers(activeGroup.id, setMembers);
+    const unsubMsg = subscribeGroupMessages(activeGroup.id, setMessages);
+    const unsubRead = subscribeGroupReadStates(activeGroup.id, setReadStates);
+    const unsubVoice = subscribeVoiceParticipants(activeGroup.id, setVoiceParticipants);
+    return () => {
+      unsubMem();
+      unsubMsg();
+      unsubRead();
+      unsubVoice();
+    };
+  }, [activeGroup?.id, activeGroup?.status, isOnline, isCloudSignedIn]);
+
+  // Fetch exact approved member counts cheaply (getCountFromServer) for automatic 200/500/2000 star tiers
+  useEffect(() => {
+    if (!isOnline || !isCloudSignedIn) return;
+    const approvedIds = groups.filter((g) => g.status === 'approved').map((g) => g.id);
+    if (approvedIds.length === 0) return;
+    let cancelled = false;
+    void Promise.all(
+      approvedIds.slice(0, 30).map(async (id) => ({
+        id,
+        count: await fetchApprovedMemberCount(id),
+      }))
+    ).then((rows) => {
+      if (cancelled) return;
+      setGroupCounts((prev) => {
+        const next = { ...prev };
+        for (const r of rows) next[r.id] = r.count;
+        return next;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [groups.length, isOnline, isCloudSignedIn]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages.length]);
+
+  // Debounced WhatsApp-style seen receipt write when viewing messages inside an approved group
+  useEffect(() => {
+    if (!activeGroup || activeGroup.status !== 'approved' || !isOnline || !isCloudSignedIn || !user) {
+      return;
+    }
+    if (messages.length === 0) return;
+    const nowTs = Date.now();
+    const waitMs = Math.max(0, 2500 - (nowTs - lastSeenWriteRef.current));
+    const timer = window.setTimeout(() => {
+      lastSeenWriteRef.current = Date.now();
+      const isOff = Boolean(isAdmin && isOfficialStudyGroup(activeGroup));
+      void markGroupMessagesSeen({
+        groupId: activeGroup.id,
+        user,
+        isOfficial: isOff || isAdmin,
+      });
+    }, waitMs);
+    return () => window.clearTimeout(timer);
+  }, [activeGroup?.id, activeGroup?.status, messages.length, isOnline, isCloudSignedIn, user?.uid, isAdmin]);
+
+  // Live timer ticking while hosting a voice lesson (works even with 0 listeners joined!)
+  useEffect(() => {
+    if (inVoiceRole !== 'host') {
+      setLiveElapsedSec(0);
+      return;
+    }
+    const started = activeGroup?.liveStartedAt || Date.now();
+    setLiveElapsedSec(Math.max(0, Math.floor((Date.now() - started) / 1000)));
+    const id = window.setInterval(() => {
+      setLiveElapsedSec((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [inVoiceRole, activeGroup?.liveStartedAt]);
+
+  const approvedGroups = useMemo(
+    () =>
+      groups
+        .filter((g) => g.status === 'approved')
+        .filter((g) => subjectFilter === 'all' || g.subject === subjectFilter || g.subject === 'all'),
+    [groups, subjectFilter]
+  );
+
+  const myPendingOrRejected = useMemo(
+    () =>
+      user ? groups.filter((g) => g.creatorUid === user.uid && g.status !== 'approved') : [],
+    [groups, user]
+  );
+
+  const isHostOfActive = Boolean(
+    activeGroup && user && (isAdmin || activeGroup.creatorUid === user.uid)
+  );
+  const myMemberRecord = useMemo(
+    () => (user ? members.find((m) => m.uid === user.uid) || null : null),
+    [members, user]
+  );
+  const approvedMembers = useMemo(
+    () => members.filter((m) => m.status === 'approved'),
+    [members]
+  );
+  const pendingMembers = useMemo(
+    () => members.filter((m) => m.status === 'pending'),
+    [members]
+  );
+  const removedMembers = useMemo(
+    () => members.filter((m) => m.status === 'removed'),
+    [members]
+  );
+  const isApprovedMemberOfActive = Boolean(
+    activeGroup && user && (isHostOfActive || myMemberRecord?.status === 'approved')
+  );
+  const isPendingMemberOfActive = Boolean(
+    !isHostOfActive && myMemberRecord?.status === 'pending'
+  );
+  const isRemovedFromActive = Boolean(
+    !isHostOfActive && myMemberRecord?.status === 'removed'
+  );
+  const isOfficialGroup = Boolean(isOfficialStudyGroup(activeGroup));
+  const isCompetitionGroup = Boolean(
+    activeGroup && activeGroup.id === OFFICIAL_COMPETITION_GROUP_ID
+  );
+  const isAnnouncementsOnly = activeGroup?.postMode === 'announcements';
+  const activeApprovedCount = activeGroup
+    ? Math.max(groupCounts[activeGroup.id] || 0, approvedMembers.length)
+    : 0;
+  const activeStarTier = getGroupStarTier(activeApprovedCount, isOfficialGroup);
+  const activeHostDisplayName = activeGroup
+    ? getPublicDisplayName(activeGroup.creatorName, isOfficialGroup)
+    : '';
+  const activeLiveHostDisplayName = activeGroup
+    ? getPublicDisplayName(
+        activeGroup.liveHostName || activeGroup.creatorName,
+        isOfficialGroup
+      )
+    : '';
+
+  // Cleanup microphone & voice socket on unmount
+  const stopVoiceSession = async (groupId?: string, alsoEndLive = false) => {
+    if (hostMicRecRef.current && hostMicRecRef.current.state !== 'inactive') {
+      try {
+        hostMicRecRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    hostMicRecRef.current = null;
+    if (hostMicStreamRef.current) {
+      hostMicStreamRef.current.getTracks().forEach((t) => t.stop());
+      hostMicStreamRef.current = null;
+    }
+    if (voiceWsRef.current) {
+      try {
+        if (alsoEndLive && voiceWsRef.current.readyState === WebSocket.OPEN) {
+          voiceWsRef.current.send(JSON.stringify({ type: 'host-end' }));
+        } else if (voiceWsRef.current.readyState === WebSocket.OPEN) {
+          voiceWsRef.current.send(JSON.stringify({ type: 'leave' }));
+        }
+        voiceWsRef.current.close();
+      } catch {
+        // ignore
+      }
+      voiceWsRef.current = null;
+    }
+    mseQueueRef.current = [];
+    mseBufferRef.current = null;
+    mseSourceRef.current = null;
+    if (listenerAudioRef.current) {
+      listenerAudioRef.current.pause();
+      listenerAudioRef.current.src = '';
+    }
+    const targetGroupId = groupId || activeGroup?.id;
+    if (targetGroupId && user) {
+      await leaveVoiceParticipant(targetGroupId, user.uid);
+      if (alsoEndLive) {
+        await setStudyGroupLiveState({
+          groupId: targetGroupId,
+          isLive: false,
+          liveTitle: '',
+          host: user,
+        });
+      }
+    }
+    setInVoiceRole(null);
+    setHostMuted(false);
+    setWsHostOnline(false);
+    setAudioStatusMsg('');
+  };
+
+  useEffect(() => {
+    return () => {
+      void stopVoiceSession();
+      if (recTimerRef.current) window.clearInterval(recTimerRef.current);
+      if (recStreamRef.current) recStreamRef.current.getTracks().forEach((t) => t.stop());
+    };
+  }, []);
+
+  // Append incoming MSE audio buffers safely
+  const flushMseQueue = () => {
+    const sb = mseBufferRef.current;
+    if (!sb || sb.updating || mseQueueRef.current.length === 0) return;
+    const chunk = mseQueueRef.current.shift();
+    if (!chunk) return;
+    try {
+      sb.appendBuffer(chunk);
+    } catch {
+      // Ignore transient buffer append errors on slow mobile connections
+    }
+  };
+
+  const setupListenerMse = (mimeType: string) => {
+    const audioEl = listenerAudioRef.current;
+    if (!audioEl || typeof MediaSource === 'undefined') {
+      setAudioStatusMsg('Connected to live room (browser audio playback limited here).');
+      return;
+    }
+    const chosen = MediaSource.isTypeSupported(mimeType)
+      ? mimeType
+      : MediaSource.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus'
+      : MediaSource.isTypeSupported('audio/webm')
+      ? 'audio/webm'
+      : '';
+    if (!chosen) {
+      setAudioStatusMsg('Connected to live room. Use Chrome/Edge/Android for live voice playback.');
+      return;
+    }
+    try {
+      const ms = new MediaSource();
+      mseSourceRef.current = ms;
+      mseQueueRef.current = [];
+      audioEl.src = URL.createObjectURL(ms);
+      ms.addEventListener('sourceopen', () => {
+        try {
+          const sb = ms.addSourceBuffer(chosen);
+          sb.mode = 'sequence';
+          sb.addEventListener('updateend', flushMseQueue);
+          mseBufferRef.current = sb;
+          flushMseQueue();
+          audioEl.play().catch(() => {
+            setAudioStatusMsg('Tap Unmute / Play below to hear the live lesson.');
+          });
+        } catch {
+          setAudioStatusMsg('Live audio stream connected.');
+        }
+      });
+    } catch {
+      setAudioStatusMsg('Live audio stream connected.');
+    }
+  };
+
+  const openVoiceSocket = async (roomId: string, role: 'host' | 'listener') => {
+    const idToken = await getAuthIdToken();
+    if (!idToken) {
+      showNotice('err', 'Please sign in with your verified account to join live voice lessons.');
+      return null;
+    }
+    const ws = new WebSocket(buildVoiceWsUrl());
+    ws.binaryType = 'arraybuffer';
+    voiceWsRef.current = ws;
+
+    ws.onopen = () => {
+      ws.send(
+        JSON.stringify({
+          type: 'join',
+          roomId,
+          role,
+          idToken,
+          userId: user?.uid || 'guest',
+          name: isAdmin ? OFFICIAL_BRAND_NAME : user?.fullName || 'Student',
+        })
+      );
+      if (role === 'listener') {
+        setupListenerMse(listenerMimeRef.current);
+      }
+    };
+
+    ws.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer) {
+        if (role === 'listener' && mseBufferRef.current) {
+          mseQueueRef.current.push(ev.data);
+          flushMseQueue();
+        }
+        return;
+      }
+      try {
+        const msg = JSON.parse(String(ev.data)) as {
+          type?: string;
+          hostOnline?: boolean;
+          hostMuted?: boolean;
+          listenerCount?: number;
+          mimeType?: string;
+          message?: string;
+        };
+        if (msg.type === 'room-state') {
+          setWsListenerCount(Number(msg.listenerCount || 0));
+          setWsHostOnline(Boolean(msg.hostOnline));
+          setWsHostMuted(Boolean(msg.hostMuted));
+        } else if (msg.type === 'host-mime' && role === 'listener' && msg.mimeType) {
+          listenerMimeRef.current = msg.mimeType;
+          if (!mseSourceRef.current) {
+            setupListenerMse(msg.mimeType);
+          }
+        } else if (msg.type === 'room-full') {
+          showNotice('err', msg.message || 'This live voice lesson is full (200 listeners).');
+          void stopVoiceSession(roomId);
+        } else if (msg.type === 'auth-error') {
+          showNotice('err', msg.message || 'Not authorized for this live voice room.');
+          void stopVoiceSession(roomId);
+        } else if (msg.type === 'kicked') {
+          showNotice('err', msg.message || 'You were removed from the live lesson by the group host.');
+          setVoiceModalOpen(false);
+          void stopVoiceSession(roomId);
+        } else if (msg.type === 'lesson-ended') {
+          showNotice('ok', 'The host has ended the live voice lesson.');
+          void stopVoiceSession(roomId);
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    ws.onerror = () => {
+      setAudioStatusMsg('Connection interrupted. Check your mobile data and rejoin.');
+    };
+    return ws;
+  };
+
+  const handleStartLiveHost = async () => {
+    if (!activeGroup || !user || !isHostOfActive) return;
+    setGoLiveError('');
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setGoLiveError(formatMicErrorMessage(new Error('MIC_UNSUPPORTED')));
+      return;
+    }
+    setStartingLive(true);
+    let stream: MediaStream | null = null;
+    try {
+      setAudioStatusMsg('Opening microphone...');
+      stream = await requestMicStreamWithTimeout(7000);
+      hostMicStreamRef.current = stream;
+
+      const title = goLiveTitle.trim() || `${SUBJECT_LABELS[activeGroup.subject]} Live Lesson`;
+      const res = await setStudyGroupLiveState({
+        groupId: activeGroup.id,
+        isLive: true,
+        liveTitle: title,
+        host: user,
+        isOfficialHost: isAdmin || isOfficialGroup,
+      });
+      if (!res.ok) {
+        stream.getTracks().forEach((t) => t.stop());
+        hostMicStreamRef.current = null;
+        setGoLiveError(res.error || 'Could not start live lesson. Check your connection and try again.');
+        setAudioStatusMsg('');
+        setStartingLive(false);
+        return;
+      }
+
+      // Immediately open Live Stage — works cleanly even with 0 listeners joined!
+      setShowGoLiveTitleModal(false);
+      setVoiceModalOpen(true);
+      setInVoiceRole('host');
+      setHostMuted(false);
+      setLiveElapsedSec(0);
+      setWsListenerCount(0);
+      setWsHostOnline(true);
+      setWsHostMuted(false);
+      setAudioStatusMsg('You are LIVE (voice only). Waiting for students to join...');
+      setStartingLive(false);
+
+      void joinVoiceParticipant({
+        groupId: activeGroup.id,
+        user,
+        isHost: true,
+        isOfficial: isAdmin || isOfficialGroup,
+      });
+
+      const ws = await openVoiceSocket(activeGroup.id, 'host');
+      if (!ws) {
+        setAudioStatusMsg('Live room open, but audio relay could not sign in. Try ending and restarting.');
+        return;
+      }
+
+      try {
+        const recorder = createSafeMediaRecorder(stream, 24000);
+        hostMicRecRef.current = recorder;
+
+        const sendMime = () => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'host-mime',
+                mimeType: recorder.mimeType || pickSupportedAudioMime() || 'audio/webm',
+              })
+            );
+          }
+        };
+        if (ws.readyState === WebSocket.OPEN) {
+          sendMime();
+        } else {
+          ws.addEventListener('open', sendMime);
+        }
+
+        recorder.ondataavailable = (ev) => {
+          if (ev.data.size > 0 && ws.readyState === WebSocket.OPEN) {
+            ev.data.arrayBuffer().then((buf) => {
+              if (ws.readyState === WebSocket.OPEN) ws.send(buf);
+            }).catch(() => {});
+          }
+        };
+        recorder.start(400);
+        setAudioStatusMsg('You are LIVE (voice only). Microphone is broadcasting clearly.');
+      } catch {
+        setAudioStatusMsg('You are LIVE. Your browser limited live audio encoding, but students can see your room.');
+      }
+    } catch (err) {
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+        hostMicStreamRef.current = null;
+      }
+      setAudioStatusMsg('');
+      setStartingLive(false);
+      setGoLiveError(formatMicErrorMessage(err));
+    }
+  };
+
+  const handleToggleHostMute = () => {
+    const next = !hostMuted;
+    setHostMuted(next);
+    hostMicStreamRef.current?.getAudioTracks().forEach((t) => {
+      t.enabled = !next;
+    });
+    if (voiceWsRef.current?.readyState === WebSocket.OPEN) {
+      voiceWsRef.current.send(JSON.stringify({ type: 'host-mute', muted: next }));
+    }
+  };
+
+  const handleJoinAsListener = async () => {
+    if (!activeGroup || !user) {
+      onRequireLogin();
+      return;
+    }
+    if (isRemovedFromActive) {
+      showNotice('err', 'You have been removed from this group by the host.');
+      return;
+    }
+    if (!isApprovedMemberOfActive) {
+      showNotice(
+        'err',
+        isPendingMemberOfActive
+          ? 'Your request to join is waiting for the group host to accept you.'
+          : 'Request to join this group first so the host can accept you.'
+      );
+      return;
+    }
+    if (voiceParticipants.length >= MAX_LISTENERS) {
+      showNotice('err', `This live room is full (${MAX_LISTENERS} listeners max).`);
+      return;
+    }
+    setVoiceModalOpen(true);
+    setInVoiceRole('listener');
+    setAudioStatusMsg('Connecting to live voice lesson...');
+    await joinVoiceParticipant({
+      groupId: activeGroup.id,
+      user,
+      isHost: false,
+      isOfficial: isAdmin,
+    });
+    await openVoiceSocket(activeGroup.id, 'listener');
+  };
+
+  const handleRequestJoinGroup = async () => {
+    if (!activeGroup || !user || !isCloudSignedIn) {
+      onRequireLogin();
+      return;
+    }
+    const invitedBy =
+      urlInviteMeta && urlInviteMeta.groupId === activeGroup.id && urlInviteMeta.uid !== user.uid
+        ? { uid: urlInviteMeta.uid, name: urlInviteMeta.name }
+        : undefined;
+    const res = await joinStudyGroup({
+      groupId: activeGroup.id,
+      user,
+      approveDirectly: isHostOfActive,
+      asOfficial: isAdmin,
+      invitedBy,
+    });
+    if (res.ok) {
+      showNotice(
+        'ok',
+        res.status === 'approved'
+          ? 'You joined the group.'
+          : 'Join request sent! Waiting for the group host to accept you.'
+      );
+    } else {
+      showNotice('err', res.error || 'Could not send join request. Make sure your email is verified.');
+    }
+  };
+
+  const handleModerateMember = async (
+    member: GroupMember,
+    nextStatus: 'approved' | 'removed' | 'decline'
+  ) => {
+    if (!activeGroup || !isHostOfActive) return;
+    setMemberActionBusy(member.uid);
+    if (nextStatus === 'decline') {
+      await leaveStudyGroup(activeGroup.id, member.uid);
+      showNotice('ok', `Declined join request from ${member.name}.`);
+    } else {
+      const res = await updateGroupMemberStatus({
+        groupId: activeGroup.id,
+        memberUid: member.uid,
+        status: nextStatus,
+      });
+      if (res.ok) {
+        if (nextStatus === 'removed') {
+          await leaveVoiceParticipant(activeGroup.id, member.uid);
+          if (voiceWsRef.current?.readyState === WebSocket.OPEN) {
+            voiceWsRef.current.send(
+              JSON.stringify({ type: 'kick-listener', userId: member.uid })
+            );
+          }
+          showNotice('ok', `Removed ${member.name} from the group.`);
+        } else {
+          showNotice('ok', `${member.name} is now approved in the group!`);
+        }
+      } else {
+        showNotice('err', res.error || 'Could not update member.');
+      }
+    }
+    setMemberActionBusy(null);
+  };
+
+  const handleCopyInviteLink = async () => {
+    if (!activeGroup || !user) return;
+    const url = `${window.location.origin}/?group=${encodeURIComponent(activeGroup.id)}&invUid=${encodeURIComponent(user.uid)}&invName=${encodeURIComponent(user.fullName)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setInviteCopied(true);
+      showNotice('ok', 'Invite link copied! Anyone you invite must still be accepted by the group host.');
+      window.setTimeout(() => setInviteCopied(false), 2500);
+    } catch {
+      showNotice('err', 'Could not copy link right now.');
+    }
+  };
+
+  // Voice Note Recording — fast {audio:true}, 7s timeout, never hangs on "Opening microphone…"
+  const cancelOpeningMic = () => {
+    micCancelledRef.current = true;
+    setStartingRec(false);
+    setMicError('');
+    if (recStreamRef.current) {
+      recStreamRef.current.getTracks().forEach((t) => t.stop());
+      recStreamRef.current = null;
+    }
+  };
+
+  const handleAudioFilePick = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setMicError('');
+    setModerationError(null);
+    const maxBytes = isAdmin ? 4_500_000 : 320_000;
+    if (file.size > maxBytes) {
+      setMicError(
+        isAdmin
+          ? 'Audio file is too large (max ~4.5 MB).'
+          : 'Audio clip is too large. Please pick a voice note under 30 seconds.'
+      );
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = String(reader.result || '');
+      if (!url.startsWith('data:audio/')) {
+        setMicError('Please select a valid audio file (MP3, M4A, WAV, or WebM).');
+        return;
+      }
+      setRecordedAudioUrl(url);
+      setRecordedDuration(Math.max(1, Math.min(MAX_VOICE_NOTE_SECONDS, Math.round(file.size / 12000))));
+    };
+    reader.onerror = () => {
+      setMicError('Could not read that audio file. Please try another clip.');
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const startVoiceNoteRecording = async () => {
+    if (!user || !isCloudSignedIn) {
+      onRequireLogin();
+      return;
+    }
+    if (startingRec) {
+      cancelOpeningMic();
+      return;
+    }
+    if (recording) return;
+    setMicError('');
+    setModerationError(null);
+    setAiVoiceError('');
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setMicError(formatMicErrorMessage(new Error('MIC_UNSUPPORTED')));
+      return;
+    }
+
+    micCancelledRef.current = false;
+    setStartingRec(true);
+    try {
+      const stream = await requestMicStreamWithTimeout(7000);
+      if (micCancelledRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      recStreamRef.current = stream;
+      recChunksRef.current = [];
+      setRecordedAudioUrl(null);
+      setRecSeconds(0);
+
+      const rec = createSafeMediaRecorder(stream, isAdmin ? 32000 : 20000);
+      mediaRecRef.current = rec;
+
+      const startedAt = Date.now();
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recChunksRef.current.push(ev.data);
+      };
+      rec.onerror = () => {
+        stopVoiceNoteRecording();
+        setMicError('Recording interrupted. Tap the mic and try again.');
+      };
+      rec.onstop = () => {
+        const dur = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+        setRecordedDuration(Math.min(MAX_VOICE_NOTE_SECONDS, dur));
+        const chunkType = rec.mimeType || pickSupportedAudioMime() || 'audio/webm';
+        const blob = new Blob(recChunksRef.current, { type: chunkType });
+        stream.getTracks().forEach((t) => t.stop());
+        recStreamRef.current = null;
+        if (blob.size < 200) {
+          setMicError('Voice note was too short. Tap the mic, speak clearly, then tap Stop.');
+          setRecordedAudioUrl(null);
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+          const url = String(reader.result || '');
+          // Owner can record slightly longer when converting to Nigerian male AI voice (saved on server disk)
+          const maxDataUrlLen = isAdmin ? 6_000_000 : 440000;
+          if (url.length > maxDataUrlLen) {
+            setMicError('Voice note is too long. Please keep it under 30 seconds.');
+            setRecordedAudioUrl(null);
+          } else {
+            setRecordedAudioUrl(url);
+          }
+        };
+        reader.onerror = () => {
+          setMicError('Could not read your voice recording. Please try again.');
+        };
+        reader.readAsDataURL(blob);
+      };
+
+      // Timeslice 250ms flushes audio immediately so short voice notes always work cleanly
+      rec.start(250);
+      setStartingRec(false);
+      setRecording(true);
+      recTimerRef.current = window.setInterval(() => {
+        setRecSeconds((s) => {
+          if (s + 1 >= MAX_VOICE_NOTE_SECONDS) {
+            stopVoiceNoteRecording();
+            return MAX_VOICE_NOTE_SECONDS;
+          }
+          return s + 1;
+        });
+      }, 1000);
+    } catch (err) {
+      setStartingRec(false);
+      if (!micCancelledRef.current) {
+        setMicError(formatMicErrorMessage(err));
+      }
+    }
+  };
+
+  const stopVoiceNoteRecording = () => {
+    setStartingRec(false);
+    if (recTimerRef.current) {
+      window.clearInterval(recTimerRef.current);
+      recTimerRef.current = null;
+    }
+    if (mediaRecRef.current && mediaRecRef.current.state !== 'inactive') {
+      try {
+        mediaRecRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    setRecording(false);
+  };
+
+  const runServerModeration = async (payload: {
+    type: 'text' | 'voice';
+    text?: string;
+    audioUrl?: string;
+  }): Promise<{ allowed: boolean; reason?: string; suggestion?: string }> => {
+    try {
+      const idToken = await getAuthIdToken();
+      if (!idToken) {
+        return {
+          allowed: false,
+          reason: 'Please sign in with your verified email account first.',
+        };
+      }
+      const res = await fetch('/api/chat/moderate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json()) as {
+        allowed?: boolean;
+        reason?: string;
+        suggestion?: string;
+      };
+      if (json.allowed === false) {
+        return {
+          allowed: false,
+          reason:
+            json.reason ||
+            'Denied: Only pure, standard English is allowed in Study Chat (no Pidgin or short words).',
+          suggestion: json.suggestion,
+        };
+      }
+      if (!res.ok) {
+        return {
+          allowed: false,
+          reason: json.reason || 'Could not check your message right now. Please try again.',
+        };
+      }
+      return { allowed: true };
+    } catch {
+      return {
+        allowed: false,
+        reason: 'Could not reach the pure English check service. Check your connection and try again.',
+      };
+    }
+  };
+
+  const handleSendText = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeGroup || !user || !draftText.trim()) return;
+    setModerationError(null);
+    const trimmed = draftText.trim();
+
+    // 1. Instant client-side check for shorthand ("u", "ur", "pls", etc.), Pidgin, and insults
+    const localCheck = checkPureEnglishText(trimmed);
+    if (!localCheck.allowed) {
+      setModerationError({
+        reason:
+          localCheck.reason ||
+          'Denied: Only pure standard English is allowed (no Pidgin English or short words).',
+        suggestion: localCheck.suggestion,
+      });
+      return;
+    }
+
+    // 2. Server-side Gemini check for subtle Pidgin or disguised abbreviations
+    setSending(true);
+    setCheckingModeration(true);
+    const serverCheck = await runServerModeration({ type: 'text', text: trimmed });
+    setCheckingModeration(false);
+    if (!serverCheck.allowed) {
+      setSending(false);
+      setModerationError({
+        reason: serverCheck.reason || 'Denied: Only pure standard English is allowed.',
+        suggestion: serverCheck.suggestion,
+      });
+      return;
+    }
+
+    const res = await sendGroupMessage({
+      groupId: activeGroup.id,
+      sender: user,
+      senderIsHost: isHostOfActive,
+      senderIsOfficial: isAdmin,
+      type: 'text',
+      text: trimmed,
+    });
+    setSending(false);
+    if (res.ok) {
+      setDraftText('');
+      setModerationError(null);
+    } else {
+      showNotice('err', res.error || 'Could not send message.');
+    }
+  };
+
+  const handleSendVoiceNote = async () => {
+    if (!activeGroup || !user || !recordedAudioUrl) return;
+    if (recordedAudioUrl.length > 445000) {
+      showNotice(
+        'err',
+        isAdmin
+          ? 'This recording is long — tap "Nigerian AI Voice" to convert it cleanly before sending.'
+          : 'Voice note is too long. Please keep it under 30 seconds.'
+      );
+      return;
+    }
+    setModerationError(null);
+    setSending(true);
+    setCheckingModeration(true);
+    const serverCheck = await runServerModeration({
+      type: 'voice',
+      audioUrl: recordedAudioUrl,
+    });
+    setCheckingModeration(false);
+    if (!serverCheck.allowed) {
+      setSending(false);
+      setModerationError({
+        reason:
+          serverCheck.reason ||
+          'Denied: Voice notes must use pure standard English (no Pidgin English or insults).',
+        suggestion: 'Re-record your voice note speaking clearly in standard English.',
+      });
+      return;
+    }
+
+    const res = await sendGroupMessage({
+      groupId: activeGroup.id,
+      sender: user,
+      senderIsHost: isHostOfActive,
+      senderIsOfficial: isAdmin,
+      type: 'voice',
+      text: 'Voice note',
+      audioUrl: recordedAudioUrl,
+      audioDurationSec: recordedDuration,
+    });
+    setSending(false);
+    if (res.ok) {
+      setRecordedAudioUrl(null);
+      setRecordedDuration(0);
+      setModerationError(null);
+    } else {
+      showNotice('err', res.error || 'Could not send voice note.');
+    }
+  };
+
+  // Owner-only: Convert recorded voice note OR typed script into clear Nigerian male AI voice
+  const handleConvertToAiVoice = async (modeOverride?: 'audio' | 'text') => {
+    if (!isAdmin) return;
+    const mode = modeOverride || aiVoiceMode;
+    setAiVoiceError('');
+    if (mode === 'audio' && !recordedAudioUrl) {
+      setAiVoiceError('Record a voice note using the mic button first, then tap Convert.');
+      return;
+    }
+    if (mode === 'text' && aiVoiceText.trim().length < 2) {
+      setAiVoiceError('Type the English message you want converted to Nigerian male AI voice.');
+      return;
+    }
+    setAiVoiceBusy(true);
+    setAiVoicePreview(null);
+    try {
+      const idToken = await getAuthIdToken();
+      if (!idToken) {
+        setAiVoiceError('Please sign in again first.');
+        setAiVoiceBusy(false);
+        return;
+      }
+      const res = await fetch('/api/chat/ai-voice', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          mode,
+          audioUrl: mode === 'audio' ? recordedAudioUrl : undefined,
+          text: mode === 'text' ? aiVoiceText.trim() : undefined,
+          voice: aiVoiceActor,
+        }),
+      });
+      const json = (await res.json()) as {
+        audioUrl?: string;
+        transcript?: string;
+        durationSec?: number;
+        error?: string;
+      };
+      if (!res.ok || !json.audioUrl) {
+        setAiVoiceError(json.error || 'Could not generate the Nigerian male AI voice right now.');
+        setAiVoiceBusy(false);
+        return;
+      }
+      setAiVoicePreview({
+        audioUrl: json.audioUrl,
+        transcript: json.transcript || aiVoiceText.trim(),
+        durationSec: json.durationSec || 5,
+      });
+      setShowAiVoicePanel(true);
+    } catch {
+      setAiVoiceError('Network error while generating AI voice. Please try again.');
+    } finally {
+      setAiVoiceBusy(false);
+    }
+  };
+
+  const handleSendAiVoicePreview = async () => {
+    if (!activeGroup || !user || !isAdmin || !aiVoicePreview) return;
+    setSending(true);
+    const res = await sendGroupMessage({
+      groupId: activeGroup.id,
+      sender: user,
+      senderIsHost: isHostOfActive,
+      senderIsOfficial: true,
+      type: 'voice',
+      text: aiVoicePreview.transcript.slice(0, 1200) || 'Voice announcement',
+      audioUrl: aiVoicePreview.audioUrl,
+      audioDurationSec: aiVoicePreview.durationSec,
+    });
+    setSending(false);
+    if (res.ok) {
+      setAiVoicePreview(null);
+      setAiVoiceText('');
+      setRecordedAudioUrl(null);
+      setRecordedDuration(0);
+      setShowAiVoicePanel(false);
+      showNotice('ok', 'Clear Nigerian male AI voice note sent to the group!');
+    } else {
+      setAiVoiceError(res.error || 'Could not send AI voice note.');
+    }
+  };
+
+  const handleSubmitGroupRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !isCloudSignedIn) {
+      onRequireLogin();
+      return;
+    }
+    const planned = Number(createForm.plannedMembers);
+    if (!createForm.name.trim() || createForm.name.trim().length < 3) {
+      showNotice('err', 'Enter a group name (at least 3 characters).');
+      return;
+    }
+    if (!createForm.reason.trim() || createForm.reason.trim().length < 10) {
+      showNotice('err', 'Explain clearly why you want to create this group (at least 10 characters).');
+      return;
+    }
+    if (!Number.isFinite(planned) || planned < 50) {
+      showNotice('err', 'Minimum 50 planned members is required to apply for a verified group.');
+      return;
+    }
+    setCreateBusy(true);
+    const res = await createStudyGroupRequest({
+      name: createForm.name,
+      subject: createForm.subject,
+      description: createForm.description,
+      reason: createForm.reason,
+      plannedMembers: planned,
+      creator: user,
+      autoApproveAsAdmin: isAdmin,
+    });
+    setCreateBusy(false);
+    if (res.ok) {
+      setShowCreateModal(false);
+      setCreateForm({
+        name: '',
+        subject: 'biology',
+        description: '',
+        reason: '',
+        plannedMembers: '50',
+      });
+      showNotice(
+        'ok',
+        isAdmin
+          ? 'Verified study group created and live immediately!'
+          : 'Request sent! Once the Admin verifies your group, it will open for everyone.'
+      );
+    } else {
+      showNotice('err', res.error || 'Could not submit request. Verify your email first if needed.');
+    }
+  };
+
+  // Offline State Banner
+  if (!isOnline) {
+    return (
+      <div className="mx-auto max-w-2xl px-4 py-12 text-center space-y-4">
+        <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-100 text-amber-800">
+          <WifiOff className="h-7 w-7" />
+        </div>
+        <h1 className="font-display text-2xl font-extrabold text-[#0B1F3A]">
+          Online Chat Needs Mobile Data
+        </h1>
+        <p className="text-sm text-[#475569]">
+          You are currently offline. Turn on mobile data or Wi-Fi to chat in verified study groups,
+          send voice notes, and join live voice lessons. Your textbooks and CBT practice still work
+          offline right now!
+        </p>
+        <button
+          type="button"
+          onClick={onGoPractice}
+          className="rounded-xl bg-[#0B1F3A] px-5 py-3 text-sm font-bold text-[#FDE047]"
+        >
+          Go to Offline CBT Practice
+        </button>
+      </div>
+    );
+  }
+
+  // GROUP CHAT VIEW
+  if (activeGroup) {
+    const liveListenersList = voiceParticipants.filter((p) => !p.isHost);
+    const liveCountShown = Math.max(liveListenersList.length, wsListenerCount);
+    const hostParticipant = voiceParticipants.find((p) => p.isHost);
+
+    return (
+      <div className="mx-auto max-w-5xl px-4 py-6 sm:px-6 space-y-4">
+        {notice && (
+          <div
+            className={`rounded-xl border px-4 py-2.5 text-xs font-semibold ${
+              notice.type === 'ok'
+                ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                : 'border-red-300 bg-red-50 text-red-900'
+            }`}
+          >
+            {notice.msg}
+          </div>
+        )}
+
+        {/* Group Header */}
+        <div className="rounded-2xl border border-[#CBD5E1] bg-white p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (inVoiceRole) void stopVoiceSession(activeGroup.id, false);
+                setActiveGroupId(null);
+              }}
+              className="mt-0.5 rounded-lg border border-[#CBD5E1] p-2 text-[#0B1F3A] hover:bg-[#F8FAFC] shrink-0"
+              aria-label="Back to groups"
+            >
+              <ArrowLeft className="h-4 w-4" />
+            </button>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="font-display text-lg sm:text-xl font-extrabold text-[#0B1F3A] truncate">
+                  {activeGroup.name}
+                </h1>
+                <StarBadge tier={activeStarTier} />
+                {isAnnouncementsOnly && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 border border-amber-300 px-2 py-0.5 text-[10px] font-bold text-amber-950">
+                    <Megaphone className="h-3 w-3" /> Announcements Only
+                  </span>
+                )}
+                {activeGroup.isLive && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-bold text-white animate-pulse">
+                    <Radio className="h-3 w-3" /> LIVE VOICE
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-xs text-[#64748B]">
+                {isOfficialGroup
+                  ? `Official ${OFFICIAL_BRAND_NAME} Updates Hub · ${activeApprovedCount} member${activeApprovedCount === 1 ? '' : 's'} · ${isAnnouncementsOnly ? 'Only TopicEdge UTME posts updates' : 'Open Q&A (Pure English Only)'}`
+                  : `${SUBJECT_LABELS[activeGroup.subject]} · Host: ${activeHostDisplayName} · ${activeApprovedCount} approved member${activeApprovedCount === 1 ? '' : 's'}${activeStarTier.nextTarget ? ` · Next star at ${activeStarTier.nextTarget.toLocaleString()}` : ''}`}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {isHostOfActive && (
+              <button
+                type="button"
+                disabled={officialBusy}
+                onClick={async () => {
+                  const nextMode = isAnnouncementsOnly ? 'open' : 'announcements';
+                  setOfficialBusy(true);
+                  const res = await setStudyGroupPostMode({
+                    groupId: activeGroup.id,
+                    postMode: nextMode,
+                  });
+                  setOfficialBusy(false);
+                  if (res.ok) {
+                    showNotice(
+                      'ok',
+                      nextMode === 'announcements'
+                        ? 'Switched to Announcements Only — only you can post updates now.'
+                        : 'Switched to Open Q&A — approved members can chat in Pure English.'
+                    );
+                  } else {
+                    showNotice('err', res.error || 'Could not update posting mode.');
+                  }
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition disabled:opacity-50 ${
+                  isAnnouncementsOnly
+                    ? 'border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100'
+                    : 'border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                }`}
+              >
+                <Megaphone className="h-3.5 w-3.5" />
+                {isAnnouncementsOnly ? 'Announcements Only' : 'Open Q&A'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setMembersTab(isHostOfActive && pendingMembers.length > 0 ? 'pending' : 'approved');
+                setShowMembersModal(true);
+              }}
+              className="relative inline-flex items-center gap-1.5 rounded-xl border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-bold text-[#0B1F3A] hover:bg-[#F8FAFC]"
+            >
+              <Users className="h-3.5 w-3.5 text-[#D4A017]" />
+              Members ({approvedMembers.length})
+              {isHostOfActive && pendingMembers.length > 0 && (
+                <span className="ml-0.5 rounded-full bg-amber-500 px-1.5 py-0.2 text-[10px] font-extrabold text-white">
+                  {pendingMembers.length}
+                </span>
+              )}
+            </button>
+            {isHostOfActive && !activeGroup.isLive && (
+              <button
+                type="button"
+                onClick={() => {
+                  setGoLiveError('');
+                  setGoLiveTitle(`${SUBJECT_LABELS[activeGroup.subject]} Revision Lesson`);
+                  setShowGoLiveTitleModal(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-red-700"
+              >
+                <Radio className="h-3.5 w-3.5" />
+                Go Live (Voice)
+              </button>
+            )}
+            {activeGroup.isLive && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (inVoiceRole) setVoiceModalOpen(true);
+                  else void handleJoinAsListener();
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-red-700"
+              >
+                <Headphones className="h-3.5 w-3.5" />
+                {inVoiceRole ? 'Open Live Room' : `Join Voice Live (${liveCountShown}/${MAX_LISTENERS})`}
+              </button>
+            )}
+            {!user || !isCloudSignedIn ? (
+              <button
+                type="button"
+                onClick={onRequireLogin}
+                className="rounded-xl bg-[#0B1F3A] px-3.5 py-2 text-xs font-bold text-[#FDE047]"
+              >
+                Sign In to Chat
+              </button>
+            ) : isApprovedMemberOfActive ? (
+              !isHostOfActive && (
+                <button
+                  type="button"
+                  onClick={() => void leaveStudyGroup(activeGroup.id, user.uid)}
+                  className="inline-flex items-center gap-1 rounded-xl border border-[#CBD5E1] px-3 py-2 text-xs font-bold text-[#475569] hover:bg-slate-50"
+                >
+                  <LogOut className="h-3.5 w-3.5" /> Leave
+                </button>
+              )
+            ) : isPendingMemberOfActive ? (
+              <span className="inline-flex items-center gap-1 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900">
+                <Clock className="h-3.5 w-3.5" /> Pending Host Approval
+              </span>
+            ) : isRemovedFromActive ? (
+              <span className="inline-flex items-center gap-1 rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-bold text-red-900">
+                <Ban className="h-3.5 w-3.5" /> Removed
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleRequestJoinGroup()}
+                className="rounded-xl bg-[#0B1F3A] px-4 py-2 text-xs font-bold text-[#FDE047] hover:bg-[#132E54]"
+              >
+                Request to Join
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Live Voice Lesson Banner */}
+        {activeGroup.isLive && (
+          <div className="rounded-2xl border border-red-300 bg-gradient-to-r from-[#0B1F3A] to-[#1E3A5F] p-4 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <Avatar
+                name={activeLiveHostDisplayName}
+                photoUrl={activeGroup.liveHostPhotoUrl || activeGroup.creatorPhotoUrl}
+                size="md"
+                ringClass="ring-2 ring-red-400"
+              />
+              <div className="min-w-0">
+                <div className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-red-300">
+                  <span className="h-2 w-2 rounded-full bg-red-500 animate-pulse" />
+                  Live Voice Lesson · Audio Only (Up to 200)
+                </div>
+                <div className="font-display text-sm sm:text-base font-bold truncate">
+                  {activeGroup.liveTitle || 'Live Lesson'}
+                </div>
+                <div className="text-[11px] text-slate-300 inline-flex flex-wrap items-center gap-1">
+                  <span>Host: {activeLiveHostDisplayName}</span>
+                  {activeStarTier.stars > 0 && (
+                    <span className="inline-flex items-center text-[#FDE047]">
+                      <StarIcons count={activeStarTier.stars} />
+                    </span>
+                  )}
+                  <span>· {liveCountShown} / {MAX_LISTENERS} listening</span>
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (inVoiceRole) setVoiceModalOpen(true);
+                else void handleJoinAsListener();
+              }}
+              className="shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#D4A017] px-4 py-2.5 text-xs font-extrabold text-[#0B1F3A] hover:bg-[#FDE047]"
+            >
+              <Volume2 className="h-4 w-4" />
+              {inVoiceRole ? 'Return to Stage' : 'Join Voice Live'}
+            </button>
+          </div>
+        )}
+
+        {/* Weekly Competition Winner Notification Banner (shown in BOTH Official Groups!) */}
+        {isOfficialGroup && latestWinnerRound?.winner && (
+          <div className="rounded-2xl border-2 border-[#D4A017] bg-gradient-to-r from-[#FFFBEB] via-[#FEF3C7] to-[#FFEDD5] px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+            <div className="flex items-center gap-3 min-w-0">
+              {latestWinnerRound.winner.photoUrl ? (
+                <img
+                  src={latestWinnerRound.winner.photoUrl}
+                  alt={latestWinnerRound.winner.name}
+                  className="h-10 w-10 shrink-0 rounded-full border-2 border-[#D4A017] object-cover"
+                />
+              ) : (
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#0B1F3A] text-xs font-extrabold text-[#FDE047] border-2 border-[#D4A017]">
+                  <Crown className="h-4 w-4" />
+                </div>
+              )}
+              <div className="min-w-0">
+                <div className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase tracking-wider text-amber-800">
+                  <Trophy className="h-3 w-3" /> This Week&apos;s Saturday Champion · ₦{latestWinnerRound.prizeNaira} Airtime
+                </div>
+                <div className="truncate text-sm font-extrabold text-[#0B1F3A]">
+                  {latestWinnerRound.winner.name} —{' '}
+                  <span className="text-amber-700">{latestWinnerRound.winner.scoreOver400} / 400</span>
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (isCompetitionGroup) {
+                  setCompetitionTab('competition');
+                } else if (groups.some((g) => g.id === OFFICIAL_COMPETITION_GROUP_ID)) {
+                  setActiveGroupId(OFFICIAL_COMPETITION_GROUP_ID);
+                  setCompetitionTab('competition');
+                }
+              }}
+              className="shrink-0 inline-flex items-center gap-1.5 rounded-xl bg-[#0B1F3A] px-3.5 py-2 text-xs font-bold text-[#FDE047] hover:bg-[#132E54]"
+            >
+              <Crown className="h-3.5 w-3.5" />
+              {isCompetitionGroup ? 'View Champion Card' : 'Open Competition'}
+            </button>
+          </div>
+        )}
+
+        {/* Competition / Group Chat tab bar exclusively inside TopicEdge Competition */}
+        {isCompetitionGroup && (
+          <div className="grid grid-cols-2 gap-2 rounded-2xl border border-[#CBD5E1] bg-white p-1.5 shadow-sm">
+            <button
+              type="button"
+              onClick={() => setCompetitionTab('competition')}
+              className={`flex items-center justify-center gap-2 rounded-xl py-2.5 text-xs font-extrabold transition ${
+                competitionTab === 'competition'
+                  ? 'bg-[#0B1F3A] text-[#FDE047] shadow-sm'
+                  : 'text-[#475569] hover:bg-[#F8FAFC]'
+              }`}
+            >
+              <Trophy className="h-4 w-4" />
+              Weekly Competition
+            </button>
+            <button
+              type="button"
+              onClick={() => setCompetitionTab('chat')}
+              className={`flex items-center justify-center gap-2 rounded-xl py-2.5 text-xs font-extrabold transition ${
+                competitionTab === 'chat'
+                  ? 'bg-[#0B1F3A] text-[#FDE047] shadow-sm'
+                  : 'text-[#475569] hover:bg-[#F8FAFC]'
+              }`}
+            >
+              <MessageCircle className="h-4 w-4" />
+              Group Chat ({messages.length})
+            </button>
+          </div>
+        )}
+
+        {/* Competition Hub Tab */}
+        {isCompetitionGroup && competitionTab === 'competition' && (
+          <CompetitionPanel
+            user={user}
+            isAdmin={isAdmin}
+            isCloudSignedIn={isCloudSignedIn}
+            rounds={competitionRounds}
+            allQuestions={allQuestions}
+            cloudUsers={cloudUsers}
+            onRequireSignIn={onRequireLogin}
+          />
+        )}
+
+        {/* Messages Feed */}
+        {(!isCompetitionGroup || competitionTab === 'chat') && (
+        <div className="rounded-2xl border border-[#CBD5E1] bg-white flex flex-col overflow-hidden h-[56vh] min-h-[380px]">
+          <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#F8FAFC]">
+            {messages.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center text-center text-xs text-[#64748B] px-4">
+                <MessageCircle className="h-8 w-8 text-[#94A3B8] mb-2" />
+                No messages yet. Say hello, ask a JAMB question, or send a voice note!
+              </div>
+            ) : (
+              messages.map((m) => {
+                const isMine = user?.uid === m.senderUid;
+                const isOfficialMsg = Boolean(
+                  m.senderIsOfficial ||
+                    (isOfficialGroup && (m.senderIsHost || m.senderUid === activeGroup.creatorUid))
+                );
+                const msgSenderName = getPublicDisplayName(m.senderName, isOfficialMsg);
+                const msgStars = isOfficialMsg
+                  ? 3
+                  : m.senderIsHost || m.senderUid === activeGroup.creatorUid
+                  ? activeStarTier.stars
+                  : 0;
+                const viewers = readStates.filter(
+                  (r) => r.uid !== m.senderUid && r.lastSeenAt >= m.createdAt
+                );
+                const seenCount = viewers.length;
+                return (
+                  <div
+                    key={m.id}
+                    className={`flex gap-2.5 ${isMine ? 'flex-row-reverse' : 'flex-row'}`}
+                  >
+                    <Avatar name={msgSenderName} photoUrl={m.senderPhotoUrl} size="xs" />
+                    <div
+                      className={`max-w-[82%] sm:max-w-[70%] rounded-2xl px-3.5 py-2.5 shadow-sm ${
+                        isMine
+                          ? 'bg-[#0B1F3A] text-white rounded-tr-sm'
+                          : isOfficialMsg
+                          ? 'bg-[#FFFDF5] border border-[#D4A017] text-[#0B1F3A] rounded-tl-sm'
+                          : 'bg-white border border-[#E2E8F0] text-[#0B1F3A] rounded-tl-sm'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] mb-1">
+                        <span
+                          className={`font-bold ${
+                            isMine ? 'text-[#FDE047]' : 'text-[#0B1F3A]'
+                          }`}
+                        >
+                          {msgSenderName}
+                        </span>
+                        {msgStars > 0 && (
+                          <span
+                            className={`inline-flex items-center ${
+                              isMine || isOfficialMsg ? 'text-[#D4A017]' : 'text-emerald-600'
+                            } ${isMine ? '!text-[#FDE047]' : ''}`}
+                            title={isOfficialMsg ? 'Official Verified (3 Stars)' : `${msgStars}-Star Verified Host`}
+                          >
+                            <StarIcons count={msgStars} />
+                          </span>
+                        )}
+                        {isOfficialMsg ? (
+                          <span className="rounded bg-[#D4A017] px-1.5 py-0.2 font-bold text-[#0B1F3A] uppercase">
+                            Official
+                          </span>
+                        ) : (
+                          m.senderIsHost && (
+                            <span className="rounded bg-emerald-600 px-1.5 py-0.2 font-bold text-white uppercase">
+                              Host
+                            </span>
+                          )
+                        )}
+                        <span className={isMine ? 'text-slate-300' : 'text-[#94A3B8]'}>
+                          {formatTime(m.createdAt)}
+                        </span>
+                        {(isMine || isAdmin || isHostOfActive) && (
+                          <button
+                            type="button"
+                            onClick={() => void deleteGroupMessage(activeGroup.id, m.id)}
+                            className={`ml-auto hover:opacity-100 opacity-60 ${
+                              isMine ? 'text-red-300' : 'text-red-600'
+                            }`}
+                            title="Delete message"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                      {m.type === 'voice' && m.audioUrl ? (
+                        <div className="space-y-1">
+                          <div className="text-[11px] opacity-80 inline-flex items-center gap-1">
+                            <Play className="h-3 w-3" /> Voice Note ({m.audioDurationSec || 0}s)
+                          </div>
+                          <audio controls src={m.audioUrl} className="w-56 sm:w-64 h-8" />
+                          {m.text && m.text !== 'Voice note' && (
+                            <p className={`text-[11px] leading-snug pt-0.5 ${isMine ? 'text-slate-200' : 'text-[#475569]'}`}>
+                              {m.text}
+                            </p>
+                          )}
+                        </div>
+                      ) : (
+                        <p className="text-sm whitespace-pre-wrap break-words leading-relaxed">
+                          {m.text}
+                        </p>
+                      )}
+
+                      {/* WhatsApp-Style Read Receipt Row: 1 tick (sent) / 2 ticks (seen) + clickable round count circle */}
+                      <div
+                        className={`mt-1.5 pt-1 border-t flex items-center justify-end gap-1.5 ${
+                          isMine ? 'border-white/10' : 'border-slate-100'
+                        }`}
+                      >
+                        <span
+                          className={`inline-flex items-center gap-0.5 text-[10px] font-semibold ${
+                            seenCount > 0
+                              ? isMine
+                                ? 'text-sky-300'
+                                : 'text-emerald-600'
+                              : isMine
+                              ? 'text-slate-300'
+                              : 'text-slate-400'
+                          }`}
+                          title={seenCount > 0 ? `Seen by ${seenCount} member${seenCount === 1 ? '' : 's'}` : 'Sent — nobody else has viewed yet'}
+                        >
+                          {seenCount > 0 ? (
+                            <CheckCheck className="h-3.5 w-3.5" />
+                          ) : (
+                            <Check className="h-3.5 w-3.5" />
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setViewersModalMsg(m)}
+                          className={`inline-flex h-5 min-w-[20px] items-center justify-center rounded-full px-1.5 text-[10px] font-bold transition ${
+                            seenCount > 0
+                              ? isMine
+                                ? 'bg-sky-400/20 text-sky-200 border border-sky-300/40 hover:bg-sky-400/30'
+                                : 'bg-emerald-50 text-emerald-800 border border-emerald-300 hover:bg-emerald-100'
+                              : isMine
+                              ? 'bg-white/10 text-slate-300 border border-white/20 hover:bg-white/20'
+                              : 'bg-slate-100 text-slate-500 border border-slate-200 hover:bg-slate-200'
+                          }`}
+                          title="Tap to see who viewed this message"
+                        >
+                          {seenCount}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+            <div ref={messagesEndRef} />
+          </div>
+
+          {/* Composer */}
+          <div className="border-t border-[#E2E8F0] bg-white p-3 space-y-2">
+            {!user || !isCloudSignedIn ? (
+              <div className="flex items-center justify-between gap-2 text-xs text-[#475569]">
+                <span>Sign in with your verified account to send messages &amp; voice notes.</span>
+                <button
+                  type="button"
+                  onClick={onRequireLogin}
+                  className="rounded-lg bg-[#0B1F3A] px-3 py-1.5 font-bold text-[#FDE047]"
+                >
+                  Sign In
+                </button>
+              </div>
+            ) : isRemovedFromActive ? (
+              <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-900 flex items-center gap-2">
+                <Ban className="h-4 w-4 shrink-0" />
+                You were removed from this group by the group host. You can no longer send messages or join live lessons here.
+              </div>
+            ) : isPendingMemberOfActive ? (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-950 flex items-center gap-2">
+                <Clock className="h-4 w-4 shrink-0" />
+                Your request to join is waiting for the group host to accept you. Once accepted, you can chat and join voice lessons.
+              </div>
+            ) : !isApprovedMemberOfActive ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#475569]">
+                <span>Request to join this group. Once the group host accepts you, you can send messages &amp; voice notes.</span>
+                <button
+                  type="button"
+                  onClick={() => void handleRequestJoinGroup()}
+                  className="rounded-lg bg-[#0B1F3A] px-3.5 py-2 font-bold text-[#FDE047]"
+                >
+                  Request to Join
+                </button>
+              </div>
+            ) : isAnnouncementsOnly && !isHostOfActive ? (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-950 flex items-center gap-2">
+                <Megaphone className="h-4 w-4 shrink-0 text-[#D4A017]" />
+                {isOfficialGroup
+                  ? 'Official TopicEdge UTME Updates Channel — Only the app owner can post announcements and voice notes here. Turn on notifications and check back for exam updates!'
+                  : 'Announcements Only — Only the group host can post updates here right now.'}
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#475569]">
+                  <span className="inline-flex items-center gap-1 font-semibold text-emerald-800">
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    Pure English Only — No Pidgin English or short words (write &ldquo;you&rdquo;, not &ldquo;u&rdquo;).
+                  </span>
+                  {checkingModeration && (
+                    <span className="text-[11px] font-bold text-[#0B1F3A]">Checking English…</span>
+                  )}
+                </div>
+
+                {moderationError && (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 space-y-0.5"
+                  >
+                    <div className="font-bold flex items-center gap-1.5">
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                      {moderationError.reason}
+                    </div>
+                    {moderationError.suggestion && (
+                      <div className="text-[11px] text-red-800 pl-5">
+                        {moderationError.suggestion}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {recordedAudioUrl && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="text-xs font-bold text-emerald-900">
+                        Voice Note ({recordedDuration}s)
+                      </span>
+                      <audio controls src={recordedAudioUrl} className="h-8 max-w-[200px]" />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          disabled={aiVoiceBusy || sending}
+                          onClick={() => {
+                            setAiVoiceMode('audio');
+                            void handleConvertToAiVoice('audio');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#0B1F3A] px-2.5 py-1.5 text-xs font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
+                          title="Convert your recording into a clear Nigerian male AI voice"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          {aiVoiceBusy ? 'Converting…' : 'Nigerian AI Voice'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRecordedAudioUrl(null);
+                          setModerationError(null);
+                        }}
+                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-700"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={sending || aiVoiceBusy}
+                        onClick={() => void handleSendVoiceNote()}
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        {sending ? 'Sending…' : 'Send Voice'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {isAdmin && showAiVoicePanel && (
+                  <div className="rounded-xl border border-[#D4A017] bg-[#FFFDF5] p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="inline-flex items-center gap-1.5 text-xs font-extrabold text-[#0B1F3A]">
+                        <Sparkles className="h-3.5 w-3.5 text-[#D4A017]" />
+                        Owner AI Voice Studio (Clear Nigerian Male Voice)
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowAiVoicePanel(false);
+                          setAiVoiceError('');
+                        }}
+                        className="p-0.5 text-[#64748B] hover:text-[#0B1F3A]"
+                        aria-label="Close AI Voice Studio"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setAiVoiceMode('text')}
+                        className={`rounded-lg px-2.5 py-1 font-bold ${
+                          aiVoiceMode === 'text'
+                            ? 'bg-[#0B1F3A] text-[#FDE047]'
+                            : 'border border-[#CBD5E1] bg-white text-[#334155]'
+                        }`}
+                      >
+                        Type Message
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAiVoiceMode('audio')}
+                        className={`rounded-lg px-2.5 py-1 font-bold ${
+                          aiVoiceMode === 'audio'
+                            ? 'bg-[#0B1F3A] text-[#FDE047]'
+                            : 'border border-[#CBD5E1] bg-white text-[#334155]'
+                        }`}
+                      >
+                        From My Recording
+                      </button>
+                      <select
+                        value={aiVoiceActor}
+                        onChange={(e) =>
+                          setAiVoiceActor(e.target.value as 'Charon' | 'Fenrir' | 'Puck')
+                        }
+                        className="ml-auto rounded-lg border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-bold text-[#0B1F3A]"
+                      >
+                        <option value="Charon">Warm Male (Charon)</option>
+                        <option value="Fenrir">Deep Male (Fenrir)</option>
+                        <option value="Puck">Bright Male (Puck)</option>
+                      </select>
+                    </div>
+
+                    {aiVoiceMode === 'text' ? (
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          value={aiVoiceText}
+                          onChange={(e) => {
+                            setAiVoiceText(e.target.value);
+                            if (aiVoiceError) setAiVoiceError('');
+                          }}
+                          placeholder="Type announcement to speak clearly in Nigerian male AI voice..."
+                          maxLength={1000}
+                          className="flex-1 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs text-[#0B1F3A]"
+                        />
+                        <button
+                          type="button"
+                          disabled={aiVoiceBusy || !aiVoiceText.trim()}
+                          onClick={() => void handleConvertToAiVoice('text')}
+                          className="shrink-0 inline-flex items-center justify-center gap-1 rounded-lg bg-[#0B1F3A] px-3.5 py-2 text-xs font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          {aiVoiceBusy ? 'Generating…' : 'Generate Voice'}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E2E8F0] bg-white px-3 py-2 text-[11px] text-[#475569]">
+                        <span>
+                          {recordedAudioUrl
+                            ? `Ready to convert your ${recordedDuration}s recording into a clear Nigerian male AI voice.`
+                            : 'Tap the Mic button below, record your message, then click Convert.'}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={aiVoiceBusy || !recordedAudioUrl}
+                          onClick={() => void handleConvertToAiVoice('audio')}
+                          className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-[#0B1F3A] px-3 py-1.5 text-xs font-bold text-[#FDE047] disabled:opacity-50"
+                        >
+                          <Sparkles className="h-3 w-3" />
+                          {aiVoiceBusy ? 'Converting…' : 'Convert Recording'}
+                        </button>
+                      </div>
+                    )}
+
+                    {aiVoiceError && (
+                      <div className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] font-semibold text-red-900">
+                        {aiVoiceError}
+                      </div>
+                    )}
+
+                    {aiVoicePreview && (
+                      <div className="rounded-lg border border-emerald-300 bg-emerald-50 p-2.5 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold text-emerald-900">
+                            Preview — Nigerian Male AI Voice ({aiVoicePreview.durationSec}s)
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setAiVoicePreview(null)}
+                              className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-bold text-slate-700"
+                            >
+                              Discard
+                            </button>
+                            <button
+                              type="button"
+                              disabled={sending}
+                              onClick={() => void handleSendAiVoicePreview()}
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                            >
+                              <Send className="h-3 w-3" />
+                              {sending ? 'Sending…' : 'Send to Group'}
+                            </button>
+                          </div>
+                        </div>
+                        <audio controls src={aiVoicePreview.audioUrl} className="w-full h-8" />
+                        {aiVoicePreview.transcript && (
+                          <p className="text-[11px] text-emerald-950/90 italic">
+                            &ldquo;{aiVoicePreview.transcript}&rdquo;
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <input
+                  ref={audioFileInputRef}
+                  type="file"
+                  accept="audio/*"
+                  className="hidden"
+                  onChange={handleAudioFilePick}
+                />
+
+                {startingRec && (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-950">
+                    <span className="inline-flex items-center gap-2">
+                      <span className="h-2.5 w-2.5 rounded-full bg-amber-500 animate-ping" />
+                      Connecting microphone… (tap Allow if prompted)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={cancelOpeningMic}
+                      className="rounded-lg border border-amber-400 bg-white px-2.5 py-1 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+
+                {micError && (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-900 space-y-2"
+                  >
+                    <div className="font-semibold leading-snug">{micError}</div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void startVoiceNoteRecording()}
+                        className="rounded-lg bg-[#0B1F3A] px-2.5 py-1 text-[11px] font-bold text-[#FDE047]"
+                      >
+                        Try Mic Again
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => audioFileInputRef.current?.click()}
+                        className="rounded-lg border border-[#0B1F3A] bg-white px-2.5 py-1 text-[11px] font-bold text-[#0B1F3A] hover:bg-slate-50"
+                      >
+                        Pick Audio File
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMicError('')}
+                        className="ml-auto text-[11px] font-bold text-red-700 hover:underline"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {recording && (
+                  <div className="flex items-center justify-between rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-bold text-red-900">
+                    <span className="inline-flex items-center gap-2">
+                      <span className="h-2.5 w-2.5 rounded-full bg-red-600 animate-pulse" />
+                      Recording voice note… {formatDuration(recSeconds)} / {formatDuration(MAX_VOICE_NOTE_SECONDS)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={stopVoiceNoteRecording}
+                      className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-3 py-1 text-white"
+                    >
+                      <Square className="h-3 w-3" /> Stop
+                    </button>
+                  </div>
+                )}
+
+                <form onSubmit={handleSendText} className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={sending}
+                    onClick={() =>
+                      recording ? stopVoiceNoteRecording() : void startVoiceNoteRecording()
+                    }
+                    className={`shrink-0 flex h-10 w-10 items-center justify-center rounded-xl border transition ${
+                      recording
+                        ? 'border-red-500 bg-red-600 text-white'
+                        : startingRec
+                        ? 'border-amber-400 bg-amber-100 text-amber-900'
+                        : 'border-[#CBD5E1] bg-[#F8FAFC] text-[#0B1F3A] hover:bg-[#EEF2F7]'
+                    }`}
+                    title={
+                      recording
+                        ? 'Stop recording'
+                        : startingRec
+                        ? 'Cancel connecting mic'
+                        : 'Record voice note (standard English)'
+                    }
+                  >
+                    {recording ? <Square className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                  </button>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAiVoicePanel((v) => !v)}
+                      className={`shrink-0 flex h-10 w-10 items-center justify-center rounded-xl border transition ${
+                        showAiVoicePanel
+                          ? 'border-[#D4A017] bg-[#0B1F3A] text-[#FDE047]'
+                          : 'border-[#D4A017]/60 bg-[#FFFDF5] text-[#0B1F3A] hover:bg-[#FEF9C3]'
+                      }`}
+                      title="Owner AI Voice Studio (Clear Nigerian Male Voice)"
+                    >
+                      <Sparkles className="h-4 w-4 text-[#D4A017]" />
+                    </button>
+                  )}
+                  <input
+                    type="text"
+                    value={draftText}
+                    onChange={(e) => {
+                      setDraftText(e.target.value);
+                      if (moderationError) setModerationError(null);
+                    }}
+                    placeholder="Write in full, standard English (e.g. 'How are you?')..."
+                    maxLength={1200}
+                    className="flex-1 min-w-0 rounded-xl border border-[#CBD5E1] px-3.5 py-2.5 text-sm focus:border-[#0B1F3A] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={sending || !draftText.trim()}
+                    className="shrink-0 flex h-10 items-center gap-1.5 rounded-xl bg-[#0B1F3A] px-4 text-xs font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">{sending ? 'Checking' : 'Send'}</span>
+                  </button>
+                </form>
+              </>
+            )}
+          </div>
+        </div>
+        )}
+
+        {/* Go Live Title Modal */}
+        {showGoLiveTitleModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm">
+            <div className="w-full max-w-md rounded-2xl border border-[#CBD5E1] bg-white p-6 shadow-2xl space-y-4">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-lg font-extrabold text-[#0B1F3A]">
+                    Start Live Voice Lesson
+                  </h2>
+                  <p className="text-xs text-[#64748B]">
+                    Audio-only room (no video). Works even before anyone joins — up to {MAX_LISTENERS} students can tune in live.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGoLiveError('');
+                    setShowGoLiveTitleModal(false);
+                  }}
+                  className="p-1 text-[#64748B] hover:text-[#0B1F3A]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              {goLiveError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-semibold text-red-900"
+                >
+                  {goLiveError}
+                </div>
+              )}
+              <input
+                type="text"
+                value={goLiveTitle}
+                onChange={(e) => setGoLiveTitle(e.target.value)}
+                placeholder="e.g. Organic Chemistry Quick Revision"
+                maxLength={120}
+                className="w-full rounded-xl border border-[#CBD5E1] px-3.5 py-2.5 text-sm"
+              />
+              <button
+                type="button"
+                disabled={startingLive}
+                onClick={() => void handleStartLiveHost()}
+                className="w-full rounded-xl bg-red-600 py-3 text-sm font-bold text-white hover:bg-red-700 disabled:opacity-60"
+              >
+                {startingLive ? 'Starting Live Mic…' : 'Go Live Now (Microphone On)'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Live Voice Lesson Stage Modal — Big Host Circle + Clean Joinable Space (up to 200 listeners) */}
+        {voiceModalOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#071529]/90 p-4 backdrop-blur-sm">
+            <div className="w-full max-w-lg rounded-3xl border border-[#2C4E7C] bg-[#0B1F3A] p-6 text-white shadow-2xl space-y-6">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <div className="inline-flex items-center gap-1.5 rounded-full bg-red-600/20 border border-red-400/50 px-2.5 py-0.5 text-[10px] font-bold uppercase text-red-300">
+                    <span className="h-2 w-2 rounded-full bg-red-500 animate-pulse" />
+                    Live Voice Lesson · {formatDuration(liveElapsedSec)}
+                  </div>
+                  <h2 className="mt-1.5 font-display text-xl font-extrabold">
+                    {activeGroup.liveTitle || activeGroup.name}
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setVoiceModalOpen(false)}
+                  className="rounded-lg p-1.5 text-slate-300 hover:bg-white/10"
+                  title="Minimize (keep listening)"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {/* Big Central Host Circle */}
+              <div className="flex flex-col items-center text-center py-4">
+                <div
+                  className={`rounded-full p-2 transition ${
+                    (inVoiceRole === 'host' ? !hostMuted : wsHostOnline && !wsHostMuted)
+                      ? 'bg-red-500/25 ring-4 ring-red-400/60 animate-pulse'
+                      : 'bg-white/10 ring-2 ring-white/20'
+                  }`}
+                >
+                  <Avatar
+                    name={activeLiveHostDisplayName}
+                    photoUrl={
+                      activeGroup.liveHostPhotoUrl ||
+                      hostParticipant?.photoUrl ||
+                      activeGroup.creatorPhotoUrl
+                    }
+                    size="lg"
+                  />
+                </div>
+                <div className="mt-4 font-display text-lg font-bold inline-flex items-center gap-1.5">
+                  <span>{activeLiveHostDisplayName}</span>
+                  {activeStarTier.stars > 0 && (
+                    <span className="inline-flex items-center text-[#FDE047]">
+                      <StarIcons count={activeStarTier.stars} className="h-3.5 w-3.5" />
+                    </span>
+                  )}
+                </div>
+                <div className="mt-0.5 text-xs font-semibold text-[#FDE047]">
+                  {isOfficialGroup ? 'Official Host' : 'Verified Host'} ·{' '}
+                  {inVoiceRole === 'host'
+                    ? hostMuted
+                      ? 'Mic Muted'
+                      : 'Speaking Live'
+                    : wsHostMuted
+                    ? 'Host Muted'
+                    : wsHostOnline
+                    ? 'Speaking Live'
+                    : 'Waiting for host audio'}
+                </div>
+                {audioStatusMsg && (
+                  <p className="mt-2 text-[11px] text-slate-300">{audioStatusMsg}</p>
+                )}
+              </div>
+
+              {/* Hidden/Compact audio element for live listener playback */}
+              {inVoiceRole === 'listener' && (
+                <audio ref={listenerAudioRef} autoPlay controls className="w-full h-9 opacity-90" />
+              )}
+
+              {/* Compact Listener Count Bar — up to 200 capacity without cluttering screen */}
+              <div className="rounded-2xl border border-white/15 bg-white/5 px-4 py-3.5 space-y-2.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-white inline-flex items-center gap-1.5">
+                    <Headphones className="h-4 w-4 text-[#FDE047]" />
+                    Students Listening
+                  </span>
+                  <span className="font-mono font-bold text-[#FDE047]">
+                    {liveCountShown} / {MAX_LISTENERS} joined
+                  </span>
+                </div>
+                {liveListenersList.length === 0 ? (
+                  <p className="text-[11px] text-slate-300">
+                    Space for up to {MAX_LISTENERS} students. As members join, they appear right here.
+                  </p>
+                ) : (
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {liveListenersList.slice(0, 10).map((p) => (
+                      <div key={p.uid} title={p.name}>
+                        <Avatar name={p.name} photoUrl={p.photoUrl} size="xs" />
+                      </div>
+                    ))}
+                    {liveListenersList.length > 10 && (
+                      <span className="rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-bold text-[#FDE047]">
+                        +{liveListenersList.length - 10} more
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Controls */}
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                {inVoiceRole === 'host' ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleToggleHostMute}
+                      className={`inline-flex items-center gap-2 rounded-xl px-5 py-3 text-sm font-bold transition ${
+                        hostMuted
+                          ? 'bg-amber-500 text-[#0B1F3A]'
+                          : 'bg-white/15 text-white hover:bg-white/25'
+                      }`}
+                    >
+                      {hostMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                      {hostMuted ? 'Unmute Mic' : 'Mute Mic'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVoiceModalOpen(false);
+                        void stopVoiceSession(activeGroup.id, true);
+                      }}
+                      className="inline-flex items-center gap-2 rounded-xl bg-red-600 px-5 py-3 text-sm font-bold text-white hover:bg-red-700"
+                    >
+                      <PhoneOff className="h-4 w-4" /> End Live Lesson
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVoiceModalOpen(false);
+                      void stopVoiceSession(activeGroup.id, false);
+                    }}
+                    className="inline-flex items-center gap-2 rounded-xl bg-red-600 px-6 py-3 text-sm font-bold text-white hover:bg-red-700"
+                  >
+                    <PhoneOff className="h-4 w-4" /> Leave Voice Live
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Viewed By Modal — Opened by clicking the round count circle on any message */}
+        {viewersModalMsg && (() => {
+          const msgViewers = readStates.filter(
+            (r) => r.uid !== viewersModalMsg.senderUid && r.lastSeenAt >= viewersModalMsg.createdAt
+          );
+          return (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm"
+              onClick={() => setViewersModalMsg(null)}
+            >
+              <div
+                className="w-full max-w-sm rounded-2xl border border-[#CBD5E1] bg-white p-5 shadow-2xl space-y-4"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-base font-extrabold text-[#0B1F3A] inline-flex items-center gap-1.5">
+                      <Eye className="h-4 w-4 text-[#D4A017]" />
+                      Viewed By ({msgViewers.length})
+                    </h2>
+                    <p className="text-[11px] text-[#64748B] truncate max-w-[260px]">
+                      {viewersModalMsg.type === 'voice'
+                        ? `Voice note (${viewersModalMsg.audioDurationSec || 0}s)`
+                        : viewersModalMsg.text}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setViewersModalMsg(null)}
+                    className="p-1 text-[#64748B] hover:text-[#0B1F3A]"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                {msgViewers.length === 0 ? (
+                  <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-6 text-center text-xs text-[#64748B] space-y-1">
+                    <Check className="h-5 w-5 mx-auto text-[#94A3B8]" />
+                    <div className="font-bold text-[#0B1F3A]">1 Tick — Sent</div>
+                    <p>No other group member has opened this message yet.</p>
+                  </div>
+                ) : (
+                  <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+                    {msgViewers.map((v) => {
+                      const vIsOfficial = Boolean(
+                        v.isOfficial || (isOfficialGroup && v.uid === activeGroup.creatorUid)
+                      );
+                      const vName = getPublicDisplayName(v.name, vIsOfficial);
+                      return (
+                        <div
+                          key={v.uid}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-[#E2E8F0] px-3 py-2"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <Avatar name={vName} photoUrl={v.photoUrl} size="xs" />
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-[#0B1F3A] truncate inline-flex items-center gap-1">
+                                <span>{vName}</span>
+                                {vIsOfficial && (
+                                  <span className="inline-flex items-center text-[#D4A017]">
+                                    <StarIcons count={3} />
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-[#64748B]">
+                                Seen at {formatTime(v.lastSeenAt)}
+                              </div>
+                            </div>
+                          </div>
+                          <CheckCheck className="h-4 w-4 text-emerald-600 shrink-0" />
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Group Members & WhatsApp-Style Host Moderation Modal */}
+        {showMembersModal && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/65 p-4 backdrop-blur-sm"
+            onClick={() => setShowMembersModal(false)}
+          >
+            <div
+              className="my-auto w-full max-w-lg rounded-2xl border border-[#CBD5E1] bg-white p-5 sm:p-6 shadow-2xl space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-lg font-extrabold text-[#0B1F3A] inline-flex items-center gap-2">
+                    <Users className="h-5 w-5 text-[#D4A017]" />
+                    Group Members
+                  </h2>
+                  <p className="text-xs text-[#64748B]">
+                    {isOfficialGroup
+                      ? `Official Verified ${OFFICIAL_BRAND_NAME} group (3 Stars).`
+                      : activeStarTier.nextTarget
+                      ? `${activeApprovedCount} / ${activeStarTier.nextTarget.toLocaleString()} approved members toward ${activeStarTier.stars + 1}★ (${activeStarTier.stars === 0 ? '1★ at 200 · 2★ at 500 · 3★ at 2,000' : 'automatic upgrade'}).`
+                      : `${activeStarTier.label} — maximum 3 stars achieved automatically!`}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowMembersModal(false)}
+                  className="p-1 text-[#64748B] hover:text-[#0B1F3A]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {/* Invite Link Bar (Host must still accept new people) */}
+              {isApprovedMemberOfActive && (
+                <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] text-[#334155]">
+                    <div className="font-bold text-[#0B1F3A] inline-flex items-center gap-1">
+                      <UserPlus className="h-3.5 w-3.5 text-[#D4A017]" /> Add / Invite a Classmate
+                    </div>
+                    <div>Invited students still need the group host&rsquo;s approval before joining.</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyInviteLink()}
+                    className="inline-flex items-center gap-1 rounded-lg bg-[#0B1F3A] px-3 py-1.5 text-[11px] font-bold text-[#FDE047]"
+                  >
+                    <Copy className="h-3 w-3" />
+                    {inviteCopied ? 'Copied!' : 'Copy Invite Link'}
+                  </button>
+                </div>
+              )}
+
+              {/* Tabs */}
+              <div className="flex gap-1.5 border-b border-[#E2E8F0] pb-2">
+                <button
+                  type="button"
+                  onClick={() => setMembersTab('approved')}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-bold ${
+                    membersTab === 'approved'
+                      ? 'bg-[#0B1F3A] text-[#FDE047]'
+                      : 'bg-[#F8FAFC] text-[#475569] hover:bg-[#EEF2F7]'
+                  }`}
+                >
+                  Approved ({approvedMembers.length})
+                </button>
+                {isHostOfActive && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setMembersTab('pending')}
+                      className={`rounded-lg px-3 py-1.5 text-xs font-bold ${
+                        membersTab === 'pending'
+                          ? 'bg-amber-500 text-white'
+                          : 'bg-amber-50 text-amber-900 hover:bg-amber-100'
+                      }`}
+                    >
+                      Pending ({pendingMembers.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMembersTab('removed')}
+                      className={`rounded-lg px-3 py-1.5 text-xs font-bold ${
+                        membersTab === 'removed'
+                          ? 'bg-red-600 text-white'
+                          : 'bg-red-50 text-red-900 hover:bg-red-100'
+                      }`}
+                    >
+                      Removed ({removedMembers.length})
+                    </button>
+                  </>
+                )}
+              </div>
+
+              {/* Member Lists */}
+              <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+                {membersTab === 'approved' && (
+                  <>
+                    {approvedMembers.length === 0 ? (
+                      <p className="text-xs text-[#64748B] text-center py-6">
+                        No approved members yet.
+                      </p>
+                    ) : (
+                      approvedMembers.map((m) => {
+                        const isHostMember = m.uid === activeGroup.creatorUid || m.role === 'host';
+                        const isOfficialMember = isOfficialGroup && isHostMember;
+                        const memDisplayName = getPublicDisplayName(m.name, isOfficialMember);
+                        return (
+                        <div
+                          key={m.uid}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-[#E2E8F0] px-3 py-2"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <Avatar name={memDisplayName} photoUrl={m.photoUrl} size="xs" />
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-[#0B1F3A] truncate inline-flex items-center gap-1">
+                                <span>{memDisplayName}</span>
+                                {isHostMember && activeStarTier.stars > 0 && (
+                                  <span className="inline-flex items-center text-[#D4A017]">
+                                    <StarIcons count={activeStarTier.stars} />
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-[#64748B] uppercase font-bold">
+                                {isOfficialMember
+                                  ? 'Official Owner'
+                                  : isHostMember
+                                  ? 'Group Host'
+                                  : 'Member'}
+                              </div>
+                            </div>
+                          </div>
+                          {isHostOfActive && m.uid !== activeGroup.creatorUid && m.uid !== user?.uid && (
+                            <button
+                              type="button"
+                              disabled={memberActionBusy === m.uid}
+                              onClick={() => void handleModerateMember(m, 'removed')}
+                              className="inline-flex items-center gap-1 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-[11px] font-bold text-red-700 hover:bg-red-50 disabled:opacity-50"
+                            >
+                              <UserMinus className="h-3 w-3" /> Remove
+                            </button>
+                          )}
+                        </div>
+                        );
+                      })
+                    )}
+                  </>
+                )}
+
+                {isHostOfActive && membersTab === 'pending' && (
+                  <>
+                    {pendingMembers.length === 0 ? (
+                      <p className="text-xs text-[#64748B] text-center py-6">
+                        No pending join requests right now.
+                      </p>
+                    ) : (
+                      pendingMembers.map((m) => (
+                        <div
+                          key={m.uid}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/60 px-3 py-2.5"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <Avatar name={m.name} photoUrl={m.photoUrl} size="xs" />
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-[#0B1F3A] truncate">
+                                {m.name}
+                              </div>
+                              <div className="text-[10px] text-amber-900">
+                                {m.addedByName
+                                  ? `Invited by ${m.addedByName}`
+                                  : 'Requested to join'}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={memberActionBusy === m.uid}
+                              onClick={() => void handleModerateMember(m, 'approved')}
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                            >
+                              <UserCheck className="h-3 w-3" /> Accept
+                            </button>
+                            <button
+                              type="button"
+                              disabled={memberActionBusy === m.uid}
+                              onClick={() => void handleModerateMember(m, 'decline')}
+                              className="inline-flex items-center gap-1 rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-bold text-[#475569] hover:bg-slate-50 disabled:opacity-50"
+                            >
+                              Decline
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </>
+                )}
+
+                {isHostOfActive && membersTab === 'removed' && (
+                  <>
+                    {removedMembers.length === 0 ? (
+                      <p className="text-xs text-[#64748B] text-center py-6">
+                        No removed members.
+                      </p>
+                    ) : (
+                      removedMembers.map((m) => (
+                        <div
+                          key={m.uid}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50/60 px-3 py-2"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <Avatar name={m.name} photoUrl={m.photoUrl} size="xs" />
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-[#0B1F3A] truncate">
+                                {m.name}
+                              </div>
+                              <div className="text-[10px] font-bold text-red-800 uppercase">
+                                Removed (Blocked)
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={memberActionBusy === m.uid}
+                            onClick={() => void handleModerateMember(m, 'approved')}
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-bold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3 w-3" /> Restore
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // GROUPS DIRECTORY VIEW
+  return (
+    <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div>
+          <p className="text-xs font-bold uppercase tracking-wider text-emerald-700">
+            Online Community · Text, Voice Notes &amp; Live Lessons
+          </p>
+          <h1 className="mt-1 font-display text-3xl font-extrabold text-[#0B1F3A]">
+            Verified Study Groups
+          </h1>
+          <p className="mt-1 text-sm text-[#475569] max-w-2xl">
+            Chat with fellow JAMB students online, share voice notes, and join audio-only live
+            lessons hosted by verified creators (up to 200 listeners per room).
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            if (!user || !isCloudSignedIn) {
+              onRequireLogin();
+              return;
+            }
+            setShowCreateModal(true);
+          }}
+          className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#0B1F3A] px-4 py-3 text-xs font-bold text-[#FDE047] hover:bg-[#132E54]"
+        >
+          <Plus className="h-4 w-4" />
+          Request New Group
+        </button>
+      </div>
+
+      {notice && (
+        <div
+          className={`rounded-xl border px-4 py-3 text-xs font-semibold ${
+            notice.type === 'ok'
+              ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
+              : 'border-red-300 bg-red-50 text-red-900'
+          }`}
+        >
+          {notice.msg}
+        </div>
+      )}
+
+      {/* Owner 1-click Official TopicEdge UTME Group Setup */}
+      {isAdmin && user && isCloudSignedIn && !groups.some((g) => g.id === OFFICIAL_GROUP_ID) && (
+        <div className="rounded-2xl border-2 border-[#D4A017] bg-[#0B1F3A] p-5 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#FDE047]">
+              <ShieldCheck className="h-4 w-4" /> Owner Action
+            </div>
+            <h2 className="font-display text-lg font-extrabold">
+              Launch Your Official &ldquo;TopicEdge UTME&rdquo; Group
+            </h2>
+            <p className="text-xs text-slate-200 max-w-xl">
+              Creates your permanently verified owner hub in <strong>Announcements Only</strong> mode (you post updates, mock schedules, and referral notices — no daily lesson classes required). You can toggle Open Q&amp;A on anytime.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={officialBusy}
+            onClick={async () => {
+              setOfficialBusy(true);
+              const res = await createOfficialStudyGroup({ owner: user, postMode: 'announcements' });
+              setOfficialBusy(false);
+              if (res.ok && res.id) {
+                showNotice('ok', 'Your Official Verified "TopicEdge UTME" group is now live!');
+                setActiveGroupId(res.id);
+              } else {
+                showNotice('err', res.error || 'Could not create official group.');
+              }
+            }}
+            className="shrink-0 inline-flex items-center justify-center gap-2 rounded-xl bg-[#D4A017] px-5 py-3 text-xs font-extrabold text-[#0B1F3A] hover:bg-[#FDE047] disabled:opacity-50"
+          >
+            <ShieldCheck className="h-4 w-4" />
+            {officialBusy ? 'Creating…' : 'Create TopicEdge UTME Group'}
+          </button>
+        </div>
+      )}
+
+      {/* Owner 1-click Official TopicEdge Competition Group Setup */}
+      {isAdmin && user && isCloudSignedIn && !groups.some((g) => g.id === OFFICIAL_COMPETITION_GROUP_ID) && (
+        <div className="rounded-2xl border-2 border-amber-400 bg-gradient-to-r from-[#0B1F3A] via-[#132E54] to-[#0B1F3A] p-5 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-300">
+              <Trophy className="h-4 w-4" /> Official Weekly Competition Hub
+            </div>
+            <h2 className="font-display text-lg font-extrabold">
+              Launch &ldquo;{OFFICIAL_COMPETITION_GROUP_NAME}&rdquo; (3★ Verified)
+            </h2>
+            <p className="text-xs text-slate-200 max-w-xl">
+              Creates your second official 3-star group for weekly Saturday competitions (100 questions: English 40 + 3×20, 66m 40s total, 40s per question, scored over 400, live leaderboard, ₦200 airtime winner card &amp; AI congratulatory voice note). Your existing TopicEdge UTME members remain untouched!
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={competitionBusy}
+            onClick={async () => {
+              setCompetitionBusy(true);
+              const res = await createOfficialCompetitionGroup({ owner: user, postMode: 'open' });
+              setCompetitionBusy(false);
+              if (res.ok && res.id) {
+                showNotice('ok', 'Your Official Verified "TopicEdge Competition" group is now live!');
+                setActiveGroupId(res.id);
+              } else {
+                showNotice('err', res.error || 'Could not create TopicEdge Competition group.');
+              }
+            }}
+            className="shrink-0 inline-flex items-center justify-center gap-2 rounded-xl bg-amber-400 px-5 py-3 text-xs font-extrabold text-[#0B1F3A] hover:bg-amber-300 disabled:opacity-50"
+          >
+            <Trophy className="h-4 w-4" />
+            {competitionBusy ? 'Creating…' : 'Create Competition Group'}
+          </button>
+        </div>
+      )}
+
+      {/* Subject Filter Chips */}
+      <div className="flex flex-wrap gap-2">
+        {(Object.keys(SUBJECT_LABELS) as StudyGroupSubject[]).map((key) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setSubjectFilter(key)}
+            className={`rounded-lg border px-3 py-1.5 text-xs font-bold transition ${
+              subjectFilter === key
+                ? 'border-[#0B1F3A] bg-[#0B1F3A] text-[#FDE047]'
+                : 'border-[#CBD5E1] bg-white text-[#475569] hover:bg-[#F8FAFC]'
+            }`}
+          >
+            {SUBJECT_LABELS[key]}
+          </button>
+        ))}
+      </div>
+
+      {/* User's own pending / rejected group requests */}
+      {myPendingOrRejected.length > 0 && (
+        <div className="space-y-2">
+          <h2 className="text-xs font-bold uppercase tracking-wider text-[#64748B]">
+            Your Group Requests
+          </h2>
+          <div className="grid gap-3 sm:grid-cols-2">
+            {myPendingOrRejected.map((g) => (
+              <div
+                key={g.id}
+                className="rounded-2xl border border-amber-300 bg-amber-50 p-4 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-display text-sm font-bold text-[#0B1F3A]">{g.name}</span>
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                      g.status === 'pending'
+                        ? 'bg-amber-200 text-amber-950'
+                        : 'bg-red-200 text-red-900'
+                    }`}
+                  >
+                    <Clock className="h-3 w-3" /> {g.status}
+                  </span>
+                </div>
+                <p className="text-xs text-amber-950">
+                  Target: <strong>{g.plannedMembers} members</strong> · {SUBJECT_LABELS[g.subject]}
+                </p>
+                {g.status === 'pending' ? (
+                  <p className="text-[11px] text-amber-900">
+                    Waiting for Admin verification before this group opens publicly.
+                  </p>
+                ) : (
+                  g.rejectionReason && (
+                    <p className="text-[11px] text-red-800">Reason: {g.rejectionReason}</p>
+                  )
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Approved Groups Grid */}
+      {approvedGroups.length === 0 ? (
+        <div className="rounded-2xl border border-[#CBD5E1] bg-white p-10 text-center space-y-3">
+          <Users className="mx-auto h-10 w-10 text-[#94A3B8]" />
+          <h2 className="font-display text-lg font-bold text-[#0B1F3A]">
+            No Verified Study Groups Yet
+          </h2>
+          <p className="text-xs text-[#64748B] max-w-md mx-auto">
+            Apply to start the first verified study group (50+ planned members required). Once the
+            Admin verifies your request, students can chat, send voice notes, and join your live
+            voice lessons!
+          </p>
+        </div>
+      ) : (
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {approvedGroups.map((g) => {
+            const official = isOfficialStudyGroup(g);
+            const isCompCard = g.id === OFFICIAL_COMPETITION_GROUP_ID;
+            const announceOnly = g.postMode === 'announcements';
+            const count = groupCounts[g.id] || 0;
+            const tier = getGroupStarTier(count, official);
+            const hostName = getPublicDisplayName(g.creatorName, official);
+            return (
+            <div
+              key={g.id}
+              className={`flex flex-col rounded-2xl border p-5 transition shadow-sm ${
+                official
+                  ? 'border-2 border-[#D4A017] bg-gradient-to-b from-[#FFFDF5] to-white hover:border-[#0B1F3A]'
+                  : 'border-[#CBD5E1] bg-white hover:border-[#0B1F3A]'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Avatar name={hostName} photoUrl={g.creatorPhotoUrl} size="sm" />
+                  <div className="min-w-0">
+                    <h3 className="font-display text-base font-extrabold text-[#0B1F3A] truncate">
+                      {g.name}
+                    </h3>
+                    <div className="text-[11px] text-[#64748B] truncate">
+                      {official ? 'Official Channel' : `Host: ${hostName}`}
+                    </div>
+                  </div>
+                </div>
+                {g.isLive ? (
+                  <span className="shrink-0 inline-flex items-center gap-1 rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-bold text-white animate-pulse">
+                    <Radio className="h-3 w-3" /> LIVE
+                  </span>
+                ) : (
+                  <StarBadge tier={tier} />
+                )}
+              </div>
+
+              <p className="mt-3 text-xs text-[#475569] line-clamp-2 flex-1">
+                {g.description || g.reason}
+              </p>
+
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-1 text-[11px] text-[#64748B]">
+                <span className="font-semibold text-[#0B1F3A]">
+                  {isCompCard ? '₦200 Weekly · Saturday' : official ? OFFICIAL_BRAND_NAME : SUBJECT_LABELS[g.subject]}
+                </span>
+                {announceOnly ? (
+                  <span className="inline-flex items-center gap-1 font-semibold text-amber-800">
+                    <Megaphone className="h-3 w-3" /> Announcements Only
+                  </span>
+                ) : (
+                  <span>{count > 0 ? `${count} members` : `Goal: ${g.plannedMembers}+`}</span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setActiveGroupId(g.id)}
+                className={`mt-4 w-full rounded-xl py-2.5 text-xs font-bold transition ${
+                  g.isLive
+                    ? 'bg-red-600 text-white hover:bg-red-700'
+                    : isCompCard
+                    ? 'bg-amber-400 text-[#0B1F3A] hover:bg-amber-300'
+                    : 'bg-[#0B1F3A] text-[#FDE047] hover:bg-[#132E54]'
+                }`}
+              >
+                {g.isLive
+                  ? 'Join Live Voice Lesson'
+                  : isCompCard
+                  ? 'Enter Weekly Competition'
+                  : announceOnly
+                  ? 'Open Official Updates'
+                  : 'Open Group Chat'}
+              </button>
+            </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Request New Group Modal */}
+      {showCreateModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/65 p-4 backdrop-blur-sm">
+          <form
+            onSubmit={handleSubmitGroupRequest}
+            className="my-auto w-full max-w-lg rounded-2xl border border-[#CBD5E1] bg-white p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="font-display text-xl font-extrabold text-[#0B1F3A]">
+                  {isAdmin ? 'Create Verified Study Group' : 'Apply for a Verified Study Group'}
+                </h2>
+                <p className="text-xs text-[#64748B]">
+                  Groups require Admin verification before opening. Minimum target:{' '}
+                  <strong>50 members</strong>.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCreateModal(false)}
+                className="p-1 text-[#64748B] hover:text-[#0B1F3A]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-[#475569] mb-1">Group Name *</label>
+              <input
+                type="text"
+                required
+                minLength={3}
+                maxLength={80}
+                value={createForm.name}
+                onChange={(e) => setCreateForm((f) => ({ ...f, name: e.target.value }))}
+                placeholder="e.g. Medicine Aspirants 2026"
+                className="w-full rounded-xl border border-[#CBD5E1] px-3.5 py-2.5 text-sm"
+              />
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-bold text-[#475569] mb-1">Subject Focus</label>
+                <select
+                  value={createForm.subject}
+                  onChange={(e) =>
+                    setCreateForm((f) => ({ ...f, subject: e.target.value as StudyGroupSubject }))
+                  }
+                  className="w-full rounded-xl border border-[#CBD5E1] px-3 py-2.5 text-sm"
+                >
+                  {(Object.keys(SUBJECT_LABELS) as StudyGroupSubject[]).map((key) => (
+                    <option key={key} value={key}>
+                      {SUBJECT_LABELS[key]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-[#475569] mb-1">
+                  Planned Members (Min 50) *
+                </label>
+                <input
+                  type="number"
+                  required
+                  min={50}
+                  max={5000}
+                  value={createForm.plannedMembers}
+                  onChange={(e) => setCreateForm((f) => ({ ...f, plannedMembers: e.target.value }))}
+                  className="w-full rounded-xl border border-[#CBD5E1] px-3.5 py-2.5 text-sm font-mono"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-[#475569] mb-1">
+                Reason for Creating This Group *
+              </label>
+              <textarea
+                required
+                minLength={10}
+                maxLength={500}
+                rows={3}
+                value={createForm.reason}
+                onChange={(e) => setCreateForm((f) => ({ ...f, reason: e.target.value }))}
+                placeholder="Tell the Admin how you will teach, organize revision, and grow to 50+ students..."
+                className="w-full rounded-xl border border-[#CBD5E1] px-3.5 py-2.5 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-[#475569] mb-1">
+                Short Description (Optional)
+              </label>
+              <input
+                type="text"
+                maxLength={300}
+                value={createForm.description}
+                onChange={(e) => setCreateForm((f) => ({ ...f, description: e.target.value }))}
+                placeholder="e.g. Daily 8pm voice revision for Biology & Chemistry"
+                className="w-full rounded-xl border border-[#CBD5E1] px-3.5 py-2.5 text-sm"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={createBusy}
+              className="w-full rounded-xl bg-[#0B1F3A] py-3 text-sm font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
+            >
+              {createBusy
+                ? 'Submitting...'
+                : isAdmin
+                ? 'Create & Verify Group Now'
+                : 'Submit for Admin Verification'}
+            </button>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

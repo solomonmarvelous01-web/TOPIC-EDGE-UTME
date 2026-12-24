@@ -1,0 +1,1825 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
+import {
+  AppNotification,
+  AppPage,
+  AttemptRecord,
+  AuditLogEntry,
+  Entitlement,
+  PaymentRecord,
+  PlatformSettings,
+  Question,
+  ReferralRecord,
+  StudyGroup,
+  SubjectId,
+  SubjectMeta,
+  Topic,
+  UserProfile,
+} from './types';
+import { INITIAL_SUBJECTS, INITIAL_TOPICS } from './data/syllabus';
+import {
+  INITIAL_PASSAGES,
+  INITIAL_POSSIBLE_QUESTIONS,
+  INITIAL_QUESTIONS,
+} from './data/questions';
+import {
+  BANK_DETAILS,
+  MAX_BUNDLE_SUBJECTS,
+  buildBundleNarration,
+  calculateBundleTotal,
+  formatAccessDetail,
+  getPaymentSubjectIds,
+  isEntitlementActive,
+} from './utils/topicEdgeLogic';
+import {
+  adminDeleteCloudPayment,
+  adminDeleteStudyGroup,
+  adminGrantManualEntitlementCloud,
+  adminMarkReferralPaid,
+  adminMarkReferralSubscribed,
+  adminResetAllPaymentsAndUnlocks,
+  adminReviewStudyGroup,
+  adminUpdateCloudPaymentStatus,
+  auth,
+  batchDeleteCloudQuestions,
+  batchSaveCloudQuestions,
+  checkIsAdminCloud,
+  createOfficialCompetitionGroup,
+  createOfficialStudyGroup,
+  deleteCloudQuestion,
+  ensureCloudUserProfile,
+  fetchCloudQuestionsForSync,
+  fetchCloudReferrals,
+  fetchCloudStudentData,
+  findCloudUserIdsByEmail,
+  formatFirebaseAuthError,
+  isBootstrappedAdminEmail,
+  makeStudentCode,
+  refreshCurrentAuthUser,
+  registerWithEmailPassword,
+  resendVerificationEmail,
+  saveCloudAttempt,
+  saveCloudPayment,
+  saveCloudQuestion,
+  saveCloudReferral,
+  setStudyGroupPostMode,
+  signInWithEmailPassword,
+  signInWithGoogle,
+  signOutUser,
+  subscribeAdminPayments,
+  subscribeStudentEntitlements,
+  subscribeStudentPayments,
+  subscribeStudyGroups,
+  testConnection,
+  updateCloudPaymentProof,
+  updateCloudUserPhoto,
+  updateCloudUserProfile,
+} from './lib/firebase';
+import { isValidPhoneNumber, normalizePhoneNumber } from './utils/jambReadiness';
+import { Navbar, Footer } from './components/NavbarFooter';
+import { HomePage } from './components/HomePage';
+import { QAStudyView } from './components/QAStudyView';
+import { SubjectDetailView } from './components/SubjectDetailView';
+import { SubjectLearningView } from './components/SubjectLearningView';
+import { PracticeWorkspace } from './components/PracticeWorkspace';
+import { FullMockExam } from './components/FullMockExam';
+import { PaymentFlow } from './components/PaymentFlow';
+import { StudentDashboard } from './components/StudentDashboard';
+import { StudyChatPage } from './components/StudyChatPage';
+import { AdminDashboard } from './components/AdminDashboard';
+import { AdminPinGate } from './components/AdminPinGate';
+import {
+  AuthPage,
+  ProfileSettingsPage,
+  StaticInfoPage,
+} from './components/InfoAndAuthPages';
+import { WhatsAppButton } from './components/WhatsAppButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
+
+const STORAGE_KEY = 'topicedge_utme_state_v1';
+const PENDING_REF_KEY = 'topicedge_pending_ref';
+
+function readInitialPendingRef(): string {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const fromUrl = (params.get('ref') || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24);
+    if (fromUrl) {
+      localStorage.setItem(PENDING_REF_KEY, fromUrl);
+      return fromUrl;
+    }
+    return (localStorage.getItem(PENDING_REF_KEY) || '').trim().toUpperCase().slice(0, 24);
+  } catch {
+    return '';
+  }
+}
+
+interface PersistedState {
+  subjects: SubjectMeta[];
+  topics: Topic[];
+  questions: Question[];
+  payments: PaymentRecord[];
+  entitlements: Entitlement[];
+  attempts: AttemptRecord[];
+  notifications: AppNotification[];
+  auditLogs: AuditLogEntry[];
+  settings: PlatformSettings;
+  localUser: UserProfile | null;
+}
+
+function loadLocalState(): PersistedState {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PersistedState>;
+      return {
+        subjects:
+          parsed.subjects?.length === 5
+            ? parsed.subjects.map((s) =>
+                s.accessDays === 30 ? { ...s, accessDays: 365 } : s
+              )
+            : INITIAL_SUBJECTS,
+        topics: (() => {
+          if (!parsed.topics?.length) return INITIAL_TOPICS;
+          const bioDefaults = INITIAL_TOPICS.filter((t) => t.subjectId === 'biology');
+          const bioDefaultIds = new Set(bioDefaults.map((t) => t.id));
+          const otherTopics = parsed.topics.filter((t) => t.subjectId !== 'biology');
+          const customBioTopics = parsed.topics.filter(
+            (t) => t.subjectId === 'biology' && !bioDefaultIds.has(t.id)
+          );
+          return [...bioDefaults, ...customBioTopics, ...otherTopics];
+        })(),
+        questions: (() => {
+          const seed = [...INITIAL_QUESTIONS, ...INITIAL_POSSIBLE_QUESTIONS];
+          if (!parsed.questions?.length) return seed;
+          const existingIds = new Set(parsed.questions.map((q) => q.id));
+          const missing = seed.filter((q) => !existingIds.has(q.id));
+          return [...parsed.questions, ...missing];
+        })(),
+        payments: parsed.payments || [],
+        entitlements: parsed.entitlements || [],
+        attempts: parsed.attempts || [],
+        notifications: parsed.notifications || [],
+        auditLogs: parsed.auditLogs || [],
+        settings: parsed.settings || {
+          allowCalculatorInStrictCbt: false,
+          defaultPriceNaira: BANK_DETAILS.defaultPriceNaira,
+          defaultAccessDays: BANK_DETAILS.defaultAccessDays,
+        },
+        localUser: parsed.localUser || null,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {
+    subjects: INITIAL_SUBJECTS,
+    topics: INITIAL_TOPICS,
+    questions: [...INITIAL_QUESTIONS, ...INITIAL_POSSIBLE_QUESTIONS],
+    payments: [],
+    entitlements: [],
+    attempts: [],
+    notifications: [],
+    auditLogs: [],
+    settings: {
+      allowCalculatorInStrictCbt: false,
+      defaultPriceNaira: BANK_DETAILS.defaultPriceNaira,
+      defaultAccessDays: BANK_DETAILS.defaultAccessDays,
+    },
+    localUser: null,
+  };
+}
+
+export default function App() {
+  const initial = useMemo(() => loadLocalState(), []);
+  const [page, setPage] = useState<AppPage>(() => {
+    try {
+      return new URLSearchParams(window.location.search).has('group') ? 'chat' : 'home';
+    } catch {
+      return 'home';
+    }
+  });
+  const [selectedSubjectId, setSelectedSubjectId] = useState<SubjectId>('biology');
+  const [learningSubjectId, setLearningSubjectId] = useState<SubjectId | null>(null);
+  const [initialChatGroupId, setInitialChatGroupId] = useState<string | null>(null);
+  const [practiceTopicId, setPracticeTopicId] = useState<string | null>(null);
+  const [practiceSubtopic, setPracticeSubtopic] = useState<string | null>(null);
+  const [retryIds, setRetryIds] = useState<string[] | null>(null);
+
+  const [subjects, setSubjects] = useState<SubjectMeta[]>(initial.subjects);
+  const [topics, setTopics] = useState<Topic[]>(initial.topics);
+  const [questions, setQuestions] = useState<Question[]>(initial.questions);
+  const [payments, setPayments] = useState<PaymentRecord[]>(initial.payments);
+  const [entitlements, setEntitlements] = useState<Entitlement[]>(initial.entitlements);
+  const [attempts, setAttempts] = useState<AttemptRecord[]>(initial.attempts);
+  const [notifications, setNotifications] = useState<AppNotification[]>(initial.notifications);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(initial.auditLogs);
+  const [settings, setSettings] = useState<PlatformSettings>(initial.settings);
+
+  const [user, setUser] = useState<UserProfile | null>(initial.localUser);
+  const [cloudUsers, setCloudUsers] = useState<UserProfile[]>([]);
+  const [referrals, setReferrals] = useState<ReferralRecord[]>([]);
+  const [studyGroups, setStudyGroups] = useState<StudyGroup[]>([]);
+  const [pendingRefCode, setPendingRefCode] = useState<string>(() => readInitialPendingRef());
+  const [phoneModalInput, setPhoneModalInput] = useState('');
+  const [phoneModalError, setPhoneModalError] = useState('');
+  const [phoneModalBusy, setPhoneModalBusy] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [adminPinToken, setAdminPinToken] = useState<string | null>(null);
+  const [adminPinSource, setAdminPinSource] = useState<'env' | 'saved'>('saved');
+  const [isCloudSignedIn, setIsCloudSignedIn] = useState(false);
+  const [needsEmailVerify, setNeedsEmailVerify] = useState(false);
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const syncToastTimerRef = useRef<number | null>(null);
+
+  const showSyncToast = useCallback((msg: string) => {
+    setSyncNotice(msg);
+    if (syncToastTimerRef.current) window.clearTimeout(syncToastTimerRef.current);
+    syncToastTimerRef.current = window.setTimeout(() => {
+      setSyncNotice(null);
+    }, 4500);
+  }, []);
+
+  // Persist local state — including non-admin student offline snapshot so purchased subjects stay unlocked offline!
+  // Admin privileges are NEVER cached offline and always require live verified Auth + PIN.
+  useEffect(() => {
+    try {
+      const offlineStudent =
+        user && user.role !== 'admin' ? user : null;
+      const payload: PersistedState = {
+        subjects,
+        topics,
+        questions,
+        payments,
+        entitlements,
+        attempts,
+        notifications,
+        auditLogs,
+        settings,
+        localUser: offlineStudent,
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore quota errors
+    }
+  }, [
+    subjects,
+    topics,
+    questions,
+    payments,
+    entitlements,
+    attempts,
+    notifications,
+    auditLogs,
+    settings,
+    user,
+    isCloudSignedIn,
+  ]);
+
+  // Sync helper: pulls latest profile, purchased unlocks, payments, and approved CBT questions + short explanations
+  const syncCloudSession = useCallback(
+    async (
+      fbUser: { uid: string; email: string | null; displayName: string | null; emailVerified: boolean },
+      announce = false
+    ) => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        return;
+      }
+      try {
+        const storedRef = (() => {
+          try {
+            return (localStorage.getItem(PENDING_REF_KEY) || '').trim().toUpperCase().slice(0, 24);
+          } catch {
+            return '';
+          }
+        })();
+        const profile = await ensureCloudUserProfile({
+          uid: fbUser.uid,
+          email: fbUser.email || '',
+          fullName: fbUser.displayName || 'TopicEdge Student',
+          emailVerified: fbUser.emailVerified,
+          referredByCode: storedRef || undefined,
+        });
+        const adminOk = isBootstrappedAdminEmail(fbUser.email, fbUser.emailVerified);
+        setIsAdmin(adminOk);
+        if (!adminOk) setAdminPinToken(null);
+        setUser({ ...profile, role: adminOk ? 'admin' : 'student' });
+
+        // If user already has a valid phone number & referral code, record referral right away
+        const effectiveRef = (profile.referredByCode || storedRef || '').trim().toUpperCase();
+        if (
+          !adminOk &&
+          effectiveRef &&
+          effectiveRef !== profile.studentCode &&
+          isValidPhoneNumber(profile.whatsapp)
+        ) {
+          saveCloudReferral({
+            referrerCode: effectiveRef,
+            referredUid: fbUser.uid,
+            referredName: profile.fullName,
+            referredEmail: profile.email,
+            referredPhone: profile.whatsapp,
+          }).catch(() => {});
+          try {
+            localStorage.removeItem(PENDING_REF_KEY);
+          } catch {
+            // ignore
+          }
+          setPendingRefCode('');
+        }
+
+        const cloud = await fetchCloudStudentData(fbUser.uid, adminOk);
+        const nowTs = Date.now();
+        if (adminOk) {
+          setPayments(cloud.payments);
+          setEntitlements(cloud.entitlements);
+          if (cloud.auditLogs.length > 0) setAuditLogs(cloud.auditLogs);
+          if (cloud.users.length > 0) setCloudUsers(cloud.users);
+        } else {
+          setPayments(cloud.payments);
+          setEntitlements(cloud.entitlements);
+          setAuditLogs([]);
+          setCloudUsers([]);
+        }
+        const liveReferrals = await fetchCloudReferrals(fbUser.uid, profile.studentCode, adminOk);
+        setReferrals(liveReferrals);
+
+        const activeSubjectIds = cloud.entitlements
+          .filter((e) => (adminOk || e.studentId === fbUser.uid) && isEntitlementActive(e, nowTs))
+          .map((e) => e.subjectId);
+
+        const syncedQs = await fetchCloudQuestionsForSync(activeSubjectIds, adminOk);
+        if (syncedQs.length > 0) {
+          setQuestions((prev) => {
+            const byId = new Map<string, Question>();
+            for (const q of prev) byId.set(q.id, q);
+            for (const q of syncedQs) byId.set(q.id, q);
+            return Array.from(byId.values());
+          });
+        }
+
+        if (announce) {
+          const unlockedCount = new Set(activeSubjectIds).size;
+          showSyncToast(
+            unlockedCount > 0
+              ? `Synced — ${unlockedCount} unlocked subject${unlockedCount === 1 ? '' : 's'} & latest questions saved offline.`
+              : 'Synced — latest updates saved for offline use.'
+          );
+        }
+      } catch (err) {
+        // Offline or temporary network issue: preserve the already-saved offline session & purchases!
+        console.warn('Cloud sync skipped (using offline copy):', err);
+      }
+    },
+    [showSyncToast]
+  );
+
+  // Firebase Auth listener & automatic online sync
+  useEffect(() => {
+    testConnection().catch(() => {});
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) {
+        setIsCloudSignedIn(false);
+        setNeedsEmailVerify(false);
+        setIsAdmin(false);
+        setAdminPinToken(null);
+        setCloudUsers([]);
+        setAuditLogs([]);
+        // Keep a previously cached non-admin student snapshot intact when offline
+        // so students keep their purchased unlocks & synced CBT questions while data is off.
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          return;
+        }
+        return;
+      }
+      setIsCloudSignedIn(true);
+      setNeedsEmailVerify(!fbUser.emailVerified);
+      await syncCloudSession(fbUser, true);
+    });
+
+    const handleBackOnline = () => {
+      const fbUser = auth.currentUser;
+      if (fbUser) {
+        void syncCloudSession(fbUser, true);
+      } else {
+        // Even before login, pull latest free preview questions when back online
+        fetchCloudQuestionsForSync([], false)
+          .then((qs) => {
+            if (qs.length === 0) return;
+            setQuestions((prev) => {
+              const byId = new Map<string, Question>();
+              for (const q of prev) byId.set(q.id, q);
+              for (const q of qs) byId.set(q.id, q);
+              return Array.from(byId.values());
+            });
+          })
+          .catch(() => {});
+      }
+    };
+
+    window.addEventListener('online', handleBackOnline);
+    return () => {
+      unsub();
+      window.removeEventListener('online', handleBackOnline);
+      if (syncToastTimerRef.current) window.clearTimeout(syncToastTimerRef.current);
+    };
+  }, [syncCloudSession]);
+
+  // Real-time live listeners:
+  // - Student: entitlements & payments update IMMEDIATELY the second Admin approves!
+  // - Admin: newly submitted student payments appear IMMEDIATELY with no refresh!
+  const prevUnlockedCountRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!isCloudSignedIn || !user) return;
+
+    if (isAdmin) {
+      const unsubAdminPay = subscribeAdminPayments((livePayments) => {
+        setPayments(livePayments);
+      });
+      return () => unsubAdminPay();
+    }
+
+    prevUnlockedCountRef.current = null;
+    const unsubEnts = subscribeStudentEntitlements(user.uid, (liveEnts) => {
+      setEntitlements((prev) => {
+        const other = prev.filter((e) => e.studentId !== user.uid);
+        return [...liveEnts, ...other];
+      });
+      const activeIds = Array.from(
+        new Set(
+          liveEnts
+            .filter((e) => isEntitlementActive(e, Date.now()))
+            .map((e) => e.subjectId)
+        )
+      );
+      if (
+        prevUnlockedCountRef.current !== null &&
+        activeIds.length > prevUnlockedCountRef.current
+      ) {
+        showSyncToast(
+          `Unlocked live! ${activeIds.length} subject${activeIds.length === 1 ? '' : 's'} now open on your account.`
+        );
+      }
+      prevUnlockedCountRef.current = activeIds.length;
+
+      if (activeIds.length > 0 && typeof navigator !== 'undefined' && navigator.onLine) {
+        fetchCloudQuestionsForSync(activeIds, false)
+          .then((qs) => {
+            if (qs.length === 0) return;
+            setQuestions((prev) => {
+              const byId = new Map<string, Question>();
+              for (const q of prev) byId.set(q.id, q);
+              for (const q of qs) byId.set(q.id, q);
+              return Array.from(byId.values());
+            });
+          })
+          .catch(() => {});
+      }
+    });
+
+    const unsubPay = subscribeStudentPayments(user.uid, (livePayments) => {
+      setPayments(livePayments);
+    });
+
+    return () => {
+      unsubEnts();
+      unsubPay();
+    };
+  }, [isCloudSignedIn, user?.uid, isAdmin, showSyncToast]);
+
+  // Subscribe to study groups for Admin verification queue
+  useEffect(() => {
+    if (!isCloudSignedIn || !isAdmin || !user?.uid) {
+      setStudyGroups([]);
+      return;
+    }
+    const unsub = subscribeStudyGroups({
+      uid: user.uid,
+      isAdmin: true,
+      onUpdate: setStudyGroups,
+    });
+    return () => unsub();
+  }, [isCloudSignedIn, isAdmin, user?.uid]);
+
+  const navigate = (nextPage: AppPage) => {
+    setAuthError(null);
+    setPage(nextPage);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const unlockedSubjectIds = useMemo(() => {
+    const set = new Set<SubjectId>();
+    const now = Date.now();
+    entitlements.forEach((e) => {
+      if (
+        (!user || e.studentId === user.uid || isAdmin) &&
+        isEntitlementActive(e, now)
+      ) {
+        set.add(e.subjectId);
+      }
+    });
+    return set;
+  }, [entitlements, user, isAdmin]);
+
+  const [refreshingQuestions, setRefreshingQuestions] = useState(false);
+  const lastQuestionsSyncRef = useRef<number>(0);
+
+  const refreshCloudQuestions = useCallback(
+    async (force = false) => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      const nowTs = Date.now();
+      if (!force && nowTs - lastQuestionsSyncRef.current < 15_000) return;
+      lastQuestionsSyncRef.current = nowTs;
+      setRefreshingQuestions(true);
+      try {
+        const activeIds = Array.from(unlockedSubjectIds);
+        const syncedQs = await fetchCloudQuestionsForSync(activeIds, isAdmin);
+        if (syncedQs.length > 0) {
+          setQuestions((prev) => {
+            const byId = new Map<string, Question>();
+            for (const q of prev) byId.set(q.id, q);
+            for (const q of syncedQs) byId.set(q.id, q);
+            return Array.from(byId.values());
+          });
+          if (force) {
+            const approvedTotal = syncedQs.filter((q) => q.status === 'approved').length;
+            showSyncToast(`Synced latest questions (${approvedTotal} approved available).`);
+          }
+        }
+      } catch (err) {
+        console.warn('Question refresh skipped:', err);
+      } finally {
+        setRefreshingQuestions(false);
+      }
+    },
+    [unlockedSubjectIds, isAdmin, showSyncToast]
+  );
+
+  // Pull newly uploaded/approved questions whenever a student enters Q&A Study, Subject, Practice, CBT, or Full Mock
+  useEffect(() => {
+    if (
+      page === 'qa-study' ||
+      page === 'subject-detail' ||
+      page === 'practice' ||
+      page === 'cbt' ||
+      page === 'possible' ||
+      page === 'ai-practice' ||
+      page === 'full-mock'
+    ) {
+      void refreshCloudQuestions(false);
+    }
+  }, [page, refreshCloudQuestions]);
+
+  const studentPayments = useMemo(() => {
+    if (isAdmin) return payments;
+    if (!user) return [];
+    return payments.filter((p) => p.studentId === user.uid);
+  }, [payments, user, isAdmin]);
+
+  const handleGoogleSignIn = async (forAdmin = false) => {
+    setAuthError(null);
+    try {
+      const cred = await signInWithGoogle();
+      const adminOk = await checkIsAdminCloud(
+        cred.user.uid,
+        cred.user.email,
+        cred.user.emailVerified
+      );
+      if (forAdmin && !adminOk) {
+        await signOutUser().catch(() => {});
+        setUser(null);
+        setIsAdmin(false);
+        setAdminPinToken(null);
+        setCloudUsers([]);
+        setAuditLogs([]);
+        setPayments([]);
+        setEntitlements([]);
+        setAuthError('Access denied. This account is not authorized to open the administrator area.');
+        return;
+      }
+      navigate(adminOk && forAdmin ? 'admin' : 'dashboard');
+    } catch (err) {
+      setAuthError(formatFirebaseAuthError(err));
+    }
+  };
+
+  const handleEmailRegister = async (data: {
+    fullName: string;
+    email: string;
+    whatsapp: string;
+    password: string;
+  }) => {
+    setAuthError(null);
+    try {
+      const cred = await registerWithEmailPassword({
+        fullName: data.fullName,
+        email: data.email,
+        password: data.password,
+      });
+      const code = makeStudentCode(cred.user.uid);
+      const cleanedRef = (pendingRefCode || '').trim().toUpperCase();
+      const validRef = cleanedRef && cleanedRef !== code ? cleanedRef : undefined;
+      const profile: UserProfile = {
+        uid: cred.user.uid,
+        studentCode: code,
+        fullName: data.fullName,
+        email: data.email,
+        whatsapp: data.whatsapp,
+        referredByCode: validRef,
+        role: 'student',
+        createdAt: Date.now(),
+      };
+      setUser(profile);
+      setIsAdmin(false);
+      setIsCloudSignedIn(true);
+      setNeedsEmailVerify(!cred.user.emailVerified);
+      if (cred.user.emailVerified) {
+        await updateCloudUserProfile(cred.user.uid, data.fullName, data.whatsapp, validRef).catch(() => {});
+        if (validRef) {
+          await saveCloudReferral({
+            referrerCode: validRef,
+            referredUid: cred.user.uid,
+            referredName: data.fullName,
+            referredEmail: data.email,
+            referredPhone: data.whatsapp,
+          }).catch(() => {});
+          try {
+            localStorage.removeItem(PENDING_REF_KEY);
+          } catch {
+            // ignore
+          }
+          setPendingRefCode('');
+        }
+      } else {
+        showSyncToast('Account created! Check your email inbox to verify your account.');
+      }
+      navigate('dashboard');
+    } catch (err) {
+      setAuthError(formatFirebaseAuthError(err));
+    }
+  };
+
+  const handleEmailLogin = async (data: { email: string; password: string }) => {
+    setAuthError(null);
+    try {
+      const cred = await signInWithEmailPassword(data.email, data.password);
+      setNeedsEmailVerify(!cred.user.emailVerified);
+      navigate('dashboard');
+    } catch (err) {
+      setAuthError(formatFirebaseAuthError(err));
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (isCloudSignedIn) {
+      await signOutUser().catch(() => {});
+    }
+    setUser(null);
+    setIsAdmin(false);
+    setNeedsEmailVerify(false);
+    setAdminPinToken(null);
+    setCloudUsers([]);
+    setReferrals([]);
+    setAuditLogs([]);
+    setPayments([]);
+    setEntitlements([]);
+    navigate('home');
+  };
+
+  const handleCreatePaymentIntent = async (
+    subjectSelection: SubjectId | SubjectId[]
+  ): Promise<PaymentRecord> => {
+    const rawList = Array.isArray(subjectSelection) ? subjectSelection : [subjectSelection];
+    const pickedIds = Array.from(new Set(rawList)).slice(0, MAX_BUNDLE_SUBJECTS);
+    const finalIds: SubjectId[] = pickedIds.length > 0 ? pickedIds : [subjects[0].id];
+    const primaryId = finalIds[0];
+    const pickedMeta = finalIds.map((id) => subjects.find((s) => s.id === id)).filter(Boolean) as SubjectMeta[];
+    const totalAmount = calculateBundleTotal(finalIds, subjects);
+    const now = Date.now();
+    const record: PaymentRecord = {
+      id: `pay-${now}-${Math.floor(Math.random() * 1000)}`,
+      studentId: user?.uid || 'guest',
+      studentCode: user?.studentCode || 'TE-GUEST',
+      studentName: user?.fullName || 'Student',
+      studentEmail: user?.email || '',
+      studentWhatsapp: user?.whatsapp || '',
+      subjectId: primaryId,
+      subjectIds: finalIds,
+      amount: totalAmount,
+      senderAccountName: '',
+      transactionRef: '',
+      narration: buildBundleNarration(
+        pickedMeta.map((s) => s.shortName),
+        user?.studentCode || 'TE-GUEST'
+      ),
+      status: 'awaiting_payment',
+      createdAt: now,
+      expiresAt: now + BANK_DETAILS.paymentWindowMinutes * 60 * 1000,
+    };
+    setPayments((prev) => [record, ...prev]);
+    if (isCloudSignedIn && user) {
+      await saveCloudPayment(record).catch((err) => {
+        console.warn('Initial payment intent write deferred until proof submission:', err);
+      });
+    }
+    return record;
+  };
+
+  const handleSubmitProof = async (params: {
+    paymentId: string;
+    senderAccountName: string;
+    studentEmail: string;
+    transactionRef: string;
+    narration: string;
+    studentWhatsapp: string;
+    proofUrl: string;
+    proofFileName: string;
+  }) => {
+    const existingRecord = payments.find((p) => p.id === params.paymentId);
+    setPayments((prev) =>
+      prev.map((p) =>
+        p.id === params.paymentId
+          ? {
+              ...p,
+              senderAccountName: params.senderAccountName,
+              studentEmail: params.studentEmail,
+              transactionRef: params.transactionRef,
+              narration: params.narration,
+              studentWhatsapp: params.studentWhatsapp,
+              proofUrl: params.proofUrl,
+              proofFileName: params.proofFileName,
+              status: 'proof_submitted',
+              submittedAt: Date.now(),
+            }
+          : p
+      )
+    );
+    if (isCloudSignedIn) {
+      await updateCloudPaymentProof({
+        paymentId: params.paymentId,
+        payment: existingRecord,
+        senderAccountName: params.senderAccountName,
+        studentEmail: params.studentEmail,
+        studentWhatsapp: params.studentWhatsapp,
+        transactionRef: params.transactionRef,
+        narration: params.narration,
+        proofUrl: params.proofUrl,
+        proofFileName: params.proofFileName,
+      });
+    }
+  };
+
+  const handleAdminUpdatePayment = async (
+    payment: PaymentRecord,
+    status: 'approved' | 'rejected',
+    reason?: string
+  ): Promise<{ ok: boolean; message?: string }> => {
+    const subj = subjects.find((s) => s.id === payment.subjectId) || subjects[0];
+    const now = Date.now();
+    setPayments((prev) =>
+      prev.map((p) =>
+        p.id === payment.id
+          ? { ...p, status, rejectionReason: reason, reviewedAt: now, reviewedBy: user?.email }
+          : p
+      )
+    );
+
+    const targetIds = getPaymentSubjectIds(payment);
+    const targetNames = targetIds
+      .map((sid) => subjects.find((s) => s.id === sid)?.name || sid)
+      .join(', ');
+
+    // Resolve matching verified Google UIDs from local list AND direct Firestore query
+    // so even with 500+ registered students, approvals ALWAYS hit the real signed-in account.
+    const targetStudentIds = new Set<string>([payment.studentId]);
+    const payEmail = (payment.studentEmail || '').trim().toLowerCase();
+    if (payEmail) {
+      cloudUsers.forEach((cu) => {
+        if ((cu.email || '').trim().toLowerCase() === payEmail && cu.uid) {
+          targetStudentIds.add(cu.uid);
+        }
+      });
+      if (isCloudSignedIn && isAdmin) {
+        const directMatches = await findCloudUserIdsByEmail(payEmail);
+        directMatches.forEach((uid) => targetStudentIds.add(uid));
+      }
+    }
+    const resolvedUids = Array.from(targetStudentIds);
+
+    if (status === 'approved') {
+      const newEnts: Entitlement[] = [];
+      for (const targetUid of resolvedUids) {
+        for (const sid of targetIds) {
+          const sMeta = subjects.find((s) => s.id === sid) || subj;
+          newEnts.push({
+            id: `${targetUid}_${sid}`,
+            studentId: targetUid,
+            subjectId: sid,
+            paymentId: payment.id,
+            approvedBy: user?.email || 'admin',
+            approvedAt: now,
+            expiresAt: now + sMeta.accessDays * 24 * 60 * 60 * 1000,
+            active: true,
+          });
+        }
+      }
+      setEntitlements((prev) => {
+        const newIds = new Set(newEnts.map((e) => e.id));
+        return [...newEnts, ...prev.filter((e) => !newIds.has(e.id))];
+      });
+      setNotifications((prev) => [
+        {
+          id: `notif-${now}`,
+          studentId: payment.studentId,
+          title:
+            targetIds.length > 1
+              ? `${targetIds.length} Subjects Unlocked!`
+              : `${targetNames} Unlocked!`,
+          message: `Your payment was approved. Full access to ${targetNames} is active for ${formatAccessDetail(subj.accessDays)}.`,
+          createdAt: now,
+          read: false,
+        },
+        ...prev,
+      ]);
+    } else {
+      setNotifications((prev) => [
+        {
+          id: `notif-${now}`,
+          studentId: payment.studentId,
+          title: `Payment Rejected — ${targetNames}`,
+          message: reason || 'Please review your receipt and re-submit payment proof.',
+          createdAt: now,
+          read: false,
+        },
+        ...prev,
+      ]);
+    }
+
+    setAuditLogs((prev) => [
+      {
+        id: `log-${now}`,
+        actorEmail: user?.email || 'admin',
+        action: `payment_${status}`,
+        targetId: payment.id,
+        note: reason || `${targetNames} (${payment.studentName})`,
+        createdAt: now,
+      },
+      ...prev,
+    ]);
+
+    if (isCloudSignedIn && isAdmin) {
+      const result = await adminUpdateCloudPaymentStatus({
+        payment,
+        status,
+        rejectionReason: reason,
+        actorEmail: user?.email || 'admin',
+        accessDays: subj.accessDays,
+        targetStudentIds: resolvedUids,
+      });
+      if (status === 'approved') {
+        // Automatically mark any referral linked to this student as eligible for ₦100 airtime
+        for (const uid of resolvedUids) {
+          const matchingRef = referrals.find((r) => r.referredUid === uid || r.id === uid);
+          const studentRec = cloudUsers.find((u) => u.uid === uid);
+          const refCode = (matchingRef?.referrerCode || studentRec?.referredByCode || '').trim().toUpperCase();
+          if (refCode || matchingRef) {
+            const inviter = cloudUsers.find(
+              (u) => (u.studentCode || '').trim().toUpperCase() === refCode
+            );
+            void adminMarkReferralSubscribed({
+              referredUid: uid,
+              referrerUid: inviter?.uid,
+              referrerName: inviter?.fullName,
+              referrerPhone: inviter?.whatsapp,
+            });
+            setReferrals((prev) =>
+              prev.map((r) =>
+                r.referredUid === uid && r.airtimeStatus !== 'paid'
+                  ? {
+                      ...r,
+                      subscribed: true,
+                      airtimeStatus: 'eligible',
+                      subscribedAt: now,
+                      referrerUid: inviter?.uid || r.referrerUid,
+                      referrerName: inviter?.fullName || r.referrerName,
+                      referrerPhone: inviter?.whatsapp || r.referrerPhone,
+                    }
+                  : r
+              )
+            );
+          }
+        }
+        if (result.entitlementsCreated > 0) {
+          const msg = `Saved online — unlocked ${targetIds.length} subject${targetIds.length === 1 ? '' : 's'} live for ${payment.studentName}.`;
+          showSyncToast(msg);
+          return { ok: true, message: msg };
+        }
+        const errMsg =
+          result.error ||
+          `Cloud unlock could not finish. Please check connection and click Re-sync / Renew.`;
+        showSyncToast(errMsg);
+        return { ok: false, message: errMsg };
+      }
+      if (result.error) {
+        showSyncToast(result.error);
+        return { ok: false, message: result.error };
+      }
+    }
+    return { ok: true };
+  };
+
+  const currentSubject = subjects.find((s) => s.id === selectedSubjectId) || subjects[0];
+  const allStudents = useMemo(() => {
+    const map = new Map<string, UserProfile>();
+    cloudUsers.forEach((u) => map.set(u.uid, u));
+    if (user) map.set(user.uid, user);
+    return Array.from(map.values());
+  }, [cloudUsers, user]);
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#F6F8FB] text-[#0B1F3A]">
+      <Navbar
+        currentPage={page}
+        user={user}
+        isAdmin={isAdmin}
+        onNavigate={navigate}
+        onSignOut={handleSignOut}
+      />
+
+      {isCloudSignedIn && needsEmailVerify && user && (
+        <div className="border-b border-amber-300 bg-amber-50 px-4 py-2.5">
+          <div className="mx-auto flex max-w-7xl flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-950">
+            <span>
+              <strong>Verify your email ({user.email})</strong> — click the link we sent to your inbox (check spam too) so your progress and purchases sync across devices.
+            </span>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={verifyBusy}
+                onClick={async () => {
+                  setVerifyBusy(true);
+                  const res = await resendVerificationEmail();
+                  setVerifyBusy(false);
+                  showSyncToast(
+                    res.ok
+                      ? 'Verification email sent again! Check your inbox.'
+                      : res.error || 'Could not resend email right now.'
+                  );
+                }}
+                className="rounded-lg border border-amber-400 bg-white px-2.5 py-1 font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+              >
+                Resend Link
+              </button>
+              <button
+                type="button"
+                disabled={verifyBusy}
+                onClick={async () => {
+                  setVerifyBusy(true);
+                  try {
+                    const refreshed = await refreshCurrentAuthUser();
+                    if (refreshed?.emailVerified) {
+                      setNeedsEmailVerify(false);
+                      await syncCloudSession(refreshed, true);
+                      if (user.whatsapp && isValidPhoneNumber(user.whatsapp)) {
+                        await updateCloudUserProfile(
+                          refreshed.uid,
+                          user.fullName,
+                          user.whatsapp,
+                          user.referredByCode
+                        ).catch(() => {});
+                        if (user.referredByCode && user.referredByCode !== user.studentCode) {
+                          await saveCloudReferral({
+                            referrerCode: user.referredByCode,
+                            referredUid: refreshed.uid,
+                            referredName: user.fullName,
+                            referredEmail: user.email,
+                            referredPhone: user.whatsapp,
+                          }).catch(() => {});
+                        }
+                      }
+                      showSyncToast('Email verified! Cloud sync is now active.');
+                    } else {
+                      showSyncToast('Not verified yet — tap the link in your email inbox first.');
+                    }
+                  } finally {
+                    setVerifyBusy(false);
+                  }
+                }}
+                className="rounded-lg bg-[#0B1F3A] px-2.5 py-1 font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
+              >
+                {verifyBusy ? 'Checking…' : "I've Verified — Refresh"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <main className="flex-1">
+        {(page === 'home' || page === 'subjects') && (
+          <HomePage
+            subjects={subjects}
+            topics={topics}
+            questions={questions}
+            entitlements={entitlements.filter(
+              (e) => !user || e.studentId === user.uid || isAdmin
+            )}
+            onSelectSubject={(id) => {
+              setSelectedSubjectId(id);
+              navigate('subject-detail');
+            }}
+            onOpenLearning={(id) => {
+              setLearningSubjectId(id || null);
+              navigate('learning');
+            }}
+            onOpenQAStudy={(id) => {
+              setSelectedSubjectId(id);
+              setPracticeTopicId(null);
+              navigate('qa-study');
+            }}
+            onNavigate={navigate}
+            onStartPayment={(id) => {
+              setSelectedSubjectId(id);
+              navigate('payment-instructions');
+            }}
+          />
+        )}
+
+        {page === 'learning' && (
+          <SubjectLearningView
+            subjects={subjects}
+            topics={topics}
+            entitlements={entitlements.filter(
+              (e) => !user || e.studentId === user.uid || isAdmin
+            )}
+            isAdmin={isAdmin}
+            initialSubjectId={learningSubjectId}
+            onUnlockSubject={(sid) => {
+              setSelectedSubjectId(sid);
+              navigate('payment-instructions');
+            }}
+            onOpenPracticeForTopic={(sid, tid) => {
+              setSelectedSubjectId(sid);
+              setPracticeTopicId(tid);
+              setPracticeSubtopic(null);
+              setRetryIds(null);
+              navigate('practice');
+            }}
+            onOpenQAForTopic={(sid, tid) => {
+              setSelectedSubjectId(sid);
+              setPracticeTopicId(tid || null);
+              navigate('qa-study');
+            }}
+            onOpenCbtHub={(sid) => {
+              if (sid) {
+                setSelectedSubjectId(sid);
+                navigate('subject-detail');
+              } else {
+                navigate('subjects');
+              }
+            }}
+          />
+        )}
+
+        {page === 'qa-study' && (
+          <QAStudyView
+            subjects={subjects}
+            topics={topics}
+            passages={INITIAL_PASSAGES}
+            questions={questions}
+            entitlements={entitlements.filter(
+              (e) => !user || e.studentId === user.uid || isAdmin
+            )}
+            isAdmin={isAdmin}
+            initialSubjectId={selectedSubjectId}
+            initialTopicId={practiceTopicId}
+            onUnlockSubject={(sid) => {
+              setSelectedSubjectId(sid);
+              navigate('payment-instructions');
+            }}
+            onOpenLearning={(sid) => {
+              setLearningSubjectId(sid);
+              navigate('learning');
+            }}
+            onOpenCbtPractice={(sid, tid) => {
+              setSelectedSubjectId(sid);
+              setPracticeTopicId(tid || null);
+              setPracticeSubtopic(null);
+              setRetryIds(null);
+              navigate(tid ? 'practice' : 'cbt');
+            }}
+            onRefreshQuestions={() => void refreshCloudQuestions(true)}
+            refreshingQuestions={refreshingQuestions}
+            onBack={() => navigate('subjects')}
+          />
+        )}
+
+        {(page === 'subject-detail' || page === 'topic-detail') && (
+          <SubjectDetailView
+            subject={currentSubject}
+            topics={topics}
+            questions={questions}
+            attempts={attempts}
+            entitlements={entitlements.filter(
+              (e) => !user || e.studentId === user.uid || isAdmin
+            )}
+            isAdmin={isAdmin}
+            onBack={() => navigate('subjects')}
+            onOpenLearning={(sid) => {
+              setLearningSubjectId(sid);
+              navigate('learning');
+            }}
+            onOpenQAStudy={(sid, tid) => {
+              setSelectedSubjectId(sid);
+              setPracticeTopicId(tid || null);
+              navigate('qa-study');
+            }}
+            onStartTopicPractice={(sid, tid, sub) => {
+              setSelectedSubjectId(sid);
+              setPracticeTopicId(tid);
+              setPracticeSubtopic(sub || null);
+              setRetryIds(null);
+              navigate('practice');
+            }}
+            onStartPossiblePractice={(sid) => {
+              setSelectedSubjectId(sid);
+              setPracticeTopicId(null);
+              setPracticeSubtopic(null);
+              setRetryIds(null);
+              navigate('possible');
+            }}
+            onStartCbt={(sid) => {
+              setSelectedSubjectId(sid);
+              setPracticeTopicId(null);
+              setPracticeSubtopic(null);
+              setRetryIds(null);
+              navigate('cbt');
+            }}
+            onUnlockSubject={(sid) => {
+              setSelectedSubjectId(sid);
+              navigate('payment-instructions');
+            }}
+          />
+        )}
+
+        {(page === 'practice' || page === 'cbt' || page === 'possible' || page === 'ai-practice') && (
+          <PracticeWorkspace
+            mode={page === 'cbt' ? 'cbt' : page === 'possible' || page === 'ai-practice' ? 'possible' : 'topic'}
+            subjects={subjects}
+            topics={topics}
+            passages={INITIAL_PASSAGES}
+            questions={questions}
+            initialSubjectId={selectedSubjectId}
+            initialTopicId={practiceTopicId}
+            initialSubtopic={practiceSubtopic}
+            retryQuestionIds={retryIds}
+            studentId={user?.uid || 'guest'}
+            settings={settings}
+            unlockedSubjectIds={unlockedSubjectIds}
+            isAdmin={isAdmin}
+            onSaveAttempt={(att) => {
+              setAttempts((prev) => [att, ...prev]);
+              if (isCloudSignedIn && user) {
+                saveCloudAttempt(att).catch(() => {});
+              }
+            }}
+            onExit={() => navigate('subject-detail')}
+            onUnlockSubject={(sid) => {
+              setSelectedSubjectId(sid);
+              navigate('payment-instructions');
+            }}
+          />
+        )}
+
+        {page === 'full-mock' && (
+          <FullMockExam
+            subjects={subjects}
+            questions={questions}
+            studentId={user?.uid || 'guest'}
+            unlockedSubjectIds={unlockedSubjectIds}
+            isAdmin={isAdmin}
+            onSaveAttempt={(att) => {
+              setAttempts((prev) => [att, ...prev]);
+              if (isCloudSignedIn && user) {
+                saveCloudAttempt(att).catch(() => {});
+              }
+            }}
+            onExit={() => navigate('dashboard')}
+            onUnlockSubject={(sid) => {
+              setSelectedSubjectId(sid);
+              navigate('payment-instructions');
+            }}
+          />
+        )}
+
+        {(page === 'payment-instructions' || page === 'submit-proof' || page === 'payment-history') && (
+          <PaymentFlow
+            mode={
+              page === 'submit-proof'
+                ? 'submit-proof'
+                : page === 'payment-history'
+                ? 'history'
+                : 'instructions'
+            }
+            subjects={subjects}
+            selectedSubjectId={selectedSubjectId}
+            unlockedSubjectIds={Array.from(unlockedSubjectIds)}
+            onSelectSubject={setSelectedSubjectId}
+            user={user}
+            isCloudSignedIn={isCloudSignedIn}
+            payments={studentPayments}
+            onCreatePaymentIntent={handleCreatePaymentIntent}
+            onSubmitProof={handleSubmitProof}
+            onNavigateMode={(m) =>
+              navigate(
+                m === 'submit-proof'
+                  ? 'submit-proof'
+                  : m === 'history'
+                  ? 'payment-history'
+                  : 'payment-instructions'
+              )
+            }
+            onRequireLogin={() => navigate('login')}
+            onOpenSubject={(id) => {
+              setSelectedSubjectId(id);
+              navigate('subject-detail');
+            }}
+            onGoToDashboard={() => navigate('dashboard')}
+          />
+        )}
+
+        {(page === 'dashboard' || page === 'performance' || page === 'purchased') && (
+          <StudentDashboard
+            user={user}
+            subjects={subjects}
+            topics={topics}
+            attempts={attempts}
+            entitlements={entitlements.filter(
+              (e) => !user || e.studentId === user.uid || isAdmin
+            )}
+            notifications={notifications.filter(
+              (n) => !user || n.studentId === user.uid || isAdmin
+            )}
+            referrals={referrals}
+            onRefreshAccess={async () => {
+              const fbUser = auth.currentUser;
+              if (fbUser) {
+                await syncCloudSession(fbUser, true);
+              } else {
+                showSyncToast('Sign in with mobile data on to check your latest unlocked subjects.');
+              }
+            }}
+            onNavigate={navigate}
+            onSelectSubject={(id) => {
+              setSelectedSubjectId(id);
+              navigate('subject-detail');
+            }}
+            onRetryWrong={(sid, ids) => {
+              setSelectedSubjectId(sid);
+              setRetryIds(ids);
+              setPracticeTopicId(null);
+              navigate('practice');
+            }}
+            onUnlockSubject={(id) => {
+              setSelectedSubjectId(id);
+              navigate('payment-instructions');
+            }}
+            onOpenQAStudy={(id) => {
+              setSelectedSubjectId(id);
+              setPracticeTopicId(null);
+              navigate('qa-study');
+            }}
+            onMarkNotificationsRead={() =>
+              setNotifications((prev) => prev.map((n) => ({ ...n, read: true })))
+            }
+            onUpdatePhoto={async (photoUrl) => {
+              if (!user) return;
+              setUser((prev) => (prev ? { ...prev, photoUrl } : prev));
+              if (isCloudSignedIn) {
+                await updateCloudUserPhoto(user.uid, photoUrl);
+              }
+              showSyncToast(photoUrl ? 'Profile picture updated!' : 'Profile picture removed.');
+            }}
+          />
+        )}
+
+        {page === 'chat' && (
+          <StudyChatPage
+            user={user}
+            isAdmin={isAdmin}
+            isCloudSignedIn={isCloudSignedIn}
+            initialGroupId={initialChatGroupId}
+            allQuestions={questions}
+            cloudUsers={allStudents}
+            onRequireLogin={() => navigate('login')}
+            onGoPractice={() => navigate('subjects')}
+          />
+        )}
+
+        {(page === 'register' || page === 'login' || page === 'admin-login') && (
+          <AuthPage
+            mode={page}
+            referralCode={page === 'register' ? pendingRefCode || undefined : undefined}
+            errorMsg={authError}
+            onGoogleSignIn={() => handleGoogleSignIn(page === 'admin-login')}
+            onEmailRegister={handleEmailRegister}
+            onEmailLogin={handleEmailLogin}
+            onNavigate={navigate}
+          />
+        )}
+
+        {page === 'profile' && (
+          <ProfileSettingsPage
+            user={user}
+            onNavigate={navigate}
+            onUpdateProfile={(fullName, whatsapp) => {
+              if (!user) return;
+              setUser({ ...user, fullName, whatsapp });
+              if (isCloudSignedIn) {
+                updateCloudUserProfile(user.uid, fullName, whatsapp).catch(() => {});
+              }
+            }}
+          />
+        )}
+
+        {(page === 'about' || page === 'support' || page === 'privacy' || page === 'terms') && (
+          <StaticInfoPage page={page} />
+        )}
+
+        {page === 'admin' &&
+          (!isAdmin ? (
+            <AuthPage
+              mode="admin-login"
+              errorMsg={authError || undefined}
+              onGoogleSignIn={() => handleGoogleSignIn(true)}
+              onEmailRegister={handleEmailRegister}
+              onEmailLogin={handleEmailLogin}
+              onNavigate={navigate}
+            />
+          ) : !adminPinToken ? (
+            <AdminPinGate
+              onUnlocked={(token, src) => {
+                setAdminPinToken(token);
+                setAdminPinSource(src);
+              }}
+              onSignOut={handleSignOut}
+              onGoHome={() => navigate('home')}
+            />
+          ) : (
+            <AdminDashboard
+              actorEmail={user?.email || 'admin'}
+              adminPinToken={adminPinToken}
+              adminPinSource={adminPinSource}
+              onPinTokenUpdated={(nextToken) => setAdminPinToken(nextToken)}
+              onLockConsole={() => setAdminPinToken(null)}
+              subjects={subjects}
+              topics={topics}
+              questions={questions}
+              payments={payments}
+              entitlements={entitlements}
+              students={allStudents}
+              auditLogs={auditLogs}
+              referrals={referrals}
+              studyGroups={studyGroups}
+              settings={settings}
+              onUpdatePayment={handleAdminUpdatePayment}
+              onReviewStudyGroup={async (groupId, status, rejectionReason) => {
+                const res = await adminReviewStudyGroup({ groupId, status, rejectionReason });
+                if (res.ok) {
+                  setStudyGroups((prev) =>
+                    prev.map((g) =>
+                      g.id === groupId
+                        ? {
+                            ...g,
+                            status,
+                            rejectionReason: status === 'rejected' ? rejectionReason : undefined,
+                          }
+                        : g
+                    )
+                  );
+                }
+                return res;
+              }}
+              onDeleteStudyGroup={async (groupId) => {
+                const res = await adminDeleteStudyGroup(groupId);
+                if (res.ok) {
+                  setStudyGroups((prev) => prev.filter((g) => g.id !== groupId));
+                }
+                return res;
+              }}
+              onCreateOfficialGroup={async () => {
+                if (!user) return { ok: false, error: 'Please sign in as admin first.' };
+                const res = await createOfficialStudyGroup({
+                  owner: user,
+                  postMode: 'announcements',
+                });
+                return res;
+              }}
+              onCreateCompetitionGroup={async () => {
+                if (!user) return { ok: false, error: 'Please sign in as admin first.' };
+                const res = await createOfficialCompetitionGroup({
+                  owner: user,
+                  postMode: 'open',
+                });
+                return res;
+              }}
+              onToggleGroupPostMode={async (groupId, postMode) => {
+                const res = await setStudyGroupPostMode({ groupId, postMode });
+                if (res.ok) {
+                  setStudyGroups((prev) =>
+                    prev.map((g) => (g.id === groupId ? { ...g, postMode } : g))
+                  );
+                }
+                return res;
+              }}
+              onOpenStudyGroup={(groupId) => {
+                setInitialChatGroupId(groupId);
+                navigate('chat');
+              }}
+              onMarkReferralPaid={async (ref) => {
+                if (isCloudSignedIn && isAdmin) {
+                  const res = await adminMarkReferralPaid({
+                    referralId: ref.id,
+                    actorEmail: user?.email || 'admin',
+                    referrerUid: ref.referrerUid,
+                    referrerName: ref.referrerName,
+                    referrerPhone: ref.referrerPhone,
+                    note: `Sent ₦100 airtime to ${ref.referrerName || ref.referrerCode} (${ref.referrerPhone || 'no phone'}) for inviting ${ref.referredName}`,
+                  });
+                  if (!res.ok) {
+                    showSyncToast(res.error || 'Could not update referral status online.');
+                    return { ok: false, message: res.error };
+                  }
+                }
+                const now = Date.now();
+                setReferrals((prev) =>
+                  prev.map((r) =>
+                    r.id === ref.id
+                      ? {
+                          ...r,
+                          subscribed: true,
+                          airtimeStatus: 'paid',
+                          paidAt: now,
+                          referrerUid: ref.referrerUid || r.referrerUid,
+                          referrerName: ref.referrerName || r.referrerName,
+                          referrerPhone: ref.referrerPhone || r.referrerPhone,
+                        }
+                      : r
+                  )
+                );
+                const msg = `Marked ₦100 airtime sent to ${ref.referrerName || ref.referrerCode}.`;
+                showSyncToast(msg);
+                return { ok: true, message: msg };
+              }}
+              onDeletePayment={async (payment) => {
+                setPayments((prev) => prev.filter((p) => p.id !== payment.id));
+                const now = Date.now();
+                setAuditLogs((prev) => [
+                  {
+                    id: `log-${now}`,
+                    actorEmail: user?.email || 'admin',
+                    action: 'payment_deleted',
+                    targetId: payment.id,
+                    note: `Deleted payment record (${payment.studentName} · ${payment.status})`,
+                    createdAt: now,
+                  },
+                  ...prev,
+                ]);
+                if (isCloudSignedIn && isAdmin) {
+                  const res = await adminDeleteCloudPayment({
+                    paymentId: payment.id,
+                    actorEmail: user?.email || 'admin',
+                    note: `Deleted payment record (${payment.studentName} · ${payment.status})`,
+                  });
+                  if (!res.ok) {
+                    showSyncToast(res.error || 'Could not delete payment online.');
+                    return { ok: false, message: res.error };
+                  }
+                }
+                showSyncToast('Payment record deleted.');
+                return { ok: true };
+              }}
+              onResetAllPayments={async (includeEntitlements) => {
+                let cloudMsg = '';
+                if (isCloudSignedIn && isAdmin) {
+                  const res = await adminResetAllPaymentsAndUnlocks({
+                    actorEmail: user?.email || 'admin',
+                    includeEntitlements,
+                  });
+                  if (res.error) {
+                    showSyncToast(res.error);
+                    return { ok: false, message: res.error };
+                  }
+                  cloudMsg = `Cleared ${res.paymentsDeleted} payment${res.paymentsDeleted === 1 ? '' : 's'}${
+                    includeEntitlements
+                      ? ` and ${res.entitlementsDeleted} test unlock${res.entitlementsDeleted === 1 ? '' : 's'}`
+                      : ''
+                  } from cloud.`;
+                }
+                setPayments([]);
+                if (includeEntitlements) {
+                  setEntitlements([]);
+                }
+                const now = Date.now();
+                setAuditLogs((prev) => [
+                  {
+                    id: `log-${now}`,
+                    actorEmail: user?.email || 'admin',
+                    action: includeEntitlements ? 'payments_and_unlocks_reset' : 'payments_reset',
+                    targetId: 'all',
+                    note: cloudMsg || 'Cleared local payment records to start fresh.',
+                    createdAt: now,
+                  },
+                  ...prev,
+                ]);
+                const finalMsg =
+                  cloudMsg || 'All payment records cleared. Revenue is now ₦0 — ready to start fresh.';
+                showSyncToast(finalMsg);
+                return { ok: true, message: finalMsg };
+              }}
+              onUpsertQuestion={(q) => {
+                setQuestions((prev) => [q, ...prev.filter((x) => x.id !== q.id)]);
+                if (isCloudSignedIn && isAdmin) {
+                  saveCloudQuestion(q)
+                    .then(() => {
+                      showSyncToast('Question saved online — now visible to paid students.');
+                    })
+                    .catch(() => {
+                      showSyncToast('Could not save this question online. Check connection and re-save.');
+                    });
+                }
+              }}
+              onDeleteQuestion={(id) => {
+                setQuestions((prev) => prev.filter((x) => x.id !== id));
+                if (isCloudSignedIn && isAdmin) {
+                  deleteCloudQuestion(id).catch(() => {});
+                }
+              }}
+              onDeleteQuestionsBatch={(ids) => {
+                const idSet = new Set(ids);
+                setQuestions((prev) => prev.filter((x) => !idSet.has(x.id)));
+                if (isCloudSignedIn && isAdmin) {
+                  batchDeleteCloudQuestions(ids)
+                    .then((deleted) => {
+                      if (deleted > 0) {
+                        showSyncToast(`Deleted ${deleted} question${deleted === 1 ? '' : 's'} from online database.`);
+                      }
+                    })
+                    .catch(() => {
+                      showSyncToast('Could not finish deleting all questions online. Please try again.');
+                    });
+                }
+              }}
+              onApproveQuestionsBatch={(ids) => {
+                const idSet = new Set(ids);
+                const approvedList: Question[] = [];
+                setQuestions((prev) =>
+                  prev.map((q) => {
+                    if (!idSet.has(q.id)) return q;
+                    const updated: Question = { ...q, status: 'approved' };
+                    approvedList.push(updated);
+                    return updated;
+                  })
+                );
+                if (isCloudSignedIn && isAdmin && approvedList.length > 0) {
+                  batchSaveCloudQuestions(approvedList)
+                    .then(() => {
+                      showSyncToast(
+                        `Approved ${approvedList.length} question${approvedList.length === 1 ? '' : 's'} online — visible to paid students!`
+                      );
+                    })
+                    .catch(() => {
+                      showSyncToast('Could not sync approved questions online. Please try again.');
+                    });
+                }
+              }}
+              onUpdateQuestionsBatch={(updatedList) => {
+                if (updatedList.length === 0) return;
+                const map = new Map(updatedList.map((u) => [u.id, u]));
+                setQuestions((prev) => prev.map((q) => map.get(q.id) ?? q));
+                if (isCloudSignedIn && isAdmin) {
+                  batchSaveCloudQuestions(updatedList).catch(() => {
+                    showSyncToast('Could not sync question updates online.');
+                  });
+                }
+              }}
+              onBulkImport={(list) => {
+                const now = Date.now();
+                const stamped = list.map((q, i) => ({
+                  ...q,
+                  createdAt: q.createdAt || now + i,
+                }));
+                setQuestions((prev) => {
+                  const ids = new Set(stamped.map((l) => l.id));
+                  return [...stamped, ...prev.filter((x) => !ids.has(x.id))];
+                });
+                if (isCloudSignedIn && isAdmin && stamped.length > 0) {
+                  batchSaveCloudQuestions(stamped)
+                    .then(() => {
+                      showSyncToast(
+                        `Saved ${stamped.length} uploaded question${stamped.length === 1 ? '' : 's'} online!`
+                      );
+                    })
+                    .catch(() => {
+                      showSyncToast(
+                        'Uploaded locally, but online sync had an error. Keep data on and re-save.'
+                      );
+                    });
+                }
+              }}
+              onUpsertTopic={(t) =>
+                setTopics((prev) => [t, ...prev.filter((x) => x.id !== t.id)])
+              }
+              onUpdateSubject={(s) =>
+                setSubjects((prev) => prev.map((x) => (x.id === s.id ? s : x)))
+              }
+              onUpdateSettings={setSettings}
+              onGrantManualEntitlement={(studentId, subjectId, note) => {
+                const subj = subjects.find((s) => s.id === subjectId) || subjects[0];
+                const targetStudent = allStudents.find((s) => s.uid === studentId);
+                const now = Date.now();
+                const ent: Entitlement = {
+                  id: `${studentId}_${subjectId}`,
+                  studentId,
+                  subjectId,
+                  paymentId: 'manual-admin-grant',
+                  approvedBy: user?.email || 'admin',
+                  approvedAt: now,
+                  expiresAt: now + subj.accessDays * 24 * 60 * 60 * 1000,
+                  active: true,
+                };
+                setEntitlements((prev) => [ent, ...prev.filter((x) => x.id !== ent.id)]);
+                setNotifications((prev) => [
+                  {
+                    id: `notif-${now}`,
+                    studentId,
+                    title: `${subj.name} Unlocked!`,
+                    message: `Administrator unlocked full access to ${subj.name} for ${formatAccessDetail(subj.accessDays)}.`,
+                    createdAt: now,
+                    read: false,
+                  },
+                  ...prev,
+                ]);
+                setAuditLogs((prev) => [
+                  {
+                    id: `log-${now}`,
+                    actorEmail: user?.email || 'admin',
+                    action: 'manual_subject_unlock',
+                    targetId: ent.id,
+                    note: note || `Manual unlock: ${subj.name} for ${targetStudent?.fullName || studentId}`,
+                    createdAt: now,
+                  },
+                  ...prev,
+                ]);
+                if (isCloudSignedIn && isAdmin) {
+                  adminGrantManualEntitlementCloud({
+                    studentId,
+                    studentName: targetStudent?.fullName,
+                    subjectId,
+                    actorEmail: user?.email || 'admin',
+                    accessDays: subj.accessDays,
+                    note,
+                  }).catch(() => {});
+                }
+              }}
+            />
+          ))}
+      </main>
+
+      <Footer onNavigate={navigate} />
+      {syncNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 right-4 z-40 rounded-xl border border-emerald-400/50 bg-[#0B1F3A] px-4 py-2.5 text-xs font-semibold text-white shadow-xl"
+        >
+          {syncNotice}
+        </div>
+      )}
+      <OfflineIndicator />
+      {page !== 'practice' &&
+        page !== 'cbt' &&
+        page !== 'possible' &&
+        page !== 'ai-practice' &&
+        page !== 'full-mock' && <WhatsAppButton variant="floating" />}
+
+      {/* Compulsory Phone / WhatsApp Number Modal for signed-in students missing a phone number */}
+      {user && !isAdmin && !isValidPhoneNumber(user.whatsapp) && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="compulsory-phone-title"
+        >
+          <form
+            className="w-full max-w-md rounded-2xl border border-[#CBD5E1] bg-white p-6 shadow-2xl space-y-4"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const cleaned = normalizePhoneNumber(phoneModalInput);
+              if (!isValidPhoneNumber(cleaned)) {
+                setPhoneModalError(
+                  'Enter a valid WhatsApp or phone number (10–15 digits, e.g. 08031234567).'
+                );
+                return;
+              }
+              setPhoneModalError('');
+              setPhoneModalBusy(true);
+              try {
+                const effectiveRef = (user.referredByCode || pendingRefCode || '')
+                  .trim()
+                  .toUpperCase();
+                const validRef =
+                  effectiveRef && effectiveRef !== user.studentCode ? effectiveRef : undefined;
+                if (isCloudSignedIn) {
+                  await updateCloudUserProfile(user.uid, user.fullName, cleaned, validRef);
+                  if (validRef) {
+                    await saveCloudReferral({
+                      referrerCode: validRef,
+                      referredUid: user.uid,
+                      referredName: user.fullName,
+                      referredEmail: user.email,
+                      referredPhone: cleaned,
+                    });
+                    try {
+                      localStorage.removeItem(PENDING_REF_KEY);
+                    } catch {
+                      // ignore
+                    }
+                    setPendingRefCode('');
+                  }
+                }
+                setUser({
+                  ...user,
+                  whatsapp: cleaned,
+                  referredByCode: user.referredByCode || validRef,
+                });
+                setPhoneModalInput('');
+                showSyncToast('Phone number saved. Welcome to TopicEdge UTME!');
+              } catch {
+                setPhoneModalError('Could not save your phone number. Please try again.');
+              } finally {
+                setPhoneModalBusy(false);
+              }
+            }}
+          >
+            <div className="space-y-1">
+              <h2
+                id="compulsory-phone-title"
+                className="font-display text-xl font-extrabold text-[#0B1F3A]"
+              >
+                Add Your Phone / WhatsApp Number
+              </h2>
+              <p className="text-xs text-[#475569] leading-relaxed">
+                A valid Nigerian WhatsApp or phone number is <strong>required</strong> for every
+                student account so we can confirm payments fast and send referral airtime rewards.
+              </p>
+            </div>
+            {(user.referredByCode || pendingRefCode) && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+                You were invited with code{' '}
+                <strong className="font-mono">{user.referredByCode || pendingRefCode}</strong>.
+                Save your number to finish linking your invite.
+              </div>
+            )}
+            <div className="space-y-1.5">
+              <label
+                htmlFor="compulsory-phone-input"
+                className="block text-xs font-bold text-[#0B1F3A]"
+              >
+                WhatsApp or Phone Number (Required)
+              </label>
+              <input
+                id="compulsory-phone-input"
+                type="tel"
+                required
+                autoFocus
+                value={phoneModalInput}
+                onChange={(e) => {
+                  setPhoneModalInput(e.target.value);
+                  if (phoneModalError) setPhoneModalError('');
+                }}
+                placeholder="e.g. 08031234567"
+                className="w-full rounded-lg border border-[#CBD5E1] px-3.5 py-2.5 text-sm font-mono focus:border-[#0B1F3A] focus:outline-none focus:ring-2 focus:ring-[#0B1F3A]/20"
+              />
+              {phoneModalError && (
+                <p className="text-xs font-semibold text-red-700">{phoneModalError}</p>
+              )}
+            </div>
+            <button
+              type="submit"
+              disabled={phoneModalBusy}
+              className="w-full rounded-lg bg-[#0B1F3A] py-2.5 text-sm font-bold text-[#FDE047] hover:bg-[#132C4E] disabled:opacity-50"
+            >
+              {phoneModalBusy ? 'Saving…' : 'Save Phone Number & Continue'}
+            </button>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

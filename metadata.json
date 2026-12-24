@@ -1,0 +1,6 @@
+{
+  "name": "Naija Cruise",
+  "description": "Luxury lifestyle car playground and social hangout across Lagos, Abuja, Port Harcourt, and Benin.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

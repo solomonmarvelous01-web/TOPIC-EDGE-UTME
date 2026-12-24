@@ -1,0 +1,348 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Registered TopicEdge UTME student or administrator profile.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentCode": { "type": "string", "maxLength": 24, "pattern": "^TE-[A-Z0-9]+$" },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "whatsapp": { "type": "string", "maxLength": 20 },
+        "photoUrl": { "type": "string", "maxLength": 150000 },
+        "referredByCode": { "type": "string", "maxLength": 24 },
+        "role": { "type": "string", "enum": ["student", "admin"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "studentCode", "fullName", "email", "whatsapp", "role", "createdAt", "updatedAt"]
+    },
+    "SubjectConfig": {
+      "title": "SubjectConfig",
+      "description": "Configuration for each of the five UTME science subjects.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "enum": ["biology", "chemistry", "physics", "english", "mathematics"] },
+        "name": { "type": "string", "maxLength": 40 },
+        "priceNaira": { "type": "number" },
+        "accessDays": { "type": "number" },
+        "targetQuestions": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "priceNaira", "accessDays", "targetQuestions", "updatedAt"]
+    },
+    "QuestionItem": {
+      "title": "QuestionItem",
+      "description": "UTME question stored separately by source type and verification status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subjectId": { "type": "string", "enum": ["biology", "chemistry", "physics", "english", "mathematics"] },
+        "topicId": { "type": "string", "maxLength": 80 },
+        "subtopic": { "type": "string", "maxLength": 120 },
+        "text": { "type": "string", "maxLength": 2000 },
+        "correctAnswer": { "type": "string", "enum": ["A", "B", "C", "D"] },
+        "explanation": { "type": "string", "maxLength": 2000 },
+        "sourceType": { "type": "string", "enum": ["past_verified", "demo_sample", "ai_possible"] },
+        "sourceReference": { "type": "string", "maxLength": 200 },
+        "difficulty": { "type": "string", "enum": ["easy", "medium", "hard"] },
+        "status": { "type": "string", "enum": ["draft", "approved", "rejected"] },
+        "isFree": { "type": "boolean" },
+        "diagramAddedAt": { "type": "number" },
+        "diagramRequired": { "type": "boolean" },
+        "diagramNote": { "type": "string", "maxLength": 140 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "subjectId", "topicId", "subtopic", "text", "correctAnswer", "explanation", "sourceType", "difficulty", "status", "isFree", "createdAt"]
+    },
+    "PaymentRecord": {
+      "title": "PaymentRecord",
+      "description": "Manual bank transfer payment submission awaiting admin verification.",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentCode": { "type": "string", "maxLength": 24 },
+        "studentName": { "type": "string", "maxLength": 80 },
+        "studentEmail": { "type": "string", "maxLength": 200 },
+        "studentWhatsapp": { "type": "string", "maxLength": 20 },
+        "subjectId": { "type": "string", "enum": ["biology", "chemistry", "physics", "english", "mathematics"] },
+        "amount": { "type": "number" },
+        "senderAccountName": { "type": "string", "maxLength": 100 },
+        "transactionRef": { "type": "string", "maxLength": 80 },
+        "narration": { "type": "string", "maxLength": 120 },
+        "proofUrl": { "type": "string", "maxLength": 260 },
+        "status": { "type": "string", "enum": ["awaiting_payment", "proof_submitted", "under_review", "approved", "rejected", "expired"] },
+        "rejectionReason": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentId", "studentCode", "studentName", "studentEmail", "studentWhatsapp", "subjectId", "amount", "senderAccountName", "narration", "status", "createdAt", "expiresAt", "updatedAt"]
+    },
+    "Entitlement": {
+      "title": "Entitlement",
+      "description": "Admin-approved paid subject access grant (30 days default).",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "maxLength": 128 },
+        "subjectId": { "type": "string", "enum": ["biology", "chemistry", "physics", "english", "mathematics"] },
+        "paymentId": { "type": "string", "maxLength": 80 },
+        "approvedBy": { "type": "string", "maxLength": 200 },
+        "approvedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["studentId", "subjectId", "paymentId", "approvedBy", "approvedAt", "expiresAt", "active"]
+    },
+    "PracticeAttempt": {
+      "title": "PracticeAttempt",
+      "description": "Student quiz or CBT exam attempt record.",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "maxLength": 128 },
+        "subjectId": { "type": "string", "enum": ["biology", "chemistry", "physics", "english", "mathematics"] },
+        "topicId": { "type": "string", "maxLength": 80 },
+        "mode": { "type": "string", "enum": ["topic", "cbt", "possible"] },
+        "total": { "type": "number" },
+        "correct": { "type": "number" },
+        "incorrect": { "type": "number" },
+        "unanswered": { "type": "number" },
+        "percentage": { "type": "number" },
+        "timeUsedSec": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentId", "subjectId", "topicId", "mode", "total", "correct", "incorrect", "unanswered", "percentage", "timeUsedSec", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable admin audit trail for payment approvals, rejections, and config updates.",
+      "type": "object",
+      "properties": {
+        "actorEmail": { "type": "string", "maxLength": 200 },
+        "action": { "type": "string", "maxLength": 80 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "note": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorEmail", "action", "targetId", "note", "createdAt"]
+    },
+    "ReferralRecord": {
+      "title": "ReferralRecord",
+      "description": "Tracks student invite referrals and ₦100 airtime bonus payout status when an invited student subscribes.",
+      "type": "object",
+      "properties": {
+        "referrerUid": { "type": "string", "maxLength": 128 },
+        "referrerCode": { "type": "string", "maxLength": 24 },
+        "referrerName": { "type": "string", "maxLength": 80 },
+        "referrerPhone": { "type": "string", "maxLength": 20 },
+        "referredUid": { "type": "string", "maxLength": 128 },
+        "referredName": { "type": "string", "maxLength": 80 },
+        "referredEmail": { "type": "string", "maxLength": 200 },
+        "referredPhone": { "type": "string", "maxLength": 20 },
+        "subscribed": { "type": "boolean" },
+        "airtimeAmountNaira": { "type": "number" },
+        "airtimeStatus": { "type": "string", "enum": ["waiting", "eligible", "paid"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["referrerCode", "referredUid", "referredName", "referredEmail", "referredPhone", "subscribed", "airtimeAmountNaira", "airtimeStatus", "createdAt"]
+    },
+    "StudyGroup": {
+      "title": "StudyGroup",
+      "description": "Verified online study group with voice notes and live audio-only lesson rooms (up to 200 listeners).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 3, "maxLength": 80 },
+        "subject": { "type": "string", "enum": ["biology", "chemistry", "physics", "english", "mathematics", "all"] },
+        "description": { "type": "string", "maxLength": 300 },
+        "reason": { "type": "string", "minLength": 10, "maxLength": 500 },
+        "plannedMembers": { "type": "number" },
+        "creatorUid": { "type": "string", "maxLength": 128 },
+        "creatorName": { "type": "string", "maxLength": 80 },
+        "creatorPhotoUrl": { "type": "string", "maxLength": 150000 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "rejectionReason": { "type": "string", "maxLength": 300 },
+        "isOfficial": { "type": "boolean" },
+        "postMode": { "type": "string", "enum": ["announcements", "open"] },
+        "isLive": { "type": "boolean" },
+        "liveTitle": { "type": "string", "maxLength": 120 },
+        "liveHostUid": { "type": "string", "maxLength": 128 },
+        "liveHostName": { "type": "string", "maxLength": 80 },
+        "liveHostPhotoUrl": { "type": "string", "maxLength": 150000 },
+        "maxListeners": { "type": "number" },
+        "liveStartedAt": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "subject", "description", "reason", "plannedMembers", "creatorUid", "creatorName", "status", "isLive", "liveTitle", "liveHostUid", "liveHostName", "maxListeners", "createdAt", "updatedAt"]
+    },
+    "GroupMember": {
+      "title": "GroupMember",
+      "description": "Membership record inside an approved study group with host approval and removal controls.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 80 },
+        "photoUrl": { "type": "string", "maxLength": 150000 },
+        "role": { "type": "string", "enum": ["host", "member"] },
+        "status": { "type": "string", "enum": ["pending", "approved", "removed"] },
+        "addedByUid": { "type": "string", "maxLength": 128 },
+        "addedByName": { "type": "string", "maxLength": 80 },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "name", "role", "status", "joinedAt"]
+    },
+    "GroupMessage": {
+      "title": "GroupMessage",
+      "description": "Real-time text or voice note message inside an approved study group.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "groupId": { "type": "string", "maxLength": 128 },
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 80 },
+        "senderPhotoUrl": { "type": "string", "maxLength": 150000 },
+        "senderIsHost": { "type": "boolean" },
+        "senderIsOfficial": { "type": "boolean" },
+        "type": { "type": "string", "enum": ["text", "voice"] },
+        "text": { "type": "string", "maxLength": 1200 },
+        "audioUrl": { "type": "string", "maxLength": 450000 },
+        "audioDurationSec": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "groupId", "senderUid", "senderName", "senderIsHost", "type", "text", "createdAt"]
+    },
+    "VoiceParticipant": {
+      "title": "VoiceParticipant",
+      "description": "Active listener or host presence in a group live voice lesson.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 80 },
+        "photoUrl": { "type": "string", "maxLength": 150000 },
+        "isHost": { "type": "boolean" },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "name", "isHost", "joinedAt"]
+    },
+    "GroupReadState": {
+      "title": "GroupReadState",
+      "description": "Per-member last-seen cursor for WhatsApp-style ticks and viewer list.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 80 },
+        "photoUrl": { "type": "string", "maxLength": 150000 },
+        "isOfficial": { "type": "boolean" },
+        "lastSeenAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "name", "lastSeenAt"]
+    },
+    "CompetitionRound": {
+      "title": "CompetitionRound",
+      "description": "Shared weekly Saturday TopicEdge Competition round with canonical question pool and #1 winner spotlight (masked phone publicly).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 100 },
+        "weekLabel": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["scheduled", "active", "closed"] },
+        "durationMinutes": { "type": "number" },
+        "totalQuestions": { "type": "number" },
+        "englishCount": { "type": "number" },
+        "prizeNaira": { "type": "number" },
+        "startsAt": { "type": "number" },
+        "endsAt": { "type": "number" },
+        "subjectPool": { "type": "array" },
+        "winner": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "weekLabel", "status", "durationMinutes", "totalQuestions", "englishCount", "prizeNaira", "startsAt", "endsAt", "subjectPool", "createdAt", "updatedAt"]
+    },
+    "CompetitionEntry": {
+      "title": "CompetitionEntry",
+      "description": "Immutable per-student weekly competition submission scored out of 400 for live leaderboard ranking.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 80 },
+        "studentPhotoUrl": { "type": "string", "maxLength": 150000 },
+        "phoneMasked": { "type": "string", "maxLength": 32 },
+        "selectedSubjects": { "type": "array" },
+        "scoreOver400": { "type": "number" },
+        "correct": { "type": "number" },
+        "wrong": { "type": "number" },
+        "unanswered": { "type": "number" },
+        "total": { "type": "number" },
+        "timeUsedSec": { "type": "number" },
+        "subjectScores": { "type": "object" },
+        "submittedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "studentName", "phoneMasked", "selectedSubjects", "scoreOver400", "correct", "wrong", "unanswered", "total", "timeUsedSec", "subjectScores", "submittedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserAccount" },
+      "description": "Private student/admin accounts."
+    },
+    "/subjects/{subjectId}": {
+      "schema": { "$ref": "SubjectConfig" },
+      "description": "Configurable pricing and access duration for the five subjects."
+    },
+    "/questions/{questionId}": {
+      "schema": { "$ref": "QuestionItem" },
+      "description": "Topic-based question bank separating verified past, sample demo, and AI possible items."
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "PaymentRecord" },
+      "description": "Manual bank transfer records and uploaded screenshot proofs."
+    },
+    "/entitlements/{entitlementId}": {
+      "schema": { "$ref": "Entitlement" },
+      "description": "Admin-approved subject access entitlements."
+    },
+    "/attempts/{attemptId}": {
+      "schema": { "$ref": "PracticeAttempt" },
+      "description": "Student quiz and CBT performance history."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "AuditLog" },
+      "description": "Admin-only audit records."
+    },
+    "/referrals/{referralId}": {
+      "schema": { "$ref": "ReferralRecord" },
+      "description": "Student referral tracking for ₦100 airtime study bonuses."
+    },
+    "/study_groups/{groupId}": {
+      "schema": { "$ref": "StudyGroup" },
+      "description": "Student-requested and admin-verified study groups with live voice lesson status."
+    },
+    "/study_groups/{groupId}/members/{memberId}": {
+      "schema": { "$ref": "GroupMember" },
+      "description": "Joined members of each approved study group."
+    },
+    "/study_groups/{groupId}/messages/{messageId}": {
+      "schema": { "$ref": "GroupMessage" },
+      "description": "Live text and voice note messages inside approved study groups."
+    },
+    "/study_groups/{groupId}/voice_participants/{participantId}": {
+      "schema": { "$ref": "VoiceParticipant" },
+      "description": "Live voice lesson room participants (host + up to 200 listeners)."
+    },
+    "/study_groups/{groupId}/read_state/{userId}": {
+      "schema": { "$ref": "GroupReadState" },
+      "description": "Per-member last-seen timestamp for ticks and Viewed By viewer modal."
+    },
+    "/weekly_competitions/{roundId}": {
+      "schema": { "$ref": "CompetitionRound" },
+      "description": "Official Saturday TopicEdge Competition rounds managed by owner admin."
+    },
+    "/weekly_competitions/{roundId}/entries/{userId}": {
+      "schema": { "$ref": "CompetitionEntry" },
+      "description": "One immutable competition attempt per student per weekly round."
+    }
+  }
+}
