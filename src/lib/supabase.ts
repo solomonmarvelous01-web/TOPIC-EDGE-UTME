@@ -23,11 +23,51 @@ export const isSupabaseConfigured = Boolean(
 export const supabase: SupabaseClient | null = isSupabaseConfigured
   ? createClient(rawUrl, rawAnonKey, {
       auth: {
-        persistSession: false,
-        autoRefreshToken: false,
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: true,
       },
     })
   : null;
+
+export async function supabaseSignInWithGoogleAdmin(): Promise<{
+  ok: boolean;
+  error?: string;
+}> {
+  if (!supabase) {
+    return {
+      ok: false,
+      error:
+        'Supabase is not connected yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in your environment variables and redeploy.',
+    };
+  }
+  try {
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: {
+        redirectTo: window.location.origin,
+      },
+    });
+    if (error) {
+      return { ok: false, error: error.message || 'Could not start Google sign-in.' };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not start Google sign-in.',
+    };
+  }
+}
+
+export async function supabaseSignOutOAuth(): Promise<void> {
+  if (!supabase) return;
+  try {
+    await supabase.auth.signOut();
+  } catch {
+    // ignore sign-out errors
+  }
+}
 
 const PBKDF2_ITERATIONS = 100_000;
 

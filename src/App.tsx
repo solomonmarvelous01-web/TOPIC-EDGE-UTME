@@ -84,11 +84,14 @@ import {
 import {
   isSupabaseConfigured,
   subscribeSupabaseQuestions,
+  supabase,
   supabaseDeleteQuestion,
   supabaseDeleteQuestionsBatch,
   supabaseFetchAllQuestions,
   supabaseLoginUser,
   supabaseRegisterUser,
+  supabaseSignInWithGoogleAdmin,
+  supabaseSignOutOAuth,
   supabaseUpdateUserProfile,
   supabaseUpsertQuestion,
   supabaseUpsertQuestionsBatch,
@@ -806,9 +809,139 @@ export default function App() {
     navigate('admin');
   };
 
+  // Supabase Google OAuth strictly for the Administrator Login screen
+  const handleSupabaseAdminGoogleSignIn = async () => {
+    setAuthError(null);
+    setAuthSuccess(null);
+    try {
+      sessionStorage.setItem('topicedge_admin_oauth_pending', '1');
+    } catch {
+      // ignore storage issues
+    }
+    const res = await supabaseSignInWithGoogleAdmin();
+    if (!res.ok) {
+      try {
+        sessionStorage.removeItem('topicedge_admin_oauth_pending');
+      } catch {
+        // ignore
+      }
+      setAuthError(res.error || 'Could not start Google sign-in via Supabase.');
+    }
+  };
+
+  // Handle Supabase Google OAuth redirect callback and enforce strict owner-only access
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) return;
+    const sb = supabase;
+    let active = true;
+
+    const processOAuthSession = async (
+      session: {
+        user?: {
+          id: string;
+          email?: string;
+          email_confirmed_at?: string | null;
+          app_metadata?: { provider?: string };
+          user_metadata?: { full_name?: string; name?: string; avatar_url?: string; picture?: string };
+        } | null;
+      } | null
+    ) => {
+      if (!active || !session?.user) return;
+      const email = String(session.user.email || '').trim().toLowerCase();
+      const pendingAdmin = (() => {
+        try {
+          return sessionStorage.getItem('topicedge_admin_oauth_pending') === '1';
+        } catch {
+          return false;
+        }
+      })();
+      const hasOAuthHash =
+        typeof window !== 'undefined' &&
+        (window.location.hash.includes('access_token=') ||
+          window.location.search.includes('code='));
+
+      // Clean OAuth fragment/query from URL after Supabase reads it
+      if (hasOAuthHash && typeof window !== 'undefined') {
+        try {
+          window.history.replaceState({}, document.title, window.location.pathname);
+        } catch {
+          // ignore
+        }
+      }
+
+      if (email !== ADMIN_EMAIL.toLowerCase()) {
+        // Strictly reject any non-owner email coming from Google OAuth
+        try {
+          sessionStorage.removeItem('topicedge_admin_oauth_pending');
+        } catch {
+          // ignore
+        }
+        await supabaseSignOutOAuth();
+        if (!active) return;
+        setUser(null);
+        setIsAdmin(false);
+        setAdminPinToken(null);
+        setAuthError('Access Denied: Reserved for platform administrator only.');
+        setPage('admin-login');
+        return;
+      }
+
+      // Verified owner email (solomonmarvelous01@gmail.com)
+      try {
+        sessionStorage.removeItem('topicedge_admin_oauth_pending');
+      } catch {
+        // ignore
+      }
+      const meta = session.user.user_metadata || {};
+      const ownerProfile: UserProfile = {
+        uid: session.user.id,
+        studentCode: 'TE-ADMIN',
+        fullName: meta.full_name || meta.name || 'TopicEdge UTME',
+        email,
+        whatsapp: '',
+        photoUrl: meta.avatar_url || meta.picture || undefined,
+        role: 'admin',
+        createdAt: Date.now(),
+      };
+      setUser(ownerProfile);
+      setIsAdmin(true);
+      setIsCloudSignedIn(false);
+      setNeedsEmailVerify(false);
+      setAdminPinToken(null);
+      setAuthError(null);
+      if (pendingAdmin || hasOAuthHash) {
+        showSyncToast('Signed in as Platform Administrator.');
+        setPage('admin');
+      }
+    };
+
+    void sb.auth.getSession().then(({ data }) => {
+      void processOAuthSession(data.session);
+    });
+
+    const { data: sub } = sb.auth.onAuthStateChange((event, session) => {
+      if (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') {
+        void processOAuthSession(session);
+      }
+    });
+
+    return () => {
+      active = false;
+      sub.subscription.unsubscribe();
+    };
+  }, [showSyncToast]);
+
   const handleSignOut = async () => {
     if (isCloudSignedIn) {
       await signOutUser().catch(() => {});
+    }
+    if (isSupabaseConfigured) {
+      await supabaseSignOutOAuth();
+    }
+    try {
+      sessionStorage.removeItem('topicedge_admin_oauth_pending');
+    } catch {
+      // ignore
     }
     setUser(null);
     setIsAdmin(false);
@@ -1459,7 +1592,7 @@ export default function App() {
             referralCode={page === 'register' ? pendingRefCode || undefined : undefined}
             errorMsg={authError}
             successMsg={page === 'login' ? authSuccess : null}
-            onGoogleSignIn={() => handleGoogleSignIn(false)}
+            onGoogleSignIn={handleSupabaseAdminGoogleSignIn}
             onEmailRegister={handleEmailRegister}
             onEmailLogin={handleEmailLogin}
             onAdminLogin={handleAdminLogin}
@@ -1493,7 +1626,7 @@ export default function App() {
             <AuthPage
               mode="admin-login"
               errorMsg={authError || undefined}
-              onGoogleSignIn={() => handleGoogleSignIn(false)}
+              onGoogleSignIn={handleSupabaseAdminGoogleSignIn}
               onEmailRegister={handleEmailRegister}
               onEmailLogin={handleEmailLogin}
               onAdminLogin={handleAdminLogin}
