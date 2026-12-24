@@ -53,6 +53,7 @@ import {
   formatSubjectFull,
   formatSubjectShort,
   getNextSaturdayTimestamp,
+  getSaturdayWindowStatus,
   getSubjectQuestionAllocation,
   maskPhoneNumber,
   normalizeCompetitionSubjects,
@@ -312,12 +313,13 @@ export function CompetitionPanel({
     [entries, user]
   );
 
-  // Countdown tick (only updates display, zero Firestore polling!)
+  // Live 1-second countdown tick for Saturday 12:00 AM – 11:59 PM WAT window (zero Firestore polling!)
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
-    const t = setInterval(() => setNowMs(Date.now()), 30_000);
+    const t = setInterval(() => setNowMs(Date.now()), 1_000);
     return () => clearInterval(t);
   }, []);
+  const saturdayWindow = useMemo(() => getSaturdayWindowStatus(nowMs), [nowMs]);
 
   // Subject selection state (pick 4 of 5, English default & highlighted for 25 Qs)
   const [selectedSubjects, setSelectedSubjects] = useState<SubjectId[]>([
@@ -494,6 +496,12 @@ export function CompetitionPanel({
       return;
     }
     if (!currentRound) return;
+    if (!saturdayWindow.isOpen && !isAdmin) {
+      setSubmitError(
+        `The weekly competition is strictly open every Saturday from 12:00 AM to 11:59 PM WAT. Opens in ${saturdayWindow.countdownLabel}.`
+      );
+      return;
+    }
     if (selectedSubjects.length !== 4) return;
     const built = buildWeeklyQuizQuestions(currentRound.subjectPool, selectedSubjects);
     if (built.length === 0) {
@@ -1284,6 +1292,47 @@ export function CompetitionPanel({
         </div>
       )}
 
+      {/* Weekly Saturday 12:00 AM – 11:59 PM WAT Window Banner */}
+      <div
+        className={`rounded-2xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 ${
+          saturdayWindow.isOpen
+            ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+            : 'border-amber-300 bg-amber-50 text-amber-950'
+        }`}
+      >
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div
+            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+              saturdayWindow.isOpen ? 'bg-emerald-600 text-white' : 'bg-amber-500 text-white'
+            }`}
+          >
+            {saturdayWindow.isOpen ? <Clock className="h-4 w-4" /> : <Lock className="h-4 w-4" />}
+          </div>
+          <div className="min-w-0">
+            <div className="text-[11px] font-extrabold uppercase tracking-wider">
+              {saturdayWindow.isOpen
+                ? 'OPEN NOW · Closes Saturday 11:59 PM WAT'
+                : 'Weekly Saturday Window · 12:00 AM – 11:59 PM WAT'}
+            </div>
+            <div className="text-xs font-medium opacity-85">
+              {saturdayWindow.isOpen
+                ? 'You can take this week’s competition before midnight (Nigeria time).'
+                : 'Closed during the week so every student competes fairly every Saturday.'}
+            </div>
+          </div>
+        </div>
+        <div
+          className={`shrink-0 rounded-xl px-3 py-1.5 text-xs font-extrabold tabular-nums ${
+            saturdayWindow.isOpen
+              ? 'bg-emerald-700 text-white'
+              : 'bg-slate-900 text-amber-300'
+          }`}
+        >
+          {saturdayWindow.isOpen ? 'Closes in ' : 'Opens in '}
+          {saturdayWindow.countdownLabel}
+        </div>
+      </div>
+
       {/* Active Saturday Round Selector & Start Card */}
       {!currentRound ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-6 text-center">
@@ -1294,8 +1343,10 @@ export function CompetitionPanel({
           <p className="mt-1 text-xs text-slate-600">
             100 questions (English 40 + 3×20) in 66m 40s · 40s per question · Scored /400 · ₦200 airtime for #1!
           </p>
-          <p className="mt-2 text-xs font-bold text-amber-700">
-            Next Saturday: {formatCountdown(getNextSaturdayTimestamp(), nowMs)} away
+          <p className="mt-2 text-xs font-bold text-amber-700 tabular-nums">
+            {saturdayWindow.isOpen
+              ? `Open now · Closes in ${saturdayWindow.countdownLabel}`
+              : `Opens Saturday 12:00 AM WAT · ${saturdayWindow.countdownLabel}`}
           </p>
         </div>
       ) : (
@@ -1402,14 +1453,23 @@ export function CompetitionPanel({
 
               <button
                 type="button"
-                disabled={selectedSubjects.length !== 4}
+                disabled={selectedSubjects.length !== 4 || (!saturdayWindow.isOpen && !isAdmin)}
                 onClick={startCompetition}
-                className="mt-3.5 flex w-full items-center justify-center gap-2 rounded-xl bg-amber-400 py-3 text-sm font-extrabold text-slate-950 shadow-sm transition hover:bg-amber-300 active:scale-[0.99] disabled:opacity-50"
+                className="mt-3.5 flex w-full items-center justify-center gap-2 rounded-xl bg-amber-400 py-3 text-sm font-extrabold text-slate-950 shadow-sm transition hover:bg-amber-300 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-600"
               >
-                {user && (isCloudSignedIn || isSupabaseConfigured) ? (
+                {!saturdayWindow.isOpen && !isAdmin ? (
+                  <>
+                    <Lock className="h-4 w-4" />
+                    <span className="tabular-nums">
+                      Opens Saturday 12:00 AM WAT · {saturdayWindow.countdownLabel}
+                    </span>
+                  </>
+                ) : user && (isCloudSignedIn || isSupabaseConfigured) ? (
                   <>
                     <Trophy className="h-4 w-4" />
-                    Start Competition ({formatMmSs((currentRound.totalQuestions || 100) * COMPETITION_QUESTION_SECONDS)})
+                    {isAdmin && !saturdayWindow.isOpen
+                      ? `Admin Preview (${formatMmSs((currentRound.totalQuestions || 100) * COMPETITION_QUESTION_SECONDS)})`
+                      : `Start Competition (${formatMmSs((currentRound.totalQuestions || 100) * COMPETITION_QUESTION_SECONDS)})`}
                   </>
                 ) : (
                   <>

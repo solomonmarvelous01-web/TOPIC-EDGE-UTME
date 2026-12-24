@@ -1,6 +1,7 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   CompetitionEntry,
+  GroupMember,
   GroupMessage,
   OptionKey,
   Question,
@@ -1002,6 +1003,27 @@ export async function supabaseFetchGroupMessages(groupId: string): Promise<Group
   }
 }
 
+// Keep active broadcast channels per group so texts & 1:30 voice notes arrive in <1s
+const activeGroupMsgChannels = new Map<string, ReturnType<SupabaseClient['channel']>>();
+
+function broadcastGroupEvent(
+  groupId: string,
+  event: 'new_msg' | 'delete_msg',
+  payload: Record<string, unknown>
+): void {
+  const ch = activeGroupMsgChannels.get(groupId);
+  if (!ch) return;
+  try {
+    void ch.send({
+      type: 'broadcast',
+      event,
+      payload,
+    });
+  } catch {
+    // ignore transient broadcast send errors; DB + polling fallback handles delivery
+  }
+}
+
 export async function supabaseSendGroupMessage(params: {
   id?: string;
   groupId: string;
@@ -1032,10 +1054,13 @@ export async function supabaseSendGroupMessage(params: {
     audio_duration_sec: params.audioDurationSec ?? null,
     created_at: nowIso,
   };
+  const mapped = mapGroupMsgRow(row as SupabaseGroupMessageRow);
   try {
     const { error } = await supabase.from('group_messages').insert(row);
     if (error) return { ok: false, error: error.message };
-    return { ok: true, message: mapGroupMsgRow(row as SupabaseGroupMessageRow) };
+    // Push immediately to all connected students via Supabase Broadcast (<1s delivery)
+    broadcastGroupEvent(params.groupId, 'new_msg', { message: mapped });
+    return { ok: true, message: mapped };
   } catch (err) {
     return {
       ok: false,
@@ -1044,10 +1069,16 @@ export async function supabaseSendGroupMessage(params: {
   }
 }
 
-export async function supabaseDeleteGroupMessage(messageId: string): Promise<{ ok: boolean }> {
+export async function supabaseDeleteGroupMessage(
+  messageId: string,
+  groupId?: string
+): Promise<{ ok: boolean }> {
   if (!supabase || !messageId) return { ok: false };
   try {
     const { error } = await supabase.from('group_messages').delete().eq('id', messageId);
+    if (!error && groupId) {
+      broadcastGroupEvent(groupId, 'delete_msg', { messageId });
+    }
     return { ok: !error };
   } catch {
     return { ok: false };
@@ -1061,15 +1092,45 @@ export function subscribeSupabaseGroupMessages(
   if (!supabase || !groupId) return () => {};
   const client = supabase;
   let cancelled = false;
+  const msgMap = new Map<string, GroupMessage>();
+  const deletedIds = new Set<string>();
+
+  const emitSorted = () => {
+    if (cancelled) return;
+    const sorted = Array.from(msgMap.values()).sort((a, b) => a.createdAt - b.createdAt);
+    onUpdate(sorted);
+  };
+
   const pull = () => {
     if (cancelled || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
     void supabaseFetchGroupMessages(groupId).then((rows) => {
-      if (!cancelled) onUpdate(rows);
+      if (cancelled) return;
+      msgMap.clear();
+      for (const r of rows) {
+        if (!deletedIds.has(r.id)) msgMap.set(r.id, r);
+      }
+      emitSorted();
     });
   };
+
   pull();
   const channel = client
-    .channel(`topicedge-grp-msg-${groupId}`)
+    .channel(`topicedge-grp-msg-${groupId}`, {
+      config: { broadcast: { self: false, ack: false } },
+    })
+    .on('broadcast', { event: 'new_msg' }, (ev) => {
+      const incoming = (ev?.payload as { message?: GroupMessage } | undefined)?.message;
+      if (!incoming || !incoming.id || deletedIds.has(incoming.id)) return;
+      msgMap.set(incoming.id, incoming);
+      emitSorted();
+    })
+    .on('broadcast', { event: 'delete_msg' }, (ev) => {
+      const delId = (ev?.payload as { messageId?: string } | undefined)?.messageId;
+      if (!delId) return;
+      deletedIds.add(delId);
+      msgMap.delete(delId);
+      emitSorted();
+    })
     .on(
       'postgres_changes',
       {
@@ -1083,9 +1144,13 @@ export function subscribeSupabaseGroupMessages(
       }
     )
     .subscribe();
+
+  activeGroupMsgChannels.set(groupId, channel);
+
+  // Fast 2-second polling fallback so messages & 1:30 voice notes stay snappy on weak mobile networks
   const pollId = window.setInterval(() => {
     if (document.visibilityState === 'visible') pull();
-  }, 4_000);
+  }, 2_000);
   const onVis = () => {
     if (document.visibilityState === 'visible') pull();
   };
@@ -1095,6 +1160,222 @@ export function subscribeSupabaseGroupMessages(
     cancelled = true;
     window.clearInterval(pollId);
     document.removeEventListener('visibilitychange', onVis);
+    if (activeGroupMsgChannels.get(groupId) === channel) {
+      activeGroupMsgChannels.delete(groupId);
+    }
     void client.removeChannel(channel);
   };
 }
+
+// ---------------------------------------------------------------------------
+// Group Members Management Sync (Admin Add / Approve / Remove / Restore)
+// ---------------------------------------------------------------------------
+
+interface SupabaseGroupMemberRow {
+  id: string;
+  group_id: string;
+  uid: string;
+  name: string;
+  email: string;
+  photo_url: string | null;
+  role: 'host' | 'member';
+  status: 'pending' | 'approved' | 'removed';
+  joined_at: string;
+}
+
+function mapGroupMemberRow(row: SupabaseGroupMemberRow): GroupMember {
+  return {
+    uid: row.uid,
+    name: row.name || 'Student',
+    photoUrl: row.photo_url || undefined,
+    role: row.role === 'host' ? 'host' : 'member',
+    status:
+      row.status === 'removed'
+        ? 'removed'
+        : row.status === 'pending'
+        ? 'pending'
+        : 'approved',
+    joinedAt: row.joined_at ? Date.parse(row.joined_at) || Date.now() : Date.now(),
+    addedByName: row.email || undefined,
+  };
+}
+
+export async function supabaseFetchGroupMembers(groupId: string): Promise<GroupMember[]> {
+  if (!supabase || !groupId) return [];
+  try {
+    const { data, error } = await supabase
+      .from('group_members')
+      .select('*')
+      .eq('group_id', groupId)
+      .order('joined_at', { ascending: true });
+    if (error || !Array.isArray(data)) return [];
+    return (data as SupabaseGroupMemberRow[]).map(mapGroupMemberRow);
+  } catch {
+    return [];
+  }
+}
+
+export async function supabaseAddGroupMember(params: {
+  groupId: string;
+  uid: string;
+  name: string;
+  email?: string;
+  photoUrl?: string;
+  role?: 'host' | 'member';
+  status?: 'pending' | 'approved' | 'removed';
+}): Promise<{ ok: boolean; member?: GroupMember; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  const cleanName = (params.name || '').trim();
+  const cleanUid = (params.uid || '').trim();
+  if (!params.groupId || !cleanUid || !cleanName) {
+    return { ok: false, error: 'Enter a valid member name and identifier.' };
+  }
+  const nowIso = new Date().toISOString();
+  const row = {
+    id: `${params.groupId}__${cleanUid}`,
+    group_id: params.groupId,
+    uid: cleanUid,
+    name: cleanName.slice(0, 120),
+    email: (params.email || '').trim().toLowerCase().slice(0, 160),
+    photo_url: params.photoUrl || null,
+    role: params.role === 'host' ? 'host' : 'member',
+    status: params.status || 'approved',
+    joined_at: nowIso,
+  };
+  try {
+    const { error } = await supabase
+      .from('group_members')
+      .upsert(row, { onConflict: 'group_id,uid' });
+    if (error) return { ok: false, error: error.message };
+    return { ok: true, member: mapGroupMemberRow(row as SupabaseGroupMemberRow) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not add member.',
+    };
+  }
+}
+
+export async function supabaseUpdateGroupMemberStatus(
+  groupId: string,
+  uid: string,
+  status: 'pending' | 'approved' | 'removed'
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  try {
+    const { error } = await supabase
+      .from('group_members')
+      .update({ status })
+      .eq('group_id', groupId)
+      .eq('uid', uid);
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not update member status.',
+    };
+  }
+}
+
+export async function supabaseRemoveGroupMember(
+  groupId: string,
+  uid: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  try {
+    const { error } = await supabase
+      .from('group_members')
+      .delete()
+      .eq('group_id', groupId)
+      .eq('uid', uid);
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not remove member.',
+    };
+  }
+}
+
+export function subscribeSupabaseGroupMembers(
+  groupId: string,
+  onUpdate: (members: GroupMember[]) => void
+): () => void {
+  if (!supabase || !groupId) return () => {};
+  const client = supabase;
+  let cancelled = false;
+  const pull = () => {
+    if (cancelled || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+    void supabaseFetchGroupMembers(groupId).then((rows) => {
+      if (!cancelled) onUpdate(rows);
+    });
+  };
+  pull();
+  const channel = client
+    .channel(`topicedge-grp-mem-${groupId}`)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'group_members',
+        filter: `group_id=eq.${groupId}`,
+      },
+      () => {
+        pull();
+      }
+    )
+    .subscribe();
+  const pollId = window.setInterval(() => {
+    if (document.visibilityState === 'visible') pull();
+  }, 5_000);
+  return () => {
+    cancelled = true;
+    window.clearInterval(pollId);
+    void client.removeChannel(channel);
+  };
+}
+
+export interface SupabaseDirectoryUser {
+  id: string;
+  fullName: string;
+  email: string;
+  photoUrl?: string;
+  role: 'student' | 'admin';
+}
+
+/**
+ * Returns non-sensitive student directory fields for Admin member selection.
+ * Never selects password_hash.
+ */
+export async function supabaseFetchUsersDirectory(): Promise<SupabaseDirectoryUser[]> {
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase
+      .from('users')
+      .select('id, full_name, email, photo_url, role')
+      .order('created_at', { ascending: false })
+      .limit(200);
+    if (error || !Array.isArray(data)) return [];
+    return (
+      data as Array<{
+        id: string;
+        full_name: string;
+        email: string;
+        photo_url?: string | null;
+        role?: string | null;
+      }>
+    ).map((r) => ({
+      id: r.id,
+      fullName: r.full_name || 'Student',
+      email: r.email || '',
+      photoUrl: r.photo_url || undefined,
+      role: r.role === 'admin' ? 'admin' : 'student',
+    }));
+  } catch {
+    return [];
+  }
+}
+

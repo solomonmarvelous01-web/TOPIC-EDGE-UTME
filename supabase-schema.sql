@@ -112,12 +112,30 @@ create table if not exists public.group_messages (
 create index if not exists idx_group_messages_group_created
   on public.group_messages (group_id, created_at asc);
 
+-- 6. Group Members table (Admin can add, approve, remove & restore members across devices)
+create table if not exists public.group_members (
+  id text primary key,
+  group_id text not null,
+  uid text not null,
+  name text not null,
+  email text not null default '',
+  photo_url text,
+  role text not null default 'member' check (role in ('host', 'member')),
+  status text not null default 'approved' check (status in ('pending', 'approved', 'removed')),
+  joined_at timestamptz not null default now(),
+  unique (group_id, uid)
+);
+
+create index if not exists idx_group_members_group_status
+  on public.group_members (group_id, status);
+
 -- Enable Row Level Security (RLS)
 alter table public.users enable row level security;
 alter table public.questions enable row level security;
 alter table public.live_sessions enable row level security;
 alter table public.competition_scores enable row level security;
 alter table public.group_messages enable row level security;
+alter table public.group_members enable row level security;
 
 -- Open read/write policies for client anon key (zero RLS / permission errors)
 -- NOTE: Passwords in public.users are stored strictly as salted PBKDF2 hashes (never plaintext).
@@ -136,7 +154,10 @@ create policy "competition_scores_open_all" on public.competition_scores for all
 drop policy if exists "group_messages_open_all" on public.group_messages;
 create policy "group_messages_open_all" on public.group_messages for all using (true) with check (true);
 
--- Enable Realtime subscriptions so questions, live sessions, chat & leaderboard sync instantly across devices
+drop policy if exists "group_members_open_all" on public.group_members;
+create policy "group_members_open_all" on public.group_members for all using (true) with check (true);
+
+-- Enable Realtime subscriptions so questions, live sessions, chat, members & leaderboard sync instantly across devices
 do $$
 begin
   begin
@@ -153,6 +174,10 @@ begin
   end;
   begin
     alter publication supabase_realtime add table public.group_messages;
+  exception when duplicate_object then null;
+  end;
+  begin
+    alter publication supabase_realtime add table public.group_members;
   exception when duplicate_object then null;
   end;
 end $$;

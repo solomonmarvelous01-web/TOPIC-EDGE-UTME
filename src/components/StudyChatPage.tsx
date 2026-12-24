@@ -20,6 +20,7 @@ import {
   Plus,
   Radio,
   RotateCcw,
+  Search,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -73,14 +74,19 @@ import {
   updateGroupMemberStatus,
 } from '../lib/firebase';
 import {
+  type SupabaseDirectoryUser,
   type SupabaseLiveSession,
   isSupabaseConfigured,
+  subscribeSupabaseGroupMembers,
   subscribeSupabaseGroupMessages,
   subscribeSupabaseLiveSessions,
+  supabaseAddGroupMember,
   supabaseDeleteGroupMessage,
   supabaseEndLiveSession,
+  supabaseFetchUsersDirectory,
   supabaseSendGroupMessage,
   supabaseStartLiveSession,
+  supabaseUpdateGroupMemberStatus,
   supabaseUpdateLiveListeners,
 } from '../lib/supabase';
 import { useOnlineStatus } from '../hooks/usePWA';
@@ -321,11 +327,24 @@ export function StudyChatPage({
   const isOwnerAdmin = Boolean(
     isAdmin || user?.email?.toLowerCase() === OWNER_ADMIN_EMAIL
   );
-  const [members, setMembers] = useState<GroupMember[]>([]);
+  const [fbMembers, setFbMembers] = useState<GroupMember[]>([]);
+  const [sbMembers, setSbMembers] = useState<GroupMember[]>([]);
+  const [directoryUsers, setDirectoryUsers] = useState<SupabaseDirectoryUser[]>([]);
+  const [channelSearch, setChannelSearch] = useState('');
+  const [addMemberName, setAddMemberName] = useState('');
+  const [addMemberEmail, setAddMemberEmail] = useState('');
+  const [addMemberBusy, setAddMemberBusy] = useState(false);
   const [fbMessages, setFbMessages] = useState<GroupMessage[]>([]);
   const [sbMessages, setSbMessages] = useState<GroupMessage[]>([]);
   const [readStates, setReadStates] = useState<GroupReadState[]>([]);
   const [voiceParticipants, setVoiceParticipants] = useState<VoiceParticipant[]>([]);
+
+  const members = useMemo<GroupMember[]>(() => {
+    const byUid = new Map<string, GroupMember>();
+    for (const m of fbMembers) byUid.set(m.uid, m);
+    for (const m of sbMembers) byUid.set(m.uid, m);
+    return Array.from(byUid.values());
+  }, [fbMembers, sbMembers]);
 
   const messages = useMemo<GroupMessage[]>(() => {
     const byId = new Map<string, GroupMessage>();
@@ -394,14 +413,37 @@ export function StudyChatPage({
         updatedAt: live.updatedAt,
       });
     }
-    // Ensure the official TopicEdge UTME channel card is always available on Vercel/Supabase
-    // so the owner & students can immediately chat, send voice notes, and Go Live
+    // Keep official TopicEdge UTME & TopicEdge Competition as two clean, separate channels on Vercel/Supabase
+    if (isSupabaseConfigured && !merged.some((g) => g.id === OFFICIAL_COMPETITION_GROUP_ID)) {
+      merged.unshift({
+        id: OFFICIAL_COMPETITION_GROUP_ID,
+        name: OFFICIAL_COMPETITION_GROUP_NAME,
+        subject: 'all',
+        description:
+          'Weekly Saturday UTME Competition (12:00 AM – 11:59 PM WAT). Take the challenge and discuss the winner in chat!',
+        reason: 'Official weekly competition channel',
+        plannedMembers: 500,
+        creatorUid: user?.uid || 'owner',
+        creatorName: OFFICIAL_BRAND_NAME,
+        status: 'approved',
+        isOfficial: true,
+        postMode: 'open',
+        isLive: false,
+        liveTitle: '',
+        liveHostUid: '',
+        liveHostName: OFFICIAL_BRAND_NAME,
+        maxListeners: 200,
+        createdAt: 2,
+        updatedAt: Date.now(),
+      });
+    }
     if (isSupabaseConfigured && !merged.some((g) => g.id === OFFICIAL_GROUP_ID)) {
       merged.unshift({
         id: OFFICIAL_GROUP_ID,
         name: OFFICIAL_BRAND_NAME,
         subject: 'all',
-        description: 'Official TopicEdge UTME chat, voice notes (up to 1:30), announcements, and live voice lessons.',
+        description:
+          'Official TopicEdge UTME updates, study chat, and voice notes (up to 1:30).',
         reason: 'Official platform hub',
         plannedMembers: 500,
         creatorUid: user?.uid || 'owner',
@@ -409,17 +451,16 @@ export function StudyChatPage({
         status: 'approved',
         isOfficial: true,
         postMode: 'open',
-        isLive: liveByGroup.has(OFFICIAL_GROUP_ID),
-        liveTitle: liveByGroup.get(OFFICIAL_GROUP_ID)?.title || '',
-        liveHostUid: liveByGroup.get(OFFICIAL_GROUP_ID)?.hostUid || '',
-        liveHostName: liveByGroup.get(OFFICIAL_GROUP_ID)?.hostName || OFFICIAL_BRAND_NAME,
+        isLive: false,
+        liveTitle: '',
+        liveHostUid: '',
+        liveHostName: OFFICIAL_BRAND_NAME,
         maxListeners: 200,
-        liveStartedAt: liveByGroup.get(OFFICIAL_GROUP_ID)?.startedAt,
         createdAt: 1,
         updatedAt: Date.now(),
       });
     }
-    return merged;
+    return merged.map((g) => ({ ...g, isLive: false }));
   }, [rawGroups, supabaseLiveSessions, endedLiveIds, user?.uid]);
   const [groupCounts, setGroupCounts] = useState<Record<string, number>>({});
   const [viewersModalMsg, setViewersModalMsg] = useState<GroupMessage | null>(null);
@@ -564,13 +605,13 @@ export function StudyChatPage({
   // Subscribe to Firestore members/messages/read receipts when signed in via Firebase
   useEffect(() => {
     if (!activeGroup || activeGroup.status !== 'approved' || !isOnline || !isCloudSignedIn) {
-      setMembers([]);
+      setFbMembers([]);
       setFbMessages([]);
       setReadStates([]);
       setVoiceParticipants([]);
       return;
     }
-    const unsubMem = subscribeGroupMembers(activeGroup.id, setMembers);
+    const unsubMem = subscribeGroupMembers(activeGroup.id, setFbMembers);
     const unsubMsg = subscribeGroupMessages(activeGroup.id, setFbMessages);
     const unsubRead = subscribeGroupReadStates(activeGroup.id, setReadStates);
     const unsubVoice = subscribeVoiceParticipants(activeGroup.id, setVoiceParticipants);
@@ -582,13 +623,19 @@ export function StudyChatPage({
     };
   }, [activeGroup?.id, activeGroup?.status, isOnline, isCloudSignedIn]);
 
-  // Subscribe to Supabase group_messages for WhatsApp-style real-time chat & 1:30 voice notes on Vercel
+  // Subscribe to Supabase group_messages (Broadcast + Realtime + 2s poll) & group_members for instant sync
   useEffect(() => {
     if (!activeGroup || !isOnline || !isSupabaseConfigured) {
       setSbMessages([]);
+      setSbMembers([]);
       return;
     }
-    return subscribeSupabaseGroupMessages(activeGroup.id, setSbMessages);
+    const unsubMsgs = subscribeSupabaseGroupMessages(activeGroup.id, setSbMessages);
+    const unsubMems = subscribeSupabaseGroupMembers(activeGroup.id, setSbMembers);
+    return () => {
+      unsubMsgs();
+      unsubMems();
+    };
   }, [activeGroup?.id, isOnline]);
 
   // Fetch exact approved member counts cheaply (getCountFromServer) for automatic 200/500/2000 star tiers
@@ -653,13 +700,19 @@ export function StudyChatPage({
     return () => window.clearInterval(id);
   }, [inVoiceRole, activeGroup?.liveStartedAt]);
 
-  const approvedGroups = useMemo(
-    () =>
-      groups
-        .filter((g) => g.status === 'approved')
-        .filter((g) => subjectFilter === 'all' || g.subject === subjectFilter || g.subject === 'all'),
-    [groups, subjectFilter]
-  );
+  const approvedGroups = useMemo(() => {
+    const q = channelSearch.trim().toLowerCase();
+    return groups
+      .filter((g) => g.status === 'approved')
+      .filter((g) => subjectFilter === 'all' || g.subject === subjectFilter || g.subject === 'all')
+      .filter(
+        (g) =>
+          !q ||
+          g.name.toLowerCase().includes(q) ||
+          (g.description || '').toLowerCase().includes(q) ||
+          (g.reason || '').toLowerCase().includes(q)
+      );
+  }, [groups, subjectFilter, channelSearch]);
 
   const myPendingOrRejected = useMemo(
     () =>
@@ -1141,36 +1194,162 @@ export function StudyChatPage({
     }
   };
 
+  // Load non-sensitive student directory when Admin opens the Members modal
+  useEffect(() => {
+    if (!showMembersModal || !isHostOfActive || !isSupabaseConfigured) return;
+    let cancelled = false;
+    void supabaseFetchUsersDirectory().then((rows) => {
+      if (!cancelled) setDirectoryUsers(rows);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [showMembersModal, isHostOfActive]);
+
+  const handleAdminAddMember = async (target: {
+    uid?: string;
+    name: string;
+    email?: string;
+    photoUrl?: string;
+  }) => {
+    if (!activeGroup || !isHostOfActive) return;
+    const cleanName = target.name.trim();
+    const cleanEmail = (target.email || '').trim().toLowerCase();
+    if (!cleanName) {
+      showNotice('err', 'Enter the member name to add.');
+      return;
+    }
+    const uid =
+      target.uid ||
+      (cleanEmail
+        ? `email-${cleanEmail.replace(/[^a-z0-9]/gi, '-').slice(0, 64)}`
+        : `member-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+
+    setAddMemberBusy(true);
+    let okAny = false;
+    let errMsg = '';
+
+    if (isSupabaseConfigured) {
+      const sbRes = await supabaseAddGroupMember({
+        groupId: activeGroup.id,
+        uid,
+        name: cleanName,
+        email: cleanEmail,
+        photoUrl: target.photoUrl,
+        role: 'member',
+        status: 'approved',
+      });
+      if (sbRes.ok && sbRes.member) {
+        okAny = true;
+        setSbMembers((prev) => {
+          const rest = prev.filter((m) => m.uid !== uid);
+          return [...rest, sbRes.member!];
+        });
+      } else {
+        errMsg = sbRes.error || 'Could not save member to Supabase.';
+      }
+    }
+
+    if (isCloudSignedIn) {
+      const fbRes = await joinStudyGroup({
+        groupId: activeGroup.id,
+        user: {
+          uid,
+          studentCode: 'ADMIN-ADD',
+          fullName: cleanName,
+          email: cleanEmail,
+          whatsapp: '',
+          photoUrl: target.photoUrl,
+          role: 'student',
+          createdAt: Date.now(),
+        },
+        approveDirectly: true,
+        asOfficial: false,
+      });
+      if (fbRes.ok) okAny = true;
+      else if (!errMsg) errMsg = fbRes.error || 'Could not add member.';
+    }
+
+    setAddMemberBusy(false);
+    if (okAny) {
+      setAddMemberName('');
+      setAddMemberEmail('');
+      setMembersTab('approved');
+      showNotice('ok', `${cleanName} has been added to ${activeGroup.name}.`);
+    } else {
+      showNotice('err', errMsg || 'Could not add member. Run the group_members SQL in Supabase first.');
+    }
+  };
+
   const handleModerateMember = async (
     member: GroupMember,
     nextStatus: 'approved' | 'removed' | 'decline'
   ) => {
     if (!activeGroup || !isHostOfActive) return;
     setMemberActionBusy(member.uid);
+    let ok = false;
+    let errMsg = '';
+
     if (nextStatus === 'decline') {
-      await leaveStudyGroup(activeGroup.id, member.uid);
+      if (isCloudSignedIn) await leaveStudyGroup(activeGroup.id, member.uid);
+      if (isSupabaseConfigured) {
+        await supabaseUpdateGroupMemberStatus(activeGroup.id, member.uid, 'removed');
+        setSbMembers((prev) =>
+          prev.map((m) => (m.uid === member.uid ? { ...m, status: 'removed' } : m))
+        );
+      }
       showNotice('ok', `Declined join request from ${member.name}.`);
-    } else {
+      setMemberActionBusy(null);
+      return;
+    }
+
+    if (isSupabaseConfigured) {
+      const sbRes = await supabaseAddGroupMember({
+        groupId: activeGroup.id,
+        uid: member.uid,
+        name: member.name,
+        email: member.addedByName,
+        photoUrl: member.photoUrl,
+        role: member.role,
+        status: nextStatus,
+      });
+      if (sbRes.ok) {
+        ok = true;
+        setSbMembers((prev) => {
+          const exists = prev.some((m) => m.uid === member.uid);
+          if (exists) return prev.map((m) => (m.uid === member.uid ? { ...m, status: nextStatus } : m));
+          return [...prev, { ...member, status: nextStatus }];
+        });
+      } else {
+        errMsg = sbRes.error || 'Could not update member in Supabase.';
+      }
+    }
+
+    if (isCloudSignedIn) {
       const res = await updateGroupMemberStatus({
         groupId: activeGroup.id,
         memberUid: member.uid,
         status: nextStatus,
       });
       if (res.ok) {
+        ok = true;
         if (nextStatus === 'removed') {
           await leaveVoiceParticipant(activeGroup.id, member.uid);
-          if (voiceWsRef.current?.readyState === WebSocket.OPEN) {
-            voiceWsRef.current.send(
-              JSON.stringify({ type: 'kick-listener', userId: member.uid })
-            );
-          }
-          showNotice('ok', `Removed ${member.name} from the group.`);
-        } else {
-          showNotice('ok', `${member.name} is now approved in the group!`);
         }
-      } else {
-        showNotice('err', res.error || 'Could not update member.');
+      } else if (!errMsg) {
+        errMsg = res.error || 'Could not update member.';
       }
+    }
+
+    if (ok) {
+      showNotice(
+        'ok',
+        nextStatus === 'removed'
+          ? `Removed ${member.name} from ${activeGroup.name}.`
+          : `${member.name} is now approved in ${activeGroup.name}!`
+      );
+    } else {
+      showNotice('err', errMsg || 'Could not update member.');
     }
     setMemberActionBusy(null);
   };
@@ -1467,7 +1646,9 @@ export function StudyChatPage({
       });
       setSending(false);
       if (sbRes.ok && sbRes.message) {
-        setSbMessages((prev) => [...prev, sbRes.message!]);
+        setSbMessages((prev) =>
+          prev.some((x) => x.id === sbRes.message!.id) ? prev : [...prev, sbRes.message!]
+        );
         setDraftText('');
         setModerationError(null);
       } else {
@@ -1566,7 +1747,9 @@ export function StudyChatPage({
       });
       setSending(false);
       if (sbRes.ok && sbRes.message) {
-        setSbMessages((prev) => [...prev, sbRes.message!]);
+        setSbMessages((prev) =>
+          prev.some((x) => x.id === sbRes.message!.id) ? prev : [...prev, sbRes.message!]
+        );
         setRecordedAudioUrl(null);
         setRecordedDuration(0);
         setModerationError(null);
@@ -1795,11 +1978,6 @@ export function StudyChatPage({
                     <Megaphone className="h-3 w-3" /> Announcements Only
                   </span>
                 )}
-                {activeGroup.isLive && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-bold text-white animate-pulse">
-                    <Radio className="h-3 w-3" /> LIVE VOICE
-                  </span>
-                )}
               </div>
               <p className="mt-0.5 text-xs text-[#64748B]">
                 {isOfficialGroup
@@ -1859,33 +2037,6 @@ export function StudyChatPage({
                 </span>
               )}
             </button>
-            {isHostOfActive && !activeGroup.isLive && (
-              <button
-                type="button"
-                onClick={() => {
-                  setGoLiveError('');
-                  setGoLiveTitle(`${SUBJECT_LABELS[activeGroup.subject]} Revision Lesson`);
-                  setShowGoLiveTitleModal(true);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-red-700"
-              >
-                <Radio className="h-3.5 w-3.5" />
-                Go Live (Voice)
-              </button>
-            )}
-            {activeGroup.isLive && (
-              <button
-                type="button"
-                onClick={() => {
-                  if (inVoiceRole) setVoiceModalOpen(true);
-                  else void handleJoinAsListener();
-                }}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-red-700"
-              >
-                <Headphones className="h-3.5 w-3.5" />
-                {inVoiceRole ? 'Open Live Room' : `Join Voice Live (${liveCountShown}/${MAX_LISTENERS})`}
-              </button>
-            )}
             {!user ? (
               <button
                 type="button"
@@ -1924,51 +2075,8 @@ export function StudyChatPage({
           </div>
         </div>
 
-        {/* Live Voice Lesson Banner */}
-        {activeGroup.isLive && (
-          <div className="rounded-2xl border border-red-300 bg-gradient-to-r from-[#0B1F3A] to-[#1E3A5F] p-4 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              <Avatar
-                name={activeLiveHostDisplayName}
-                photoUrl={activeGroup.liveHostPhotoUrl || activeGroup.creatorPhotoUrl}
-                size="md"
-                ringClass="ring-2 ring-red-400"
-              />
-              <div className="min-w-0">
-                <div className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-red-300">
-                  <span className="h-2 w-2 rounded-full bg-red-500 animate-pulse" />
-                  Live Voice Lesson · Audio Only (Up to 200)
-                </div>
-                <div className="font-display text-sm sm:text-base font-bold truncate">
-                  {activeGroup.liveTitle || 'Live Lesson'}
-                </div>
-                <div className="text-[11px] text-slate-300 inline-flex flex-wrap items-center gap-1">
-                  <span>Host: {activeLiveHostDisplayName}</span>
-                  {activeStarTier.stars > 0 && (
-                    <span className="inline-flex items-center text-[#FDE047]">
-                      <StarIcons count={activeStarTier.stars} />
-                    </span>
-                  )}
-                  <span>· {liveCountShown} / {MAX_LISTENERS} listening</span>
-                </div>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                if (inVoiceRole) setVoiceModalOpen(true);
-                else void handleJoinAsListener();
-              }}
-              className="shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#D4A017] px-4 py-2.5 text-xs font-extrabold text-[#0B1F3A] hover:bg-[#FDE047]"
-            >
-              <Volume2 className="h-4 w-4" />
-              {inVoiceRole ? 'Return to Stage' : 'Join Voice Live'}
-            </button>
-          </div>
-        )}
-
-        {/* Weekly Competition Winner Notification Banner (shown in BOTH Official Groups!) */}
-        {isOfficialGroup && latestWinnerRound?.winner && (
+        {/* Weekly Competition Winner Spotlight — shown strictly inside TopicEdge Competition channel */}
+        {isCompetitionGroup && latestWinnerRound?.winner && (
           <div className="rounded-2xl border-2 border-[#D4A017] bg-gradient-to-r from-[#FFFBEB] via-[#FEF3C7] to-[#FFEDD5] px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-sm">
             <div className="flex items-center gap-3 min-w-0">
               {latestWinnerRound.winner.photoUrl ? (
@@ -1988,24 +2096,17 @@ export function StudyChatPage({
                 </div>
                 <div className="truncate text-sm font-extrabold text-[#0B1F3A]">
                   {latestWinnerRound.winner.name} —{' '}
-                  <span className="text-amber-700">{latestWinnerRound.winner.scoreOver400} / 400</span>
+                  <span className="text-amber-700 tabular-nums">{latestWinnerRound.winner.scoreOver400} / 400</span>
                 </div>
               </div>
             </div>
             <button
               type="button"
-              onClick={() => {
-                if (isCompetitionGroup) {
-                  setCompetitionTab('competition');
-                } else if (groups.some((g) => g.id === OFFICIAL_COMPETITION_GROUP_ID)) {
-                  setActiveGroupId(OFFICIAL_COMPETITION_GROUP_ID);
-                  setCompetitionTab('competition');
-                }
-              }}
+              onClick={() => setCompetitionTab('competition')}
               className="shrink-0 inline-flex items-center gap-1.5 rounded-xl bg-[#0B1F3A] px-3.5 py-2 text-xs font-bold text-[#FDE047] hover:bg-[#132E54]"
             >
               <Crown className="h-3.5 w-3.5" />
-              {isCompetitionGroup ? 'View Champion Card' : 'Open Competition'}
+              View Champion Card
             </button>
           </div>
         )}
@@ -2133,7 +2234,7 @@ export function StudyChatPage({
                               if (isCloudSignedIn) void deleteGroupMessage(activeGroup.id, m.id);
                               if (isSupabaseConfigured) {
                                 setSbMessages((prev) => prev.filter((x) => x.id !== m.id));
-                                void supabaseDeleteGroupMessage(m.id);
+                                void supabaseDeleteGroupMessage(m.id, activeGroup.id);
                               }
                             }}
                             className={`ml-auto hover:opacity-100 opacity-60 ${
@@ -2605,57 +2706,7 @@ export function StudyChatPage({
         </div>
         )}
 
-        {/* Go Live Title Modal */}
-        {showGoLiveTitleModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm">
-            <div className="w-full max-w-md rounded-2xl border border-[#CBD5E1] bg-white p-6 shadow-2xl space-y-4">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <h2 className="font-display text-lg font-extrabold text-[#0B1F3A]">
-                    Start Live Voice Lesson
-                  </h2>
-                  <p className="text-xs text-[#64748B]">
-                    Audio-only room (no video). Works even before anyone joins — up to {MAX_LISTENERS} students can tune in live.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setGoLiveError('');
-                    setShowGoLiveTitleModal(false);
-                  }}
-                  className="p-1 text-[#64748B] hover:text-[#0B1F3A]"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              {goLiveError && (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-semibold text-red-900"
-                >
-                  {goLiveError}
-                </div>
-              )}
-              <input
-                type="text"
-                value={goLiveTitle}
-                onChange={(e) => setGoLiveTitle(e.target.value)}
-                placeholder="e.g. Organic Chemistry Quick Revision"
-                maxLength={120}
-                className="w-full rounded-xl border border-[#CBD5E1] px-3.5 py-2.5 text-sm"
-              />
-              <button
-                type="button"
-                disabled={startingLive}
-                onClick={() => void handleStartLiveHost()}
-                className="w-full rounded-xl bg-red-600 py-3 text-sm font-bold text-white hover:bg-red-700 disabled:opacity-60"
-              >
-                {startingLive ? 'Starting Live Mic…' : 'Go Live Now (Microphone On)'}
-              </button>
-            </div>
-          </div>
-        )}
+        {/* Live Voice broadcast modal removed — voice notes (up to 1:30) remain active in chat */}
 
         {/* Live Voice Lesson Stage Modal — Big Host Circle + Clean Joinable Space (up to 200 listeners) */}
         {voiceModalOpen && (
@@ -2918,12 +2969,98 @@ export function StudyChatPage({
                 </button>
               </div>
 
+              {/* Admin-only Add Member Directly */}
+              {isHostOfActive && (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 space-y-2.5">
+                  <div className="text-[11px] font-extrabold text-emerald-950 inline-flex items-center gap-1.5">
+                    <UserPlus className="h-3.5 w-3.5 text-emerald-700" />
+                    Add Member Directly (Admin / Host)
+                  </div>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <input
+                      type="text"
+                      value={addMemberName}
+                      onChange={(e) => setAddMemberName(e.target.value)}
+                      placeholder="Student full name *"
+                      maxLength={80}
+                      className="rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-xs text-[#0B1F3A] focus:border-[#0B1F3A] focus:outline-none"
+                    />
+                    <input
+                      type="email"
+                      value={addMemberEmail}
+                      onChange={(e) => setAddMemberEmail(e.target.value)}
+                      placeholder="Email (optional)"
+                      maxLength={120}
+                      className="rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-xs text-[#0B1F3A] focus:border-[#0B1F3A] focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={addMemberBusy || !addMemberName.trim()}
+                    onClick={() =>
+                      void handleAdminAddMember({
+                        name: addMemberName,
+                        email: addMemberEmail,
+                      })
+                    }
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-700 py-1.5 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50"
+                  >
+                    <UserPlus className="h-3.5 w-3.5" />
+                    {addMemberBusy ? 'Adding…' : `Add to ${activeGroup.name}`}
+                  </button>
+                  {directoryUsers.length > 0 && (
+                    <div className="pt-1 border-t border-emerald-200/80">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 mb-1">
+                        Quick-add registered student
+                      </div>
+                      <div className="max-h-24 overflow-y-auto space-y-1 pr-1">
+                        {directoryUsers
+                          .filter(
+                            (u) => !approvedMembers.some((m) => m.uid === u.id)
+                          )
+                          .slice(0, 20)
+                          .map((u) => (
+                            <div
+                              key={u.id}
+                              className="flex items-center justify-between gap-2 rounded-lg bg-white border border-emerald-200 px-2 py-1"
+                            >
+                              <div className="min-w-0">
+                                <div className="text-[11px] font-bold text-[#0B1F3A] truncate">
+                                  {u.fullName}
+                                </div>
+                                <div className="text-[10px] text-[#64748B] truncate">
+                                  {u.email}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={addMemberBusy}
+                                onClick={() =>
+                                  void handleAdminAddMember({
+                                    uid: u.id,
+                                    name: u.fullName,
+                                    email: u.email,
+                                    photoUrl: u.photoUrl,
+                                  })
+                                }
+                                className="shrink-0 rounded-md bg-[#0B1F3A] px-2 py-1 text-[10px] font-bold text-[#FDE047] hover:bg-[#132E54]"
+                              >
+                                + Add
+                              </button>
+                            </div>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Invite Link Bar (Host must still accept new people) */}
               {isApprovedMemberOfActive && (
                 <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3 flex flex-wrap items-center justify-between gap-2">
                   <div className="text-[11px] text-[#334155]">
                     <div className="font-bold text-[#0B1F3A] inline-flex items-center gap-1">
-                      <UserPlus className="h-3.5 w-3.5 text-[#D4A017]" /> Add / Invite a Classmate
+                      <UserPlus className="h-3.5 w-3.5 text-[#D4A017]" /> Invite a Classmate
                     </div>
                     <div>Invited students still need the group host&rsquo;s approval before joining.</div>
                   </div>
@@ -3133,58 +3270,17 @@ export function StudyChatPage({
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <p className="text-xs font-bold uppercase tracking-wider text-emerald-700">
-            Online Community · Text, Voice Notes &amp; Live Lessons
+            Online Community · Text Chat &amp; 1:30 Voice Notes
           </p>
           <h1 className="mt-1 font-display text-3xl font-extrabold text-[#0B1F3A]">
             Verified Study Groups
           </h1>
           <p className="mt-1 text-sm text-[#475569] max-w-2xl">
-            Chat with fellow JAMB students online, share voice notes, and join audio-only live
-            lessons hosted by verified creators (up to 200 listeners per room).
+            Chat with fellow JAMB students, send crisp voice notes (up to 1 minute 30 seconds), and
+            compete every Saturday (12:00 AM – 11:59 PM WAT).
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {isOwnerAdmin && user && (
-            <button
-              type="button"
-              onClick={() => {
-                const target =
-                  groups.find((g) => g.id === OFFICIAL_GROUP_ID) ||
-                  groups.find((g) => g.creatorUid === user.uid || g.isOfficial) ||
-                  {
-                    id: OFFICIAL_GROUP_ID,
-                    name: OFFICIAL_BRAND_NAME,
-                    subject: 'all' as StudyGroupSubject,
-                    description: 'Official TopicEdge UTME Live Voice Broadcast',
-                    reason: 'Official owner live voice lesson',
-                    plannedMembers: 200,
-                    creatorUid: user.uid,
-                    creatorName: OFFICIAL_BRAND_NAME,
-                    creatorPhotoUrl: user.photoUrl,
-                    status: 'approved' as const,
-                    isOfficial: true,
-                    isLive: false,
-                    liveTitle: '',
-                    liveHostUid: user.uid,
-                    liveHostName: OFFICIAL_BRAND_NAME,
-                    maxListeners: 200,
-                    createdAt: Date.now(),
-                    updatedAt: Date.now(),
-                  };
-                if (!rawGroups.some((g) => g.id === target.id) && !groups.some((g) => g.id === target.id)) {
-                  setRawGroups((prev) => [target, ...prev]);
-                }
-                setActiveGroupId(target.id);
-                setGoLiveError('');
-                setGoLiveTitle('Live JAMB Revision Lesson');
-                setShowGoLiveTitleModal(true);
-              }}
-              className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-red-600 px-4 py-3 text-xs font-bold text-white shadow-sm hover:bg-red-700"
-            >
-              <Radio className="h-4 w-4" />
-              Go Live Now
-            </button>
-          )}
           <button
             type="button"
             onClick={() => {
@@ -3290,22 +3386,44 @@ export function StudyChatPage({
         </div>
       )}
 
-      {/* Subject Filter Chips */}
-      <div className="flex flex-wrap gap-2">
-        {(Object.keys(SUBJECT_LABELS) as StudyGroupSubject[]).map((key) => (
-          <button
-            key={key}
-            type="button"
-            onClick={() => setSubjectFilter(key)}
-            className={`rounded-lg border px-3 py-1.5 text-xs font-bold transition ${
-              subjectFilter === key
-                ? 'border-[#0B1F3A] bg-[#0B1F3A] text-[#FDE047]'
-                : 'border-[#CBD5E1] bg-white text-[#475569] hover:bg-[#F8FAFC]'
-            }`}
-          >
-            {SUBJECT_LABELS[key]}
-          </button>
-        ))}
+      {/* Channel Search Bar + Subject Filter Chips */}
+      <div className="space-y-3">
+        <div className="relative max-w-md">
+          <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#64748B]" />
+          <input
+            type="search"
+            value={channelSearch}
+            onChange={(e) => setChannelSearch(e.target.value)}
+            placeholder="Search channels by name..."
+            className="w-full rounded-xl border border-[#CBD5E1] bg-white py-2.5 pl-10 pr-9 text-sm text-[#0B1F3A] placeholder:text-[#94A3B8] focus:border-[#0B1F3A] focus:outline-none"
+          />
+          {channelSearch && (
+            <button
+              type="button"
+              onClick={() => setChannelSearch('')}
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-full p-1 text-[#64748B] hover:bg-slate-100 hover:text-[#0B1F3A]"
+              aria-label="Clear search"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {(Object.keys(SUBJECT_LABELS) as StudyGroupSubject[]).map((key) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setSubjectFilter(key)}
+              className={`rounded-lg border px-3 py-1.5 text-xs font-bold transition ${
+                subjectFilter === key
+                  ? 'border-[#0B1F3A] bg-[#0B1F3A] text-[#FDE047]'
+                  : 'border-[#CBD5E1] bg-white text-[#475569] hover:bg-[#F8FAFC]'
+              }`}
+            >
+              {SUBJECT_LABELS[key]}
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* User's own pending / rejected group requests */}
@@ -3358,9 +3476,9 @@ export function StudyChatPage({
             No Verified Study Groups Yet
           </h2>
           <p className="text-xs text-[#64748B] max-w-md mx-auto">
-            Apply to start the first verified study group (50+ planned members required). Once the
-            Admin verifies your request, students can chat, send voice notes, and join your live
-            voice lessons!
+            {channelSearch.trim()
+              ? `No channels match "${channelSearch.trim()}". Try a different name.`
+              : 'Apply to start the first verified study group (50+ planned members required). Once the Admin verifies your request, students can chat and send voice notes up to 1:30!'}
           </p>
         </div>
       ) : (
@@ -3393,13 +3511,7 @@ export function StudyChatPage({
                     </div>
                   </div>
                 </div>
-                {g.isLive ? (
-                  <span className="shrink-0 inline-flex items-center gap-1 rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-bold text-white animate-pulse">
-                    <Radio className="h-3 w-3" /> LIVE
-                  </span>
-                ) : (
-                  <StarBadge tier={tier} />
-                )}
+                <StarBadge tier={tier} />
               </div>
 
               <p className="mt-3 text-xs text-[#475569] line-clamp-2 flex-1">
@@ -3424,36 +3536,17 @@ export function StudyChatPage({
                   type="button"
                   onClick={() => setActiveGroupId(g.id)}
                   className={`w-full rounded-xl py-2.5 text-xs font-bold transition ${
-                    g.isLive
-                      ? 'bg-red-600 text-white hover:bg-red-700'
-                      : isCompCard
+                    isCompCard
                       ? 'bg-amber-400 text-[#0B1F3A] hover:bg-amber-300'
                       : 'bg-[#0B1F3A] text-[#FDE047] hover:bg-[#132E54]'
                   }`}
                 >
-                  {g.isLive
-                    ? 'Join Live Voice Lesson'
-                    : isCompCard
+                  {isCompCard
                     ? 'Enter Weekly Competition'
                     : announceOnly
                     ? 'Open Official Updates'
                     : 'Open Group Chat'}
                 </button>
-                {!g.isLive && user && (isOwnerAdmin || g.creatorUid === user.uid) && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveGroupId(g.id);
-                      setGoLiveError('');
-                      setGoLiveTitle(`${SUBJECT_LABELS[g.subject]} Revision Lesson`);
-                      setShowGoLiveTitleModal(true);
-                    }}
-                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-red-600 py-2 text-xs font-bold text-white transition hover:bg-red-700"
-                  >
-                    <Radio className="h-3.5 w-3.5" />
-                    Go Live (Voice)
-                  </button>
-                )}
               </div>
             </div>
             );

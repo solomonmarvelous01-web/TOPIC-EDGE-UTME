@@ -197,21 +197,69 @@ export function sortLeaderboardEntries(entries: CompetitionEntry[]): Competition
   });
 }
 
+export interface SaturdayWindowStatus {
+  isOpen: boolean;
+  opensAtMs: number;
+  closesAtMs: number;
+  countdownMs: number;
+  countdownLabel: string;
+}
+
+const WAT_OFFSET_MS = 60 * 60 * 1000; // Nigeria Time (Africa/Lagos, UTC+1, no DST)
+const DAY_MS = 24 * 60 * 60 * 1000;
+
 /**
- * Returns the timestamp for the upcoming Saturday at 09:00 WAT (08:00 UTC).
+ * Returns the live status of the Weekly Saturday Competition window
+ * in Nigeria Time (WAT / UTC+1):
+ *   OPEN ONLY Saturday 00:00:00 (12:00 AM) – Saturday 23:59:59 (11:59 PM).
+ */
+export function getSaturdayWindowStatus(nowMs = Date.now()): SaturdayWindowStatus {
+  const wat = new Date(nowMs + WAT_OFFSET_MS);
+  const watDay = wat.getUTCDay(); // 0=Sun ... 6=Sat
+  const watMidnightUtc =
+    Date.UTC(wat.getUTCFullYear(), wat.getUTCMonth(), wat.getUTCDate(), 0, 0, 0, 0) -
+    WAT_OFFSET_MS;
+
+  const isOpen = watDay === 6;
+  let opensAtMs: number;
+  let closesAtMs: number;
+  if (isOpen) {
+    opensAtMs = watMidnightUtc;
+    closesAtMs = watMidnightUtc + DAY_MS - 1;
+  } else {
+    const daysUntilSat = (6 - watDay + 7) % 7;
+    opensAtMs = watMidnightUtc + daysUntilSat * DAY_MS;
+    closesAtMs = opensAtMs + DAY_MS - 1;
+  }
+
+  const countdownMs = Math.max(0, (isOpen ? closesAtMs : opensAtMs) - nowMs);
+  const totalSec = Math.floor(countdownMs / 1000);
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const countdownLabel =
+    days > 0
+      ? `${days}d ${pad2(hours)}h ${pad2(mins)}m ${pad2(secs)}s`
+      : `${pad2(hours)}h ${pad2(mins)}m ${pad2(secs)}s`;
+
+  return {
+    isOpen,
+    opensAtMs,
+    closesAtMs,
+    countdownMs,
+    countdownLabel,
+  };
+}
+
+/**
+ * Returns the timestamp for the upcoming Saturday at 12:00 AM WAT (23:00 UTC Friday).
  */
 export function getNextSaturdayTimestamp(fromMs = Date.now()): number {
-  const now = new Date(fromMs);
-  const candidate = new Date(
-    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 8, 0, 0, 0)
-  );
-  const day = candidate.getUTCDay(); // 0=Sun ... 6=Sat
-  let daysUntilSat = (6 - day + 7) % 7;
-  if (daysUntilSat === 0 && candidate.getTime() <= fromMs) {
-    daysUntilSat = 7;
-  }
-  candidate.setUTCDate(candidate.getUTCDate() + daysUntilSat);
-  return candidate.getTime();
+  const status = getSaturdayWindowStatus(fromMs);
+  if (status.isOpen) return status.opensAtMs;
+  return status.opensAtMs;
 }
 
 export function formatCompetitionWeekLabel(ts = getNextSaturdayTimestamp()): string {

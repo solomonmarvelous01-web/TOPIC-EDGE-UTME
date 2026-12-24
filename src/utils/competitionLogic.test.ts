@@ -4,6 +4,7 @@ import {
   buildWeeklyQuizQuestions,
   buildWinnerSpeechScript,
   getNextSaturdayTimestamp,
+  getSaturdayWindowStatus,
   getSubjectQuestionAllocation,
   maskPhoneNumber,
   scoreCompetitionAttempt,
@@ -107,11 +108,30 @@ describe('competitionLogic', () => {
     );
   });
 
-  it('computes the upcoming Saturday at 08:00 UTC and builds the exact motivational winner script', () => {
-    // Wednesday 2026-12-23T10:00:00Z -> Saturday 2026-12-26T08:00:00Z
+  it('computes the upcoming Saturday in WAT and enforces strict Saturday 12:00 AM – 11:59 PM window', () => {
+    // Wednesday 2026-12-23T10:00:00Z -> Saturday 2026-12-26T00:00:00 WAT (= 2026-12-25T23:00:00Z)
     const sat = getNextSaturdayTimestamp(Date.UTC(2026, 11, 23, 10, 0, 0));
-    assert.equal(new Date(sat).getUTCDay(), 6);
-    assert.equal(new Date(sat).getUTCDate(), 26);
+    const satWat = new Date(sat + 3600_000);
+    assert.equal(satWat.getUTCDay(), 6);
+    assert.equal(satWat.getUTCDate(), 26);
+
+    // Friday 23:59:59 WAT (= 22:59:59 UTC) -> CLOSED
+    const friLate = getSaturdayWindowStatus(Date.UTC(2026, 11, 25, 22, 59, 59));
+    assert.equal(friLate.isOpen, false);
+    assert.equal(friLate.countdownLabel, '00h 00m 01s');
+
+    // Saturday 00:00:00 WAT (= Fri 23:00:00 UTC) -> OPEN
+    const satStart = getSaturdayWindowStatus(Date.UTC(2026, 11, 25, 23, 0, 0));
+    assert.equal(satStart.isOpen, true);
+
+    // Saturday 23:59:59 WAT (= Sat 22:59:59 UTC) -> OPEN
+    const satEnd = getSaturdayWindowStatus(Date.UTC(2026, 11, 26, 22, 59, 59));
+    assert.equal(satEnd.isOpen, true);
+
+    // Sunday 00:00:00 WAT (= Sat 23:00:00 UTC) -> CLOSED
+    const sunStart = getSaturdayWindowStatus(Date.UTC(2026, 11, 26, 23, 0, 0));
+    assert.equal(sunStart.isOpen, false);
+    assert.equal(sunStart.countdownLabel.startsWith('6d '), true);
 
     const script = buildWinnerSpeechScript('Chidi Okafor', 'Saturday, Dec 26, 2026');
     assert.match(script, /Being the highest is a privilege/);
