@@ -1,0 +1,131 @@
+-- =========================================================================
+-- TopicEdge UTME — Supabase Cloud Database Schema
+-- Paste this entire script into your Supabase Dashboard -> SQL Editor -> Run
+-- =========================================================================
+
+-- 1. Students & Users table
+create table if not exists public.users (
+  id uuid primary key default gen_random_uuid(),
+  student_code text not null unique,
+  full_name text not null,
+  email text not null unique,
+  whatsapp text not null unique,
+  password_hash text not null,
+  photo_url text,
+  role text not null default 'student' check (role in ('student', 'admin')),
+  referred_by_code text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_users_email_lower on public.users (lower(email));
+create index if not exists idx_users_whatsapp on public.users (whatsapp);
+
+-- 2. Past & AI Questions table (synced live from Admin image upload / bulk import)
+create table if not exists public.questions (
+  id text primary key,
+  subject_id text not null check (subject_id in ('biology', 'chemistry', 'physics', 'english', 'mathematics')),
+  topic_id text not null default '',
+  subtopic text not null default '',
+  text text not null,
+  option_a text not null default '',
+  option_b text not null default '',
+  option_c text not null default '',
+  option_d text not null default '',
+  correct_answer text not null check (correct_answer in ('A', 'B', 'C', 'D')),
+  explanation text not null default '',
+  exam_year integer,
+  source_type text not null default 'past_verified',
+  source_reference text not null default '',
+  difficulty text not null default 'medium',
+  image_url text,
+  diagram_required boolean not null default false,
+  diagram_note text,
+  passage_id text,
+  status text not null default 'approved',
+  is_free boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_questions_subject_status on public.questions (subject_id, status);
+create index if not exists idx_questions_topic on public.questions (topic_id);
+
+-- 3. Live Study Sessions table
+create table if not exists public.live_sessions (
+  id text primary key,
+  group_id text not null unique,
+  group_name text not null,
+  host_uid text not null,
+  host_name text not null,
+  host_photo_url text,
+  title text not null default 'Live Voice Study Session',
+  is_live boolean not null default true,
+  max_listeners integer not null default 200,
+  listener_count integer not null default 0,
+  started_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_live_sessions_active on public.live_sessions (is_live, updated_at desc);
+
+-- 4. Weekly Saturday Competition Scores table
+create table if not exists public.competition_scores (
+  id text primary key,
+  round_id text not null,
+  user_id text not null,
+  student_name text not null,
+  student_photo_url text,
+  whatsapp text not null default '',
+  phone_masked text not null default 'Hidden',
+  selected_subjects text[] not null default '{}',
+  score_over_400 integer not null check (score_over_400 >= 0 and score_over_400 <= 400),
+  correct integer not null default 0,
+  wrong integer not null default 0,
+  unanswered integer not null default 0,
+  total integer not null default 100,
+  time_used_sec integer not null default 0,
+  subject_scores jsonb not null default '{}'::jsonb,
+  submitted_at timestamptz not null default now(),
+  unique (round_id, user_id)
+);
+
+create index if not exists idx_comp_scores_round_rank
+  on public.competition_scores (round_id, score_over_400 desc, time_used_sec asc, submitted_at asc);
+
+-- Enable Row Level Security (RLS)
+alter table public.users enable row level security;
+alter table public.questions enable row level security;
+alter table public.live_sessions enable row level security;
+alter table public.competition_scores enable row level security;
+
+-- Open read/write policies for client anon key (zero RLS / permission errors)
+-- NOTE: Passwords in public.users are stored strictly as salted PBKDF2 hashes (never plaintext).
+drop policy if exists "users_open_all" on public.users;
+create policy "users_open_all" on public.users for all using (true) with check (true);
+
+drop policy if exists "questions_open_all" on public.questions;
+create policy "questions_open_all" on public.questions for all using (true) with check (true);
+
+drop policy if exists "live_sessions_open_all" on public.live_sessions;
+create policy "live_sessions_open_all" on public.live_sessions for all using (true) with check (true);
+
+drop policy if exists "competition_scores_open_all" on public.competition_scores;
+create policy "competition_scores_open_all" on public.competition_scores for all using (true) with check (true);
+
+-- Enable Realtime subscriptions so questions, live sessions & leaderboard sync instantly across devices
+do $$
+begin
+  begin
+    alter publication supabase_realtime add table public.questions;
+  exception when duplicate_object then null;
+  end;
+  begin
+    alter publication supabase_realtime add table public.live_sessions;
+  exception when duplicate_object then null;
+  end;
+  begin
+    alter publication supabase_realtime add table public.competition_scores;
+  exception when duplicate_object then null;
+  end;
+end $$;

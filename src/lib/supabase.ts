@@ -1,0 +1,821 @@
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import type {
+  CompetitionEntry,
+  OptionKey,
+  Question,
+  SubjectId,
+  UserProfile,
+} from '../types';
+import { normalizePhoneNumber } from '../utils/jambReadiness';
+import { maskPhoneNumber } from '../utils/competitionLogic';
+
+const rawUrl = String(import.meta.env.VITE_SUPABASE_URL || '').trim();
+const rawAnonKey = String(import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
+
+export const isSupabaseConfigured = Boolean(
+  rawUrl &&
+    rawAnonKey &&
+    rawUrl.startsWith('http') &&
+    !rawUrl.includes('MY_SUPABASE') &&
+    !rawAnonKey.includes('MY_SUPABASE')
+);
+
+export const supabase: SupabaseClient | null = isSupabaseConfigured
+  ? createClient(rawUrl, rawAnonKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+      },
+    })
+  : null;
+
+const PBKDF2_ITERATIONS = 100_000;
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
+  const clean = hex.trim();
+  const buffer = new ArrayBuffer(Math.floor(clean.length / 2));
+  const out = new Uint8Array(buffer);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+/**
+ * Hashes a password with Web Crypto PBKDF2 + random 16-byte salt.
+ * Format: pbkdf2:<saltHex>:<hashHex> (never stores plaintext passwords).
+ */
+export async function hashPasswordPbkdf2(password: string): Promise<string> {
+  const saltBytes = new Uint8Array(16);
+  crypto.getRandomValues(saltBytes);
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: saltBytes,
+      iterations: PBKDF2_ITERATIONS,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    256
+  );
+  return `pbkdf2:${bytesToHex(saltBytes)}:${bytesToHex(new Uint8Array(bits))}`;
+}
+
+export async function verifyPasswordPbkdf2(
+  password: string,
+  storedHash: string
+): Promise<boolean> {
+  const parts = String(storedHash || '').split(':');
+  if (parts.length !== 3 || parts[0] !== 'pbkdf2') return false;
+  const [, saltHex, expectedHex] = parts;
+  if (!saltHex || !expectedHex) return false;
+  try {
+    const saltBytes = hexToBytes(saltHex);
+    const keyMaterial = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(password),
+      'PBKDF2',
+      false,
+      ['deriveBits']
+    );
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt: saltBytes,
+        iterations: PBKDF2_ITERATIONS,
+        hash: 'SHA-256',
+      },
+      keyMaterial,
+      256
+    );
+    return timingSafeEqualStr(bytesToHex(new Uint8Array(bits)), expectedHex);
+  } catch {
+    return false;
+  }
+}
+
+export function buildPhoneLookupCandidates(rawPhone: string): string[] {
+  const cleaned = normalizePhoneNumber(rawPhone);
+  const digits = cleaned.replace(/\D/g, '');
+  const set = new Set<string>();
+  if (cleaned) set.add(cleaned);
+  if (digits) set.add(digits);
+  if (digits.startsWith('234') && digits.length >= 13) {
+    set.add(`0${digits.slice(3)}`);
+    set.add(`+${digits}`);
+  } else if (digits.startsWith('0') && digits.length === 11) {
+    set.add(`234${digits.slice(1)}`);
+    set.add(`+234${digits.slice(1)}`);
+  }
+  return Array.from(set).filter((v) => v.length >= 7);
+}
+
+function makeSupabaseStudentCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = 'TE-';
+  const buf = new Uint8Array(6);
+  crypto.getRandomValues(buf);
+  for (let i = 0; i < buf.length; i += 1) {
+    out += chars[buf[i] % chars.length];
+  }
+  return out;
+}
+
+export interface SupabaseAuthResult {
+  ok: boolean;
+  user?: UserProfile;
+  error?: string;
+}
+
+interface SupabaseUserRow {
+  id: string;
+  student_code: string;
+  full_name: string;
+  email: string;
+  whatsapp: string;
+  password_hash: string;
+  photo_url?: string | null;
+  role?: 'student' | 'admin' | null;
+  referred_by_code?: string | null;
+  created_at?: string | null;
+}
+
+function mapRowToUserProfile(row: SupabaseUserRow): UserProfile {
+  return {
+    uid: row.id,
+    studentCode: row.student_code,
+    fullName: row.full_name,
+    email: row.email,
+    whatsapp: row.whatsapp,
+    photoUrl: row.photo_url || undefined,
+    referredByCode: row.referred_by_code || undefined,
+    role: row.role === 'admin' ? 'admin' : 'student',
+    createdAt: row.created_at ? Date.parse(row.created_at) || Date.now() : Date.now(),
+  };
+}
+
+export async function supabaseRegisterUser(params: {
+  fullName: string;
+  email: string;
+  whatsapp: string;
+  password: string;
+  referredByCode?: string;
+}): Promise<SupabaseAuthResult> {
+  if (!supabase) {
+    return { ok: false, error: 'Supabase is not configured yet.' };
+  }
+  const fullName = params.fullName.trim();
+  const email = params.email.trim().toLowerCase();
+  const whatsapp = normalizePhoneNumber(params.whatsapp);
+
+  if (!fullName || !email || !whatsapp || !params.password) {
+    return { ok: false, error: 'Please fill in every required field.' };
+  }
+
+  try {
+    // Check duplicate email
+    const { data: emailDup } = await supabase
+      .from('users')
+      .select('id')
+      .ilike('email', email)
+      .limit(1);
+    if (emailDup && emailDup.length > 0) {
+      return { ok: false, error: 'An account with this email already exists. Please log in.' };
+    }
+
+    // Check duplicate phone / WhatsApp
+    const candidates = buildPhoneLookupCandidates(whatsapp);
+    if (candidates.length > 0) {
+      const { data: phoneDup } = await supabase
+        .from('users')
+        .select('id')
+        .in('whatsapp', candidates)
+        .limit(1);
+      if (phoneDup && phoneDup.length > 0) {
+        return {
+          ok: false,
+          error: 'An account with this WhatsApp/phone number already exists. Please log in.',
+        };
+      }
+    }
+
+    const passwordHash = await hashPasswordPbkdf2(params.password);
+    const studentCode = makeSupabaseStudentCode();
+    const { data, error } = await supabase
+      .from('users')
+      .insert({
+        student_code: studentCode,
+        full_name: fullName,
+        email,
+        whatsapp,
+        password_hash: passwordHash,
+        role: 'student',
+        referred_by_code: params.referredByCode || null,
+      })
+      .select(
+        'id, student_code, full_name, email, whatsapp, password_hash, photo_url, role, referred_by_code, created_at'
+      )
+      .single();
+
+    if (error || !data) {
+      const msg = String(error?.message || '');
+      if (msg.toLowerCase().includes('duplicate')) {
+        return { ok: false, error: 'This email or phone number is already registered. Please log in.' };
+      }
+      return { ok: false, error: msg || 'Could not create your account. Please try again.' };
+    }
+
+    return { ok: true, user: mapRowToUserProfile(data as SupabaseUserRow) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error creating account.',
+    };
+  }
+}
+
+export async function supabaseLoginUser(params: {
+  identifier: string;
+  password: string;
+}): Promise<SupabaseAuthResult> {
+  if (!supabase) {
+    return { ok: false, error: 'Supabase is not configured yet.' };
+  }
+  const rawId = params.identifier.trim();
+  const password = params.password;
+  if (!rawId || !password) {
+    return { ok: false, error: 'Enter your email or phone number and your password.' };
+  }
+
+  try {
+    let row: SupabaseUserRow | null = null;
+    if (rawId.includes('@')) {
+      const { data, error } = await supabase
+        .from('users')
+        .select(
+          'id, student_code, full_name, email, whatsapp, password_hash, photo_url, role, referred_by_code, created_at'
+        )
+        .ilike('email', rawId.toLowerCase())
+        .limit(1)
+        .maybeSingle();
+      if (error) {
+        return { ok: false, error: 'Could not reach the login server. Check your internet and try again.' };
+      }
+      row = (data as SupabaseUserRow | null) ?? null;
+    } else {
+      const candidates = buildPhoneLookupCandidates(rawId);
+      const { data, error } = await supabase
+        .from('users')
+        .select(
+          'id, student_code, full_name, email, whatsapp, password_hash, photo_url, role, referred_by_code, created_at'
+        )
+        .in('whatsapp', candidates.length ? candidates : [rawId])
+        .limit(1)
+        .maybeSingle();
+      if (error) {
+        return { ok: false, error: 'Could not reach the login server. Check your internet and try again.' };
+      }
+      row = (data as SupabaseUserRow | null) ?? null;
+    }
+
+    if (!row) {
+      return { ok: false, error: 'No account found for that email or phone number.' };
+    }
+
+    const valid = await verifyPasswordPbkdf2(password, row.password_hash);
+    if (!valid) {
+      return { ok: false, error: 'Incorrect password. Please check and try again.' };
+    }
+
+    return { ok: true, user: mapRowToUserProfile(row) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error during login.',
+    };
+  }
+}
+
+export async function supabaseUpdateUserProfile(params: {
+  uid: string;
+  fullName: string;
+  whatsapp: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: 'Supabase not configured.' };
+  const cleanedPhone = normalizePhoneNumber(params.whatsapp);
+  try {
+    const { error } = await supabase
+      .from('users')
+      .update({
+        full_name: params.fullName.trim(),
+        whatsapp: cleanedPhone,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', params.uid);
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Update failed.' };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Questions Cloud Sync (Admin upload / image extraction -> Student CBT live)
+// ---------------------------------------------------------------------------
+
+interface SupabaseQuestionRow {
+  id: string;
+  subject_id: SubjectId;
+  topic_id: string;
+  subtopic: string;
+  text: string;
+  option_a: string;
+  option_b: string;
+  option_c: string;
+  option_d: string;
+  correct_answer: OptionKey;
+  explanation: string;
+  exam_year: number | null;
+  source_type: string;
+  source_reference: string;
+  difficulty: string;
+  image_url: string | null;
+  diagram_required: boolean;
+  diagram_note: string | null;
+  passage_id: string | null;
+  status: string;
+  is_free: boolean;
+  created_at: string;
+}
+
+function questionToRow(q: Question) {
+  return {
+    id: q.id,
+    subject_id: q.subjectId,
+    topic_id: q.topicId || '',
+    subtopic: q.subtopic || '',
+    text: q.text || '',
+    option_a: q.options?.A || '',
+    option_b: q.options?.B || '',
+    option_c: q.options?.C || '',
+    option_d: q.options?.D || '',
+    correct_answer: q.correctAnswer || 'A',
+    explanation: q.explanation || '',
+    exam_year: q.examYear ?? null,
+    source_type: q.sourceType || 'past_verified',
+    source_reference: q.sourceReference || '',
+    difficulty: q.difficulty || 'medium',
+    image_url: q.imageUrl || null,
+    diagram_required: Boolean(q.diagramRequired),
+    diagram_note: q.diagramNote || null,
+    passage_id: q.passageId || null,
+    status: q.status || 'approved',
+    is_free: Boolean(q.isFree),
+    updated_at: new Date().toISOString(),
+  };
+}
+
+function rowToQuestion(row: SupabaseQuestionRow): Question {
+  return {
+    id: row.id,
+    subjectId: row.subject_id,
+    topicId: row.topic_id || '',
+    subtopic: row.subtopic || '',
+    text: row.text || '',
+    options: {
+      A: row.option_a || '',
+      B: row.option_b || '',
+      C: row.option_c || '',
+      D: row.option_d || '',
+    },
+    correctAnswer: (['A', 'B', 'C', 'D'].includes(row.correct_answer)
+      ? row.correct_answer
+      : 'A') as OptionKey,
+    explanation: row.explanation || '',
+    examYear: row.exam_year ?? null,
+    sourceType: (row.source_type || 'past_verified') as Question['sourceType'],
+    sourceReference: row.source_reference || '',
+    difficulty: (row.difficulty || 'medium') as Question['difficulty'],
+    imageUrl: row.image_url || undefined,
+    diagramRequired: Boolean(row.diagram_required),
+    diagramNote: row.diagram_note || undefined,
+    passageId: row.passage_id || undefined,
+    status: (row.status || 'approved') as Question['status'],
+    isFree: Boolean(row.is_free),
+    createdAt: row.created_at ? Date.parse(row.created_at) || Date.now() : Date.now(),
+  };
+}
+
+export async function supabaseFetchAllQuestions(): Promise<Question[]> {
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase
+      .from('questions')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(2000);
+    if (error || !Array.isArray(data)) return [];
+    return (data as SupabaseQuestionRow[]).map(rowToQuestion);
+  } catch {
+    return [];
+  }
+}
+
+export async function supabaseUpsertQuestion(q: Question): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: 'Supabase not configured.' };
+  try {
+    const { error } = await supabase.from('questions').upsert(questionToRow(q), {
+      onConflict: 'id',
+    });
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Save failed.' };
+  }
+}
+
+export async function supabaseUpsertQuestionsBatch(
+  list: Question[]
+): Promise<{ ok: boolean; count: number; error?: string }> {
+  if (!supabase || list.length === 0) return { ok: false, count: 0 };
+  try {
+    const chunkSize = 100;
+    let saved = 0;
+    for (let i = 0; i < list.length; i += chunkSize) {
+      const chunk = list.slice(i, i + chunkSize).map(questionToRow);
+      const { error } = await supabase.from('questions').upsert(chunk, { onConflict: 'id' });
+      if (error) return { ok: false, count: saved, error: error.message };
+      saved += chunk.length;
+    }
+    return { ok: true, count: saved };
+  } catch (err) {
+    return { ok: false, count: 0, error: err instanceof Error ? err.message : 'Batch save failed.' };
+  }
+}
+
+export async function supabaseDeleteQuestion(id: string): Promise<{ ok: boolean }> {
+  if (!supabase) return { ok: false };
+  try {
+    const { error } = await supabase.from('questions').delete().eq('id', id);
+    return { ok: !error };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function supabaseDeleteQuestionsBatch(ids: string[]): Promise<{ ok: boolean }> {
+  if (!supabase || ids.length === 0) return { ok: false };
+  try {
+    const { error } = await supabase.from('questions').delete().in('id', ids);
+    return { ok: !error };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export function subscribeSupabaseQuestions(onChange: (questions: Question[]) => void): () => void {
+  if (!supabase) return () => {};
+  const client = supabase;
+  const channel = client
+    .channel('topicedge-questions-live')
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'questions' },
+      () => {
+        void supabaseFetchAllQuestions().then((rows) => {
+          if (rows.length > 0) onChange(rows);
+        });
+      }
+    )
+    .subscribe();
+
+  return () => {
+    void client.removeChannel(channel);
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Live Study Sessions Sync
+// ---------------------------------------------------------------------------
+
+export interface SupabaseLiveSession {
+  id: string;
+  groupId: string;
+  groupName: string;
+  hostUid: string;
+  hostName: string;
+  hostPhotoUrl?: string;
+  title: string;
+  isLive: boolean;
+  maxListeners: number;
+  listenerCount: number;
+  startedAt: number;
+  updatedAt: number;
+}
+
+interface SupabaseLiveSessionRow {
+  id: string;
+  group_id: string;
+  group_name: string;
+  host_uid: string;
+  host_name: string;
+  host_photo_url: string | null;
+  title: string;
+  is_live: boolean;
+  max_listeners: number;
+  listener_count: number;
+  started_at: string;
+  updated_at: string;
+}
+
+function mapLiveRow(row: SupabaseLiveSessionRow): SupabaseLiveSession {
+  return {
+    id: row.id,
+    groupId: row.group_id,
+    groupName: row.group_name,
+    hostUid: row.host_uid,
+    hostName: row.host_name,
+    hostPhotoUrl: row.host_photo_url || undefined,
+    title: row.title || 'Live Voice Study Session',
+    isLive: Boolean(row.is_live),
+    maxListeners: row.max_listeners || 200,
+    listenerCount: row.listener_count || 0,
+    startedAt: row.started_at ? Date.parse(row.started_at) || Date.now() : Date.now(),
+    updatedAt: row.updated_at ? Date.parse(row.updated_at) || Date.now() : Date.now(),
+  };
+}
+
+export async function supabaseFetchLiveSessions(): Promise<SupabaseLiveSession[]> {
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase
+      .from('live_sessions')
+      .select('*')
+      .eq('is_live', true)
+      .order('updated_at', { ascending: false });
+    if (error || !Array.isArray(data)) return [];
+    return (data as SupabaseLiveSessionRow[]).map(mapLiveRow);
+  } catch {
+    return [];
+  }
+}
+
+export async function supabaseStartLiveSession(params: {
+  groupId: string;
+  groupName: string;
+  hostUid: string;
+  hostName: string;
+  hostPhotoUrl?: string;
+  title: string;
+}): Promise<{ ok: boolean }> {
+  if (!supabase) return { ok: false };
+  try {
+    const now = new Date().toISOString();
+    const { error } = await supabase.from('live_sessions').upsert(
+      {
+        id: `live-${params.groupId}`,
+        group_id: params.groupId,
+        group_name: params.groupName,
+        host_uid: params.hostUid,
+        host_name: params.hostName,
+        host_photo_url: params.hostPhotoUrl || null,
+        title: params.title,
+        is_live: true,
+        max_listeners: 200,
+        listener_count: 0,
+        started_at: now,
+        updated_at: now,
+      },
+      { onConflict: 'group_id' }
+    );
+    return { ok: !error };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function supabaseEndLiveSession(groupId: string): Promise<{ ok: boolean }> {
+  if (!supabase) return { ok: false };
+  try {
+    const { error } = await supabase
+      .from('live_sessions')
+      .update({ is_live: false, listener_count: 0, updated_at: new Date().toISOString() })
+      .eq('group_id', groupId);
+    return { ok: !error };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function supabaseUpdateLiveListeners(
+  groupId: string,
+  listenerCount: number
+): Promise<void> {
+  if (!supabase) return;
+  try {
+    await supabase
+      .from('live_sessions')
+      .update({
+        listener_count: Math.max(0, Math.floor(listenerCount)),
+        updated_at: new Date().toISOString(),
+      })
+      .eq('group_id', groupId);
+  } catch {
+    // ignore transient live count sync errors
+  }
+}
+
+export function subscribeSupabaseLiveSessions(
+  onUpdate: (sessions: SupabaseLiveSession[]) => void
+): () => void {
+  if (!supabase) return () => {};
+  const client = supabase;
+  void supabaseFetchLiveSessions().then(onUpdate);
+  const channel = client
+    .channel('topicedge-live-sessions')
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'live_sessions' },
+      () => {
+        void supabaseFetchLiveSessions().then(onUpdate);
+      }
+    )
+    .subscribe();
+  return () => {
+    void client.removeChannel(channel);
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Weekly Saturday Competition Scores Sync (Live Leaderboard + Winner Contact)
+// ---------------------------------------------------------------------------
+
+interface SupabaseCompScoreRow {
+  id: string;
+  round_id: string;
+  user_id: string;
+  student_name: string;
+  student_photo_url: string | null;
+  whatsapp: string;
+  phone_masked: string;
+  selected_subjects: string[];
+  score_over_400: number;
+  correct: number;
+  wrong: number;
+  unanswered: number;
+  total: number;
+  time_used_sec: number;
+  subject_scores: Record<string, { correct: number; total: number }>;
+  submitted_at: string;
+}
+
+export interface SupabaseCompetitionEntry extends CompetitionEntry {
+  whatsapp?: string;
+}
+
+function mapCompScoreRow(row: SupabaseCompScoreRow): SupabaseCompetitionEntry {
+  return {
+    uid: row.user_id,
+    studentName: row.student_name,
+    studentPhotoUrl: row.student_photo_url || undefined,
+    whatsapp: row.whatsapp || undefined,
+    phoneMasked: row.phone_masked || maskPhoneNumber(row.whatsapp || ''),
+    selectedSubjects: (row.selected_subjects || []) as SubjectId[],
+    scoreOver400: row.score_over_400 || 0,
+    correct: row.correct || 0,
+    wrong: row.wrong || 0,
+    unanswered: row.unanswered || 0,
+    total: row.total || 100,
+    timeUsedSec: row.time_used_sec || 0,
+    subjectScores: (row.subject_scores || {}) as CompetitionEntry['subjectScores'],
+    submittedAt: row.submitted_at ? Date.parse(row.submitted_at) || Date.now() : Date.now(),
+  };
+}
+
+export async function supabaseSubmitCompetitionScore(params: {
+  roundId: string;
+  entry: CompetitionEntry;
+  whatsapp?: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: 'Supabase not configured.' };
+  const cleanPhone = normalizePhoneNumber(params.whatsapp || '');
+  try {
+    const { error } = await supabase.from('competition_scores').upsert(
+      {
+        id: `${params.roundId}__${params.entry.uid}`,
+        round_id: params.roundId,
+        user_id: params.entry.uid,
+        student_name: params.entry.studentName,
+        student_photo_url: params.entry.studentPhotoUrl || null,
+        whatsapp: cleanPhone,
+        phone_masked: params.entry.phoneMasked || maskPhoneNumber(cleanPhone),
+        selected_subjects: params.entry.selectedSubjects,
+        score_over_400: params.entry.scoreOver400,
+        correct: params.entry.correct,
+        wrong: params.entry.wrong,
+        unanswered: params.entry.unanswered,
+        total: params.entry.total,
+        time_used_sec: params.entry.timeUsedSec,
+        subject_scores: params.entry.subjectScores,
+        submitted_at: new Date().toISOString(),
+      },
+      { onConflict: 'round_id,user_id' }
+    );
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Score save failed.' };
+  }
+}
+
+export async function supabaseFetchCompetitionScores(
+  roundId: string
+): Promise<SupabaseCompetitionEntry[]> {
+  if (!supabase || !roundId) return [];
+  try {
+    const { data, error } = await supabase
+      .from('competition_scores')
+      .select('*')
+      .eq('round_id', roundId)
+      .order('score_over_400', { ascending: false })
+      .order('time_used_sec', { ascending: true })
+      .order('submitted_at', { ascending: true });
+    if (error || !Array.isArray(data)) return [];
+    return (data as SupabaseCompScoreRow[]).map(mapCompScoreRow);
+  } catch {
+    return [];
+  }
+}
+
+export async function supabaseUpdateWinnerPhone(params: {
+  roundId: string;
+  userId: string;
+  whatsapp: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: 'Supabase not configured.' };
+  const cleaned = normalizePhoneNumber(params.whatsapp);
+  const masked = maskPhoneNumber(cleaned);
+  try {
+    await supabase
+      .from('competition_scores')
+      .update({ whatsapp: cleaned, phone_masked: masked })
+      .eq('round_id', params.roundId)
+      .eq('user_id', params.userId);
+    await supabase
+      .from('users')
+      .update({ whatsapp: cleaned, updated_at: new Date().toISOString() })
+      .eq('id', params.userId);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Phone update failed.' };
+  }
+}
+
+export function subscribeSupabaseCompetitionScores(
+  roundId: string,
+  onUpdate: (entries: SupabaseCompetitionEntry[]) => void
+): () => void {
+  if (!supabase || !roundId) return () => {};
+  const client = supabase;
+  void supabaseFetchCompetitionScores(roundId).then(onUpdate);
+  const channel = client
+    .channel(`topicedge-comp-${roundId}`)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'competition_scores',
+        filter: `round_id=eq.${roundId}`,
+      },
+      () => {
+        void supabaseFetchCompetitionScores(roundId).then(onUpdate);
+      }
+    )
+    .subscribe();
+  return () => {
+    void client.removeChannel(channel);
+  };
+}

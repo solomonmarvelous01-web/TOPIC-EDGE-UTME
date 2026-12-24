@@ -72,6 +72,13 @@ import {
   subscribeVoiceParticipants,
   updateGroupMemberStatus,
 } from '../lib/firebase';
+import {
+  isSupabaseConfigured,
+  subscribeSupabaseLiveSessions,
+  supabaseEndLiveSession,
+  supabaseStartLiveSession,
+  supabaseUpdateLiveListeners,
+} from '../lib/supabase';
 import { useOnlineStatus } from '../hooks/usePWA';
 import { getInitials } from '../utils/profileImage';
 import { checkPureEnglishText } from '../utils/englishModeration';
@@ -308,6 +315,27 @@ export function StudyChatPage({
   const [messages, setMessages] = useState<GroupMessage[]>([]);
   const [readStates, setReadStates] = useState<GroupReadState[]>([]);
   const [voiceParticipants, setVoiceParticipants] = useState<VoiceParticipant[]>([]);
+
+  // Mirror active Supabase live_sessions onto local groups so every student device sees live status
+  useEffect(() => {
+    if (!isSupabaseConfigured) return;
+    return subscribeSupabaseLiveSessions((liveRows) => {
+      const liveByGroup = new Map(liveRows.map((s) => [s.groupId, s]));
+      setGroups((prev) =>
+        prev.map((g) => {
+          const live = liveByGroup.get(g.id);
+          if (!live) return g;
+          return {
+            ...g,
+            isLive: true,
+            liveTitle: live.title || g.liveTitle,
+            liveHostName: live.hostName || g.liveHostName,
+            liveStartedAt: live.startedAt || g.liveStartedAt,
+          };
+        })
+      );
+    });
+  }, []);
   const [groupCounts, setGroupCounts] = useState<Record<string, number>>({});
   const [viewersModalMsg, setViewersModalMsg] = useState<GroupMessage | null>(null);
   const lastSeenWriteRef = useRef<number>(0);
@@ -630,6 +658,9 @@ export function StudyChatPage({
     if (targetGroupId && user) {
       await leaveVoiceParticipant(targetGroupId, user.uid);
       if (alsoEndLive) {
+        if (isSupabaseConfigured) {
+          void supabaseEndLiveSession(targetGroupId);
+        }
         await setStudyGroupLiveState({
           groupId: targetGroupId,
           isLive: false,
@@ -750,9 +781,13 @@ export function StudyChatPage({
           message?: string;
         };
         if (msg.type === 'room-state') {
-          setWsListenerCount(Number(msg.listenerCount || 0));
+          const count = Number(msg.listenerCount || 0);
+          setWsListenerCount(count);
           setWsHostOnline(Boolean(msg.hostOnline));
           setWsHostMuted(Boolean(msg.hostMuted));
+          if (role === 'host' && isSupabaseConfigured) {
+            void supabaseUpdateLiveListeners(roomId, count);
+          }
         } else if (msg.type === 'host-mime' && role === 'listener' && msg.mimeType) {
           listenerMimeRef.current = msg.mimeType;
           if (!mseSourceRef.current) {
@@ -798,6 +833,16 @@ export function StudyChatPage({
       hostMicStreamRef.current = stream;
 
       const title = goLiveTitle.trim() || `${SUBJECT_LABELS[activeGroup.subject]} Live Lesson`;
+      if (isSupabaseConfigured) {
+        void supabaseStartLiveSession({
+          groupId: activeGroup.id,
+          groupName: activeGroup.name,
+          hostUid: user.uid,
+          hostName: isAdmin || isOfficialGroup ? OFFICIAL_BRAND_NAME : user.fullName || 'Host',
+          hostPhotoUrl: user.photoUrl,
+          title,
+        });
+      }
       const res = await setStudyGroupLiveState({
         groupId: activeGroup.id,
         isLive: true,
@@ -805,7 +850,7 @@ export function StudyChatPage({
         host: user,
         isOfficialHost: isAdmin || isOfficialGroup,
       });
-      if (!res.ok) {
+      if (!res.ok && !isSupabaseConfigured) {
         stream.getTracks().forEach((t) => t.stop());
         hostMicStreamRef.current = null;
         setGoLiveError(res.error || 'Could not start live lesson. Check your connection and try again.');

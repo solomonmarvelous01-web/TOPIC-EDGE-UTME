@@ -56,9 +56,18 @@ import {
   maskPhoneNumber,
   normalizeCompetitionSubjects,
   scoreCompetitionAttempt,
+  shuffleQuestionsForStudent,
   sortLeaderboardEntries,
   type CompetitionScoreResult,
 } from '../utils/competitionLogic';
+import {
+  isSupabaseConfigured,
+  subscribeSupabaseCompetitionScores,
+  supabaseSubmitCompetitionScore,
+  supabaseUpdateWinnerPhone,
+  type SupabaseCompetitionEntry,
+} from '../lib/supabase';
+import { isValidPhoneNumber, normalizePhoneNumber } from '../utils/jambReadiness';
 
 interface CompetitionPanelProps {
   user: UserProfile | null;
@@ -211,18 +220,37 @@ export function CompetitionPanel({
     [rounds, selectedRoundId, activeRound]
   );
 
-  // Live leaderboard subscription for the selected round
-  const [entries, setEntries] = useState<CompetitionEntry[]>([]);
+  // Live leaderboard subscription (Supabase Realtime + Firestore combined)
+  const [fbEntries, setFbEntries] = useState<CompetitionEntry[]>([]);
+  const [sbEntries, setSbEntries] = useState<SupabaseCompetitionEntry[]>([]);
   useEffect(() => {
     if (!currentRound?.id || !isCloudSignedIn) {
-      setEntries([]);
+      setFbEntries([]);
       return;
     }
     const unsub = subscribeCompetitionEntries(currentRound.id, (list) => {
-      setEntries(sortLeaderboardEntries(list));
+      setFbEntries(list);
     });
     return () => unsub();
   }, [currentRound?.id, isCloudSignedIn]);
+
+  useEffect(() => {
+    if (!currentRound?.id || !isSupabaseConfigured) {
+      setSbEntries([]);
+      return;
+    }
+    const unsub = subscribeSupabaseCompetitionScores(currentRound.id, (list) => {
+      setSbEntries(list);
+    });
+    return () => unsub();
+  }, [currentRound?.id]);
+
+  const entries = useMemo(() => {
+    const byUid = new Map<string, SupabaseCompetitionEntry>();
+    for (const e of fbEntries) byUid.set(e.uid, e);
+    for (const e of sbEntries) byUid.set(e.uid, e);
+    return sortLeaderboardEntries(Array.from(byUid.values()));
+  }, [fbEntries, sbEntries]);
 
   const myEntry = useMemo(
     () => (user ? entries.find((e) => e.uid === user.uid) || null : null),
@@ -303,7 +331,7 @@ export function CompetitionPanel({
     setLastResult(scored);
     setQuizActive(false);
 
-    const res = await submitCompetitionEntry(currentRound.id, {
+    const entryPayload: CompetitionEntry = {
       uid: user.uid,
       studentName: user.fullName || 'Student',
       studentPhotoUrl: user.photoUrl,
@@ -316,10 +344,50 @@ export function CompetitionPanel({
       total: scored.total,
       timeUsedSec: scored.timeUsedSec,
       subjectScores: scored.subjectScores,
-    });
+      submittedAt: Date.now(),
+    };
+
+    let savedAny = false;
+    let lastErr = '';
+
+    if (isSupabaseConfigured) {
+      const sbRes = await supabaseSubmitCompetitionScore({
+        roundId: currentRound.id,
+        entry: entryPayload,
+        whatsapp: user.whatsapp || '',
+      });
+      if (sbRes.ok) {
+        savedAny = true;
+      } else {
+        lastErr = sbRes.error || 'Could not save score to Supabase.';
+      }
+    }
+
+    if (isCloudSignedIn) {
+      const fbRes = await submitCompetitionEntry(currentRound.id, {
+        uid: entryPayload.uid,
+        studentName: entryPayload.studentName,
+        studentPhotoUrl: entryPayload.studentPhotoUrl,
+        phoneMasked: entryPayload.phoneMasked,
+        selectedSubjects: entryPayload.selectedSubjects,
+        scoreOver400: entryPayload.scoreOver400,
+        correct: entryPayload.correct,
+        wrong: entryPayload.wrong,
+        unanswered: entryPayload.unanswered,
+        total: entryPayload.total,
+        timeUsedSec: entryPayload.timeUsedSec,
+        subjectScores: entryPayload.subjectScores,
+      });
+      if (fbRes.ok) {
+        savedAny = true;
+      } else if (!savedAny) {
+        lastErr = fbRes.error || 'Could not save your score to the leaderboard.';
+      }
+    }
+
     setSubmitting(false);
-    if (!res.ok) {
-      setSubmitError(res.error || 'Could not save your score to the leaderboard.');
+    if (!savedAny) {
+      setSubmitError(lastErr || 'Could not save your score to the leaderboard.');
     }
   };
 
@@ -366,7 +434,7 @@ export function CompetitionPanel({
   };
 
   const startCompetition = () => {
-    if (!user || !isCloudSignedIn) {
+    if (!user || (!isCloudSignedIn && !isSupabaseConfigured)) {
       onRequireSignIn?.();
       return;
     }
@@ -377,20 +445,28 @@ export function CompetitionPanel({
       setSubmitError('This round does not have questions loaded yet.');
       return;
     }
+    // Randomize question order per student so everyone gets the same questions in a unique sequence
+    const randomized = shuffleQuestionsForStudent(built, `${user.uid}:${currentRound.id}`);
     autoSubmittedRef.current = false;
-    setQuizQuestions(built);
+    setQuizQuestions(randomized);
     setAnswers({});
     setQuizIndex(0);
     setLastResult(null);
     setSubmitError('');
     setShowPalette(false);
     setConfirmSubmitOpen(false);
-    setTimeLeftSec(built.length * COMPETITION_QUESTION_SECONDS);
+    setTimeLeftSec(randomized.length * COMPETITION_QUESTION_SECONDS);
     setQuestionTimeLeft(COMPETITION_QUESTION_SECONDS);
     setQuestionLocked(false);
     setStartedAtMs(Date.now());
     setQuizActive(true);
   };
+
+  // Winner-only phone claim state (only the crowned winner can submit; locked for everyone else)
+  const [winnerPhoneInput, setWinnerPhoneInput] = useState('');
+  const [winnerPhoneBusy, setWinnerPhoneBusy] = useState(false);
+  const [winnerPhoneMsg, setWinnerPhoneMsg] = useState('');
+  const [winnerPhoneErr, setWinnerPhoneErr] = useState('');
 
   // Owner Admin manager state
   const [adminBusy, setAdminBusy] = useState(false);
@@ -399,12 +475,46 @@ export function CompetitionPanel({
   const [roundTitleInput, setRoundTitleInput] = useState('Saturday UTME Challenge');
 
   const getWinnerFullPhone = (winnerUid: string): string | null => {
-    if (user && user.uid === winnerUid) return user.whatsapp || null;
+    if (user && user.uid === winnerUid && user.whatsapp) return user.whatsapp;
+    const sbMatch = sbEntries.find((e) => e.uid === winnerUid && e.whatsapp);
+    if (isAdmin && sbMatch?.whatsapp) return sbMatch.whatsapp;
     if (isAdmin) {
       const match = cloudUsers.find((u) => u.uid === winnerUid);
-      return match?.whatsapp || null;
+      if (match?.whatsapp) return match.whatsapp;
     }
     return null;
+  };
+
+  const handleWinnerClaimPhone = async (targetRound: CompetitionRound) => {
+    const winner = targetRound.winner;
+    if (!winner || !user || user.uid !== winner.uid) return;
+    const cleaned = normalizePhoneNumber(winnerPhoneInput);
+    if (!isValidPhoneNumber(cleaned)) {
+      setWinnerPhoneErr('Enter a valid Nigerian phone number (e.g. 08031234567).');
+      return;
+    }
+    setWinnerPhoneErr('');
+    setWinnerPhoneMsg('');
+    setWinnerPhoneBusy(true);
+    try {
+      const masked = maskPhoneNumber(cleaned);
+      if (isSupabaseConfigured) {
+        await supabaseUpdateWinnerPhone({
+          roundId: targetRound.id,
+          userId: user.uid,
+          whatsapp: cleaned,
+        });
+      }
+      if (isCloudSignedIn && isAdmin) {
+        await updateCompetitionWinner(targetRound.id, { ...winner, phoneMasked: masked }, false);
+      }
+      setWinnerPhoneMsg('Phone number saved! Only the TopicEdge owner sees your full number.');
+      setWinnerPhoneInput('');
+    } catch {
+      setWinnerPhoneErr('Could not save phone number right now. Please try again.');
+    } finally {
+      setWinnerPhoneBusy(false);
+    }
   };
 
   const handlePublishNewRound = async () => {
@@ -878,19 +988,62 @@ export function CompetitionPanel({
                 </span>
                 <span>{formatMmSs(spotlightWinner.timeUsedSec)}</span>
               </div>
-              <div className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-white/80 px-2 py-0.5 text-[11px] font-semibold text-slate-700 border border-amber-200/70">
-                <Phone className="h-3 w-3 text-emerald-600" />
+              <div className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-sky-50 px-2.5 py-1 text-[11px] font-bold text-sky-900 border border-sky-300">
+                <Phone className="h-3 w-3 text-sky-600" />
                 {spotlightFullPhone ? (
                   <span>
                     {spotlightFullPhone}{' '}
-                    <span className="text-[10px] font-medium text-emerald-700">
+                    <span className="text-[10px] font-semibold text-sky-700">
                       (Private: {isAdmin ? 'Admin' : 'You'})
                     </span>
                   </span>
                 ) : (
-                  <span>{spotlightWinner.phoneMasked}</span>
+                  <span>{spotlightWinner.phoneMasked || 'Hidden'}</span>
                 )}
               </div>
+              {/* Winner-only phone number entry — strictly locked for all other students */}
+              {(!spotlightWinner.phoneMasked || spotlightWinner.phoneMasked === 'Hidden') && (
+                <div className="mt-2.5 rounded-xl border border-sky-200 bg-sky-50/80 p-2.5">
+                  {user && user.uid === spotlightWinner.uid ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleWinnerClaimPhone(latestWinnerRound);
+                      }}
+                      className="flex flex-col gap-2 sm:flex-row sm:items-center"
+                    >
+                      <input
+                        type="tel"
+                        value={winnerPhoneInput}
+                        onChange={(e) => {
+                          setWinnerPhoneInput(e.target.value);
+                          if (winnerPhoneErr) setWinnerPhoneErr('');
+                        }}
+                        placeholder="Enter your phone number for ₦200 airtime"
+                        className="flex-1 rounded-lg border border-sky-300 bg-white px-3 py-1.5 text-xs font-mono text-slate-900 focus:border-sky-600 focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={winnerPhoneBusy}
+                        className="rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-sky-700 disabled:opacity-60"
+                      >
+                        {winnerPhoneBusy ? 'Saving…' : 'Enter Phone Number'}
+                      </button>
+                    </form>
+                  ) : (
+                    <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-500">
+                      <Lock className="h-3.5 w-3.5" />
+                      Enter Phone Number (Only {spotlightWinner.name} can enter)
+                    </div>
+                  )}
+                  {winnerPhoneErr && (
+                    <p className="mt-1 text-[11px] font-semibold text-red-700">{winnerPhoneErr}</p>
+                  )}
+                  {winnerPhoneMsg && (
+                    <p className="mt-1 text-[11px] font-semibold text-sky-800">{winnerPhoneMsg}</p>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
@@ -1194,7 +1347,7 @@ export function CompetitionPanel({
                 onClick={startCompetition}
                 className="mt-3.5 flex w-full items-center justify-center gap-2 rounded-xl bg-amber-400 py-3 text-sm font-extrabold text-slate-950 shadow-sm transition hover:bg-amber-300 active:scale-[0.99] disabled:opacity-50"
               >
-                {user && isCloudSignedIn ? (
+                {user && (isCloudSignedIn || isSupabaseConfigured) ? (
                   <>
                     <Trophy className="h-4 w-4" />
                     Start Competition ({formatMmSs((currentRound.totalQuestions || 100) * COMPETITION_QUESTION_SECONDS)})

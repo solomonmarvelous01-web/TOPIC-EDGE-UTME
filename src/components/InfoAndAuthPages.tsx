@@ -24,6 +24,7 @@ interface AuthPageProps {
   onEmailLogin: (data: { email: string; password: string }) => Promise<void>;
   onNavigate: (page: AppPage) => void;
   errorMsg?: string | null;
+  successMsg?: string | null;
 }
 
 export function AuthPage({
@@ -34,6 +35,7 @@ export function AuthPage({
   onEmailLogin,
   onNavigate,
   errorMsg,
+  successMsg,
 }: AuthPageProps) {
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -62,13 +64,14 @@ export function AuthPage({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
-    const cleanedEmail = email.trim().toLowerCase();
-    if (!cleanedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanedEmail)) {
-      setFormError('Please enter a valid email address.');
-      return;
-    }
+    const rawIdentifier = email.trim();
 
     if (mode === 'register') {
+      const cleanedEmail = rawIdentifier.toLowerCase();
+      if (!cleanedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanedEmail)) {
+        setFormError('Please enter a valid Gmail or email address.');
+        return;
+      }
       if (!fullName.trim()) {
         setFormError('Please enter your full name.');
         return;
@@ -102,6 +105,24 @@ export function AuthPage({
       return;
     }
 
+    // Login: accept EITHER Gmail/Email OR WhatsApp/Phone Number
+    if (!rawIdentifier) {
+      setFormError('Please enter your email address or WhatsApp/phone number.');
+      return;
+    }
+    if (rawIdentifier.includes('@')) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawIdentifier.toLowerCase())) {
+        setFormError('Please enter a valid email address.');
+        return;
+      }
+    } else {
+      const cleanedPhone = normalizePhoneNumber(rawIdentifier);
+      if (!isValidPhoneNumber(cleanedPhone)) {
+        setFormError('Enter a valid email address or phone/WhatsApp number (10–15 digits).');
+        return;
+      }
+    }
+
     if (!password) {
       setFormError('Please enter your password.');
       return;
@@ -109,7 +130,9 @@ export function AuthPage({
     setBusy(true);
     try {
       await onEmailLogin({
-        email: cleanedEmail,
+        email: rawIdentifier.includes('@')
+          ? rawIdentifier.toLowerCase()
+          : normalizePhoneNumber(rawIdentifier),
         password,
       });
     } finally {
@@ -197,6 +220,13 @@ export function AuthPage({
           </div>
         )}
 
+        {successMsg && !displayedError && (
+          <div className="mt-4 flex items-start gap-2 rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-xs font-semibold text-emerald-900">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 mt-0.5" />
+            <span>{successMsg}</span>
+          </div>
+        )}
+
         {displayedError && (
           <div className="mt-4 rounded-lg border border-red-200 bg-red-50 p-3 text-xs font-medium text-red-800">
             {displayedError}
@@ -214,7 +244,7 @@ export function AuthPage({
 
         <div className="my-5 flex items-center gap-3 text-xs text-[#94A3B8]">
           <div className="h-px flex-1 bg-[#E2E8F0]" />
-          <span>or use email &amp; password</span>
+          <span>{mode === 'register' ? 'or sign up with details' : 'or use email / phone & password'}</span>
           <div className="h-px flex-1 bg-[#E2E8F0]" />
         </div>
 
@@ -239,16 +269,24 @@ export function AuthPage({
 
           <div>
             <label htmlFor="auth-email" className="block text-xs font-bold text-[#475569] mb-1">
-              Email Address <span className="text-red-600">*</span>
+              {mode === 'register' ? 'Gmail / Email Address' : 'Email or WhatsApp / Phone Number'}{' '}
+              <span className="text-red-600">*</span>
             </label>
             <input
               id="auth-email"
-              type="email"
+              type={mode === 'register' ? 'email' : 'text'}
               required
-              autoComplete="email"
+              autoComplete={mode === 'register' ? 'email' : 'username'}
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="student@example.com"
+              onChange={(e) => {
+                setEmail(e.target.value);
+                if (formError) setFormError('');
+              }}
+              placeholder={
+                mode === 'register'
+                  ? 'student@gmail.com'
+                  : 'student@gmail.com or 08031234567'
+              }
               className="w-full rounded-xl border border-[#CBD5E1] px-3.5 py-3 text-sm focus:border-[#0B1F3A] focus:outline-none focus:ring-2 focus:ring-[#0B1F3A]/10"
             />
           </div>
@@ -420,7 +458,7 @@ export function AuthPage({
                 : 'Signing In...'
               : mode === 'register'
               ? 'Create Account'
-              : 'Log In with Email'}
+              : 'Log In'}
           </button>
         </form>
 

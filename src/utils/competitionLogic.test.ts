@@ -119,4 +119,27 @@ describe('competitionLogic', () => {
     assert.match(script, /stepping stone to your success/);
     assert.match(script, /airtime will be credited/);
   });
+
+  it('shuffles the same question set into different deterministic orders per student', async () => {
+    const { shuffleQuestionsForStudent } = await import('./competitionLogic');
+    const qs: CompetitionQuestion[] = Array.from({ length: 40 }, (_, i) =>
+      makeQuestion(`q-${i + 1}`, 'english')
+    );
+    const a1 = shuffleQuestionsForStudent(qs, 'student-alpha:round-1');
+    const a2 = shuffleQuestionsForStudent(qs, 'student-alpha:round-1');
+    const b1 = shuffleQuestionsForStudent(qs, 'student-beta:round-1');
+    assert.equal(a1.length, 40);
+    assert.deepEqual(
+      a1.map((q) => q.id),
+      a2.map((q) => q.id)
+    );
+    assert.deepEqual(
+      new Set(a1.map((q) => q.id)),
+      new Set(qs.map((q) => q.id))
+    );
+    assert.notDeepEqual(
+      a1.map((q) => q.id),
+      b1.map((q) => q.id)
+    );
+  });
 });

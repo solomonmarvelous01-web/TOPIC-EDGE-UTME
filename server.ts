@@ -1393,66 +1393,103 @@ async function startServer() {
     const perSubject = 3;
     const roundSeed = Date.now();
 
-    try {
-      const results = await Promise.all(
-        subjects.map(async (subj) => {
-          const subjectLabel =
-            subj === 'english'
-              ? 'English Language'
-              : subj.charAt(0).toUpperCase() + subj.slice(1);
-          const prompt = [
-            `Generate exactly ${perSubject} CHALLENGING, exam-grade, original JAMB UTME competition questions for ${subjectLabel}.`,
-            'These are the tough tie-breaker questions for a Nigerian Saturday national UTME science competition.',
-            'Rules:',
-            '- Must be HARD difficulty and syllabus-accurate for Nigerian JAMB UTME.',
-            '- Must be completely original (NOT copied from historical past questions).',
-            '- Provide EXACTLY 4 options (optionA, optionB, optionC, optionD) with plausible distractors.',
-            '- Double-check every calculation and correctAnswer.',
-            '- Provide a concise 1–2 sentence explanation (show quick calculation steps using inline $...$ LaTeX for math/science calculations).',
-          ].join('\n');
+    const prompt = [
+      `Generate exactly ${perSubject} CHALLENGING, exam-grade, original JAMB UTME competition questions for EACH of these 5 subjects (15 questions total):`,
+      '1. english (English Language)',
+      '2. biology (Biology)',
+      '3. chemistry (Chemistry)',
+      '4. physics (Physics)',
+      '5. mathematics (Mathematics)',
+      '',
+      'Rules:',
+      '- Every question MUST be HARD difficulty, tough tie-breaker level, and syllabus-accurate for Nigerian JAMB UTME.',
+      '- Must be completely original (NOT copied from historical past questions).',
+      '- Use exact lowercase subjectId values: "english", "biology", "chemistry", "physics", or "mathematics".',
+      '- Provide EXACTLY 4 options (optionA, optionB, optionC, optionD) with plausible distractors.',
+      '- Double-check every calculation and correctAnswer.',
+      '- Provide a concise 1–2 sentence explanation (show quick calculation steps using inline $...$ LaTeX for math/science calculations).',
+    ].join('\n');
 
-          const interaction = await aiClient.interactions.create({
-            model: 'gemini-helium',
-            input: prompt,
-            system_instruction:
-              'You are a senior Nigerian JAMB UTME competition examiner creating challenging, accurate, fair multiple-choice questions for top science students.',
-            store: false,
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-              schema: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    questionText: { type: 'string' },
-                    optionA: { type: 'string' },
-                    optionB: { type: 'string' },
-                    optionC: { type: 'string' },
-                    optionD: { type: 'string' },
-                    correctAnswer: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
-                    explanation: { type: 'string' },
-                  },
-                  required: [
-                    'questionText',
-                    'optionA',
-                    'optionB',
-                    'optionC',
-                    'optionD',
-                    'correctAnswer',
-                    'explanation',
-                  ],
+    const callModel = async (model: string) =>
+      aiClient.interactions.create({
+        model,
+        input: prompt,
+        system_instruction:
+          'You are a senior Nigerian JAMB UTME competition examiner creating challenging, accurate, fair multiple-choice questions for top science students.',
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                subjectId: {
+                  type: 'string',
+                  enum: ['english', 'biology', 'chemistry', 'physics', 'mathematics'],
                 },
+                questionText: { type: 'string' },
+                optionA: { type: 'string' },
+                optionB: { type: 'string' },
+                optionC: { type: 'string' },
+                optionD: { type: 'string' },
+                correctAnswer: { type: 'string', enum: ['A', 'B', 'C', 'D'] },
+                explanation: { type: 'string' },
               },
+              required: [
+                'subjectId',
+                'questionText',
+                'optionA',
+                'optionB',
+                'optionC',
+                'optionD',
+                'correctAnswer',
+                'explanation',
+              ],
             },
-          });
+          },
+        },
+      });
 
-          const parsed = JSON.parse(interaction.output_text?.trim() || '[]');
-          if (!Array.isArray(parsed)) return [];
-          return parsed.slice(0, perSubject).map((q: Record<string, unknown>, idx: number) => ({
-            id: `comp-ai-${subj}-${roundSeed}-${idx + 1}`,
+    try {
+      let interaction;
+      try {
+        interaction = await callModel('gemini-helium');
+      } catch (primaryErr) {
+        const errText = String(primaryErr || '');
+        if (errText.includes('429') || errText.toLowerCase().includes('rate limit')) {
+          console.warn('gemini-helium rate limited; falling back to gemini-3.5-flash-lite for competition round.');
+          interaction = await callModel('gemini-3.5-flash-lite');
+        } else {
+          throw primaryErr;
+        }
+      }
+
+      const parsed = JSON.parse(interaction.output_text?.trim() || '[]');
+      if (!Array.isArray(parsed)) {
+        res.status(502).json({
+          error: 'Unexpected AI response format. Please try again.',
+        });
+        return;
+      }
+
+      const counters: Record<string, number> = {};
+      const allowedSet = new Set<string>(subjects);
+      const questions = parsed
+        .map((q: Record<string, unknown>) => {
+          const rawSubj = String(q.subjectId || '').trim().toLowerCase();
+          if (!allowedSet.has(rawSubj)) return null;
+          const subj = rawSubj as (typeof subjects)[number];
+          const count = counters[subj] || 0;
+          if (count >= perSubject) return null;
+          counters[subj] = count + 1;
+          const text = String(q.questionText || '').trim().slice(0, 1200);
+          if (text.length < 10) return null;
+          return {
+            id: `comp-ai-${subj}-${roundSeed}-${count + 1}`,
             subjectId: subj,
-            text: String(q.questionText || '').trim().slice(0, 1200),
+            text,
             options: {
               A: String(q.optionA || '').trim().slice(0, 300),
               B: String(q.optionB || '').trim().slice(0, 300),
@@ -1465,11 +1502,10 @@ async function startServer() {
             explanation: String(q.explanation || '').trim().slice(0, 1000),
             sourceType: 'ai_tough' as const,
             examYear: null,
-          }));
+          };
         })
-      );
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
-      const questions = results.flat().filter((q) => q.text.length >= 10);
       if (questions.length < 5) {
         res.status(502).json({
           error: 'Could not generate enough tough competition questions. Please try again.',
@@ -1479,7 +1515,14 @@ async function startServer() {
 
       res.json({ questions });
     } catch (err) {
+      const errText = String(err || '');
       console.error('Competition tough question generation error:', err);
+      if (errText.includes('429') || errText.toLowerCase().includes('rate limit')) {
+        res.status(429).json({
+          error: 'AI question generator is briefly busy (rate limit). Please wait 20 seconds and tap Publish again.',
+        });
+        return;
+      }
       res.status(502).json({
         error: 'Could not generate tough AI competition questions right now. Please try again.',
       });
@@ -2152,6 +2195,11 @@ async function startServer() {
       appType: 'spa',
     });
     if (process.env.DISABLE_HMR === 'true') {
+      app.get('/@vite-plugin-pwa/pwa-entry-point-loaded', (_req: Request, res: Response) => {
+        res
+          .type('application/javascript')
+          .send('export default function registerDevSW() {}\n');
+      });
       app.get('/@vite/client', async (_req: Request, res: Response, next) => {
         try {
           const transformed = await vite.transformRequest('/@vite/client');
@@ -2159,10 +2207,19 @@ async function startServer() {
             next();
             return;
           }
-          const patched = transformed.code.replace(
-            'async connect(handlers) {',
-            'async connect() { return; }, async _disabledConnect(handlers) {'
-          );
+          const patched = transformed.code
+            .replace(
+              'async connect(handlers) {',
+              'async connect() { return; }, async _disabledConnect(handlers) {'
+            )
+            .replace(
+              'ws.send(JSON.stringify(data));',
+              'if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(data));'
+            )
+            .replace(
+              'wsTransport.send(data);',
+              'try { wsTransport?.send?.(data); } catch {}'
+            );
           res.type('application/javascript').send(patched);
         } catch (err) {
           next(err);

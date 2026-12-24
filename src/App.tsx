@@ -80,7 +80,19 @@ import {
   updateCloudUserPhoto,
   updateCloudUserProfile,
 } from './lib/firebase';
-import { isValidPhoneNumber, normalizePhoneNumber } from './utils/jambReadiness';
+import {
+  isSupabaseConfigured,
+  subscribeSupabaseQuestions,
+  supabaseDeleteQuestion,
+  supabaseDeleteQuestionsBatch,
+  supabaseFetchAllQuestions,
+  supabaseLoginUser,
+  supabaseRegisterUser,
+  supabaseUpdateUserProfile,
+  supabaseUpsertQuestion,
+  supabaseUpsertQuestionsBatch,
+} from './lib/supabase';
+import { isValidPhoneNumber } from './utils/jambReadiness';
 import { Navbar, Footer } from './components/NavbarFooter';
 import { HomePage } from './components/HomePage';
 import { QAStudyView } from './components/QAStudyView';
@@ -225,9 +237,6 @@ export default function App() {
   const [referrals, setReferrals] = useState<ReferralRecord[]>([]);
   const [studyGroups, setStudyGroups] = useState<StudyGroup[]>([]);
   const [pendingRefCode, setPendingRefCode] = useState<string>(() => readInitialPendingRef());
-  const [phoneModalInput, setPhoneModalInput] = useState('');
-  const [phoneModalError, setPhoneModalError] = useState('');
-  const [phoneModalBusy, setPhoneModalBusy] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
   const [adminPinToken, setAdminPinToken] = useState<string | null>(null);
   const [adminPinSource, setAdminPinSource] = useState<'env' | 'saved'>('saved');
@@ -235,6 +244,7 @@ export default function App() {
   const [needsEmailVerify, setNeedsEmailVerify] = useState(false);
   const [verifyBusy, setVerifyBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authSuccess, setAuthSuccess] = useState<string | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const syncToastTimerRef = useRef<number | null>(null);
 
@@ -509,9 +519,31 @@ export default function App() {
 
   const navigate = (nextPage: AppPage) => {
     setAuthError(null);
+    if (nextPage !== 'login') setAuthSuccess(null);
     setPage(nextPage);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
+
+  // Realtime sync of questions from Supabase so Admin uploads appear instantly on every student device
+  useEffect(() => {
+    if (!isSupabaseConfigured) return;
+    let cancelled = false;
+    const mergeRows = (rows: Question[]) => {
+      if (cancelled || rows.length === 0) return;
+      setQuestions((prev) => {
+        const byId = new Map<string, Question>();
+        for (const q of prev) byId.set(q.id, q);
+        for (const q of rows) byId.set(q.id, q);
+        return Array.from(byId.values());
+      });
+    };
+    void supabaseFetchAllQuestions().then(mergeRows);
+    const unsub = subscribeSupabaseQuestions(mergeRows);
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, []);
 
   const unlockedSubjectIds = useMemo(() => {
     const set = new Set<SubjectId>();
@@ -539,7 +571,11 @@ export default function App() {
       setRefreshingQuestions(true);
       try {
         const activeIds = Array.from(unlockedSubjectIds);
-        const syncedQs = await fetchCloudQuestionsForSync(activeIds, isAdmin);
+        const [fbQs, sbQs] = await Promise.all([
+          fetchCloudQuestionsForSync(activeIds, isAdmin),
+          isSupabaseConfigured ? supabaseFetchAllQuestions() : Promise.resolve([] as Question[]),
+        ]);
+        const syncedQs = [...fbQs, ...sbQs];
         if (syncedQs.length > 0) {
           setQuestions((prev) => {
             const byId = new Map<string, Question>();
@@ -616,6 +652,37 @@ export default function App() {
     password: string;
   }) => {
     setAuthError(null);
+    setAuthSuccess(null);
+    const cleanedRef = (pendingRefCode || '').trim().toUpperCase();
+    const validRef = cleanedRef || undefined;
+
+    if (isSupabaseConfigured) {
+      const sbRes = await supabaseRegisterUser({
+        fullName: data.fullName,
+        email: data.email,
+        whatsapp: data.whatsapp,
+        password: data.password,
+        referredByCode: validRef,
+      });
+      if (!sbRes.ok) {
+        setAuthError(sbRes.error || 'Could not create your account. Please try again.');
+        return;
+      }
+      if (validRef) {
+        try {
+          localStorage.removeItem(PENDING_REF_KEY);
+        } catch {
+          // ignore
+        }
+        setPendingRefCode('');
+      }
+      setAuthSuccess('Account created! Please log in with your email/phone and password.');
+      setPage('login');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+
+    // Fallback when Supabase environment variables are not yet configured
     try {
       const cred = await registerWithEmailPassword({
         fullName: data.fullName,
@@ -623,43 +690,27 @@ export default function App() {
         password: data.password,
       });
       const code = makeStudentCode(cred.user.uid);
-      const cleanedRef = (pendingRefCode || '').trim().toUpperCase();
-      const validRef = cleanedRef && cleanedRef !== code ? cleanedRef : undefined;
-      const profile: UserProfile = {
-        uid: cred.user.uid,
-        studentCode: code,
-        fullName: data.fullName,
-        email: data.email,
-        whatsapp: data.whatsapp,
-        referredByCode: validRef,
-        role: 'student',
-        createdAt: Date.now(),
-      };
-      setUser(profile);
-      setIsAdmin(false);
-      setIsCloudSignedIn(true);
-      setNeedsEmailVerify(!cred.user.emailVerified);
+      const refCode = validRef && validRef !== code ? validRef : undefined;
       if (cred.user.emailVerified) {
-        await updateCloudUserProfile(cred.user.uid, data.fullName, data.whatsapp, validRef).catch(() => {});
-        if (validRef) {
+        await updateCloudUserProfile(cred.user.uid, data.fullName, data.whatsapp, refCode).catch(() => {});
+        if (refCode) {
           await saveCloudReferral({
-            referrerCode: validRef,
+            referrerCode: refCode,
             referredUid: cred.user.uid,
             referredName: data.fullName,
             referredEmail: data.email,
             referredPhone: data.whatsapp,
           }).catch(() => {});
-          try {
-            localStorage.removeItem(PENDING_REF_KEY);
-          } catch {
-            // ignore
-          }
-          setPendingRefCode('');
         }
-      } else {
-        showSyncToast('Account created! Check your email inbox to verify your account.');
       }
-      navigate('dashboard');
+      await signOutUser().catch(() => {});
+      setUser(null);
+      setIsAdmin(false);
+      setIsCloudSignedIn(false);
+      setNeedsEmailVerify(false);
+      setAuthSuccess('Account created! Please log in with your email/phone and password.');
+      setPage('login');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (err) {
       setAuthError(formatFirebaseAuthError(err));
     }
@@ -667,8 +718,36 @@ export default function App() {
 
   const handleEmailLogin = async (data: { email: string; password: string }) => {
     setAuthError(null);
+    setAuthSuccess(null);
+    const identifier = data.email.trim();
+
+    if (isSupabaseConfigured) {
+      const sbRes = await supabaseLoginUser({
+        identifier,
+        password: data.password,
+      });
+      if (!sbRes.ok || !sbRes.user) {
+        setAuthError(sbRes.error || 'Invalid email/phone or password.');
+        return;
+      }
+      setUser(sbRes.user);
+      setIsAdmin(sbRes.user.role === 'admin' && isBootstrappedAdminEmail(sbRes.user.email));
+      setNeedsEmailVerify(false);
+      setIsCloudSignedIn(false);
+      showSyncToast(`Welcome back, ${sbRes.user.fullName}!`);
+      navigate('dashboard');
+      return;
+    }
+
+    if (!identifier.includes('@')) {
+      setAuthError(
+        'Phone-number login activates as soon as VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY are added. Please log in with your email address for now.'
+      );
+      return;
+    }
+
     try {
-      const cred = await signInWithEmailPassword(data.email, data.password);
+      const cred = await signInWithEmailPassword(identifier, data.password);
       setNeedsEmailVerify(!cred.user.emailVerified);
       navigate('dashboard');
     } catch (err) {
@@ -689,6 +768,8 @@ export default function App() {
     setAuditLogs([]);
     setPayments([]);
     setEntitlements([]);
+    setAuthError(null);
+    setAuthSuccess(null);
     navigate('home');
   };
 
@@ -1326,6 +1407,7 @@ export default function App() {
             mode={page}
             referralCode={page === 'register' ? pendingRefCode || undefined : undefined}
             errorMsg={authError}
+            successMsg={page === 'login' ? authSuccess : null}
             onGoogleSignIn={() => handleGoogleSignIn(page === 'admin-login')}
             onEmailRegister={handleEmailRegister}
             onEmailLogin={handleEmailLogin}
@@ -1340,6 +1422,9 @@ export default function App() {
             onUpdateProfile={(fullName, whatsapp) => {
               if (!user) return;
               setUser({ ...user, fullName, whatsapp });
+              if (isSupabaseConfigured) {
+                void supabaseUpdateUserProfile({ uid: user.uid, fullName, whatsapp });
+              }
               if (isCloudSignedIn) {
                 updateCloudUserProfile(user.uid, fullName, whatsapp).catch(() => {});
               }
@@ -1544,18 +1629,32 @@ export default function App() {
               }}
               onUpsertQuestion={(q) => {
                 setQuestions((prev) => [q, ...prev.filter((x) => x.id !== q.id)]);
+                if (isSupabaseConfigured) {
+                  void supabaseUpsertQuestion(q).then((res) => {
+                    if (res.ok) {
+                      showSyncToast('Question saved live to Supabase — visible to all students.');
+                    }
+                  });
+                }
                 if (isCloudSignedIn && isAdmin) {
                   saveCloudQuestion(q)
                     .then(() => {
-                      showSyncToast('Question saved online — now visible to paid students.');
+                      if (!isSupabaseConfigured) {
+                        showSyncToast('Question saved online — now visible to paid students.');
+                      }
                     })
                     .catch(() => {
-                      showSyncToast('Could not save this question online. Check connection and re-save.');
+                      if (!isSupabaseConfigured) {
+                        showSyncToast('Could not save this question online. Check connection and re-save.');
+                      }
                     });
                 }
               }}
               onDeleteQuestion={(id) => {
                 setQuestions((prev) => prev.filter((x) => x.id !== id));
+                if (isSupabaseConfigured) {
+                  void supabaseDeleteQuestion(id);
+                }
                 if (isCloudSignedIn && isAdmin) {
                   deleteCloudQuestion(id).catch(() => {});
                 }
@@ -1563,6 +1662,9 @@ export default function App() {
               onDeleteQuestionsBatch={(ids) => {
                 const idSet = new Set(ids);
                 setQuestions((prev) => prev.filter((x) => !idSet.has(x.id)));
+                if (isSupabaseConfigured) {
+                  void supabaseDeleteQuestionsBatch(ids);
+                }
                 if (isCloudSignedIn && isAdmin) {
                   batchDeleteCloudQuestions(ids)
                     .then((deleted) => {
@@ -1586,15 +1688,28 @@ export default function App() {
                     return updated;
                   })
                 );
+                if (isSupabaseConfigured && approvedList.length > 0) {
+                  void supabaseUpsertQuestionsBatch(approvedList).then((res) => {
+                    if (res.ok) {
+                      showSyncToast(
+                        `Approved ${res.count} question${res.count === 1 ? '' : 's'} live to Supabase!`
+                      );
+                    }
+                  });
+                }
                 if (isCloudSignedIn && isAdmin && approvedList.length > 0) {
                   batchSaveCloudQuestions(approvedList)
                     .then(() => {
-                      showSyncToast(
-                        `Approved ${approvedList.length} question${approvedList.length === 1 ? '' : 's'} online — visible to paid students!`
-                      );
+                      if (!isSupabaseConfigured) {
+                        showSyncToast(
+                          `Approved ${approvedList.length} question${approvedList.length === 1 ? '' : 's'} online — visible to paid students!`
+                        );
+                      }
                     })
                     .catch(() => {
-                      showSyncToast('Could not sync approved questions online. Please try again.');
+                      if (!isSupabaseConfigured) {
+                        showSyncToast('Could not sync approved questions online. Please try again.');
+                      }
                     });
                 }
               }}
@@ -1602,6 +1717,9 @@ export default function App() {
                 if (updatedList.length === 0) return;
                 const map = new Map(updatedList.map((u) => [u.id, u]));
                 setQuestions((prev) => prev.map((q) => map.get(q.id) ?? q));
+                if (isSupabaseConfigured) {
+                  void supabaseUpsertQuestionsBatch(updatedList);
+                }
                 if (isCloudSignedIn && isAdmin) {
                   batchSaveCloudQuestions(updatedList).catch(() => {
                     showSyncToast('Could not sync question updates online.');
@@ -1618,17 +1736,30 @@ export default function App() {
                   const ids = new Set(stamped.map((l) => l.id));
                   return [...stamped, ...prev.filter((x) => !ids.has(x.id))];
                 });
+                if (isSupabaseConfigured && stamped.length > 0) {
+                  void supabaseUpsertQuestionsBatch(stamped).then((res) => {
+                    if (res.ok) {
+                      showSyncToast(
+                        `Saved ${res.count} uploaded question${res.count === 1 ? '' : 's'} live to Supabase!`
+                      );
+                    }
+                  });
+                }
                 if (isCloudSignedIn && isAdmin && stamped.length > 0) {
                   batchSaveCloudQuestions(stamped)
                     .then(() => {
-                      showSyncToast(
-                        `Saved ${stamped.length} uploaded question${stamped.length === 1 ? '' : 's'} online!`
-                      );
+                      if (!isSupabaseConfigured) {
+                        showSyncToast(
+                          `Saved ${stamped.length} uploaded question${stamped.length === 1 ? '' : 's'} online!`
+                        );
+                      }
                     })
                     .catch(() => {
-                      showSyncToast(
-                        'Uploaded locally, but online sync had an error. Keep data on and re-save.'
-                      );
+                      if (!isSupabaseConfigured) {
+                        showSyncToast(
+                          'Uploaded locally, but online sync had an error. Keep data on and re-save.'
+                        );
+                      }
                     });
                 }
               }}
@@ -1707,119 +1838,6 @@ export default function App() {
         page !== 'possible' &&
         page !== 'ai-practice' &&
         page !== 'full-mock' && <WhatsAppButton variant="floating" />}
-
-      {/* Compulsory Phone / WhatsApp Number Modal for signed-in students missing a phone number */}
-      {user && !isAdmin && !isValidPhoneNumber(user.whatsapp) && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="compulsory-phone-title"
-        >
-          <form
-            className="w-full max-w-md rounded-2xl border border-[#CBD5E1] bg-white p-6 shadow-2xl space-y-4"
-            onSubmit={async (e) => {
-              e.preventDefault();
-              const cleaned = normalizePhoneNumber(phoneModalInput);
-              if (!isValidPhoneNumber(cleaned)) {
-                setPhoneModalError(
-                  'Enter a valid WhatsApp or phone number (10–15 digits, e.g. 08031234567).'
-                );
-                return;
-              }
-              setPhoneModalError('');
-              setPhoneModalBusy(true);
-              try {
-                const effectiveRef = (user.referredByCode || pendingRefCode || '')
-                  .trim()
-                  .toUpperCase();
-                const validRef =
-                  effectiveRef && effectiveRef !== user.studentCode ? effectiveRef : undefined;
-                if (isCloudSignedIn) {
-                  await updateCloudUserProfile(user.uid, user.fullName, cleaned, validRef);
-                  if (validRef) {
-                    await saveCloudReferral({
-                      referrerCode: validRef,
-                      referredUid: user.uid,
-                      referredName: user.fullName,
-                      referredEmail: user.email,
-                      referredPhone: cleaned,
-                    });
-                    try {
-                      localStorage.removeItem(PENDING_REF_KEY);
-                    } catch {
-                      // ignore
-                    }
-                    setPendingRefCode('');
-                  }
-                }
-                setUser({
-                  ...user,
-                  whatsapp: cleaned,
-                  referredByCode: user.referredByCode || validRef,
-                });
-                setPhoneModalInput('');
-                showSyncToast('Phone number saved. Welcome to TopicEdge UTME!');
-              } catch {
-                setPhoneModalError('Could not save your phone number. Please try again.');
-              } finally {
-                setPhoneModalBusy(false);
-              }
-            }}
-          >
-            <div className="space-y-1">
-              <h2
-                id="compulsory-phone-title"
-                className="font-display text-xl font-extrabold text-[#0B1F3A]"
-              >
-                Add Your Phone / WhatsApp Number
-              </h2>
-              <p className="text-xs text-[#475569] leading-relaxed">
-                A valid Nigerian WhatsApp or phone number is <strong>required</strong> for every
-                student account so we can confirm payments fast and send referral airtime rewards.
-              </p>
-            </div>
-            {(user.referredByCode || pendingRefCode) && (
-              <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
-                You were invited with code{' '}
-                <strong className="font-mono">{user.referredByCode || pendingRefCode}</strong>.
-                Save your number to finish linking your invite.
-              </div>
-            )}
-            <div className="space-y-1.5">
-              <label
-                htmlFor="compulsory-phone-input"
-                className="block text-xs font-bold text-[#0B1F3A]"
-              >
-                WhatsApp or Phone Number (Required)
-              </label>
-              <input
-                id="compulsory-phone-input"
-                type="tel"
-                required
-                autoFocus
-                value={phoneModalInput}
-                onChange={(e) => {
-                  setPhoneModalInput(e.target.value);
-                  if (phoneModalError) setPhoneModalError('');
-                }}
-                placeholder="e.g. 08031234567"
-                className="w-full rounded-lg border border-[#CBD5E1] px-3.5 py-2.5 text-sm font-mono focus:border-[#0B1F3A] focus:outline-none focus:ring-2 focus:ring-[#0B1F3A]/20"
-              />
-              {phoneModalError && (
-                <p className="text-xs font-semibold text-red-700">{phoneModalError}</p>
-              )}
-            </div>
-            <button
-              type="submit"
-              disabled={phoneModalBusy}
-              className="w-full rounded-lg bg-[#0B1F3A] py-2.5 text-sm font-bold text-[#FDE047] hover:bg-[#132C4E] disabled:opacity-50"
-            >
-              {phoneModalBusy ? 'Saving…' : 'Save Phone Number & Continue'}
-            </button>
-          </form>
-        </div>
-      )}
     </div>
   );
 }
