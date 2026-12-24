@@ -9,13 +9,32 @@ import type {
 import { normalizePhoneNumber } from '../utils/jambReadiness';
 import { maskPhoneNumber } from '../utils/competitionLogic';
 
-const rawUrl = String(import.meta.env.VITE_SUPABASE_URL || '').trim();
-const rawAnonKey = String(import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
+function readEnvValue(
+  importMetaVal: unknown,
+  processEnvVal: unknown
+): string {
+  const picked =
+    typeof importMetaVal === 'string' && importMetaVal.trim()
+      ? importMetaVal
+      : typeof processEnvVal === 'string' && processEnvVal.trim()
+      ? processEnvVal
+      : '';
+  return picked.trim().replace(/^["']|["']$/g, '').trim();
+}
+
+const rawUrl = readEnvValue(
+  import.meta.env.VITE_SUPABASE_URL,
+  typeof process !== 'undefined' ? process.env?.VITE_SUPABASE_URL : undefined
+);
+const rawAnonKey = readEnvValue(
+  import.meta.env.VITE_SUPABASE_ANON_KEY,
+  typeof process !== 'undefined' ? process.env?.VITE_SUPABASE_ANON_KEY : undefined
+);
 
 export const isSupabaseConfigured = Boolean(
   rawUrl &&
     rawAnonKey &&
-    rawUrl.startsWith('http') &&
+    /^https?:\/\//i.test(rawUrl) &&
     !rawUrl.includes('MY_SUPABASE') &&
     !rawAnonKey.includes('MY_SUPABASE')
 );
