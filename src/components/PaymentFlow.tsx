@@ -114,10 +114,10 @@ export function PaymentFlow({
       .sort((a, b) => (b.reviewedAt || b.createdAt) - (a.reviewedAt || a.createdAt))[0] || null;
 
   useEffect(() => {
-    if (user?.email) setAccountEmail((prev) => prev || user.email);
-    if (user?.fullName) setSenderName((prev) => prev || user.fullName);
-    if (user?.whatsapp) setWhatsapp((prev) => prev || user.whatsapp);
-  }, [user?.email, user?.fullName, user?.whatsapp]);
+    setAccountEmail(user?.email || '');
+    setSenderName(user?.fullName || '');
+    setWhatsapp(user?.whatsapp || '');
+  }, [user?.uid, user?.email, user?.fullName, user?.whatsapp]);
 
   useEffect(() => {
     setBundleSubjectIds((prev) => {
@@ -225,25 +225,58 @@ export function PaymentFlow({
       setProofPreview('');
       return;
     }
-    if (!['image/jpeg', 'image/png', 'image/jpg'].includes(file.type)) {
-      setFeedback({ type: 'err', msg: 'Only JPG, JPEG, or PNG screenshots are accepted.' });
+    const lowerName = (file.name || '').toLowerCase();
+    const mimeOk = ['image/jpeg', 'image/png', 'image/jpg', 'image/webp'].includes(
+      (file.type || '').toLowerCase()
+    );
+    const extOk = /\.(jpe?g|png|webp)$/i.test(lowerName);
+    if (!mimeOk && !extOk) {
+      setFeedback({ type: 'err', msg: 'Only JPG, JPEG, PNG, or WebP screenshots are accepted.' });
       return;
     }
-    if (file.size > 5 * 1024 * 1024) {
-      setFeedback({ type: 'err', msg: 'Screenshot must be 5 MB or smaller.' });
+    if (file.size > 12 * 1024 * 1024) {
+      setFeedback({ type: 'err', msg: 'Screenshot must be 12 MB or smaller.' });
       return;
     }
     setProofFile(file);
     const reader = new FileReader();
-    reader.onload = () => setProofPreview(String(reader.result || ''));
+    reader.onload = () => {
+      const rawDataUrl = String(reader.result || '');
+      if (!rawDataUrl) return;
+      // Auto-compress large screenshots in the browser so uploads always succeed on mobile networks
+      if (rawDataUrl.length <= 900_000) {
+        setProofPreview(rawDataUrl);
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 1400;
+          const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+          const w = Math.max(1, Math.round(img.width * scale));
+          const h = Math.max(1, Math.round(img.height * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            setProofPreview(rawDataUrl);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, w, h);
+          const compressed = canvas.toDataURL('image/jpeg', 0.78);
+          setProofPreview(compressed.length < rawDataUrl.length ? compressed : rawDataUrl);
+        } catch {
+          setProofPreview(rawDataUrl);
+        }
+      };
+      img.onerror = () => setProofPreview(rawDataUrl);
+      img.src = rawDataUrl;
+    };
     reader.readAsDataURL(file);
   };
 
   const handleMakePayment = async () => {
-    if (!user) {
-      onRequireLogin();
-      return;
-    }
     if (bundleSubjectIds.length !== REQUIRED_BUNDLE_SUBJECTS) {
       setBundleLimitMsg(
         `Please select exactly ${REQUIRED_BUNDLE_SUBJECTS} subjects to unlock for ${formatNaira(
@@ -274,19 +307,11 @@ export function PaymentFlow({
   };
 
   const handleProceedToProof = () => {
-    if (!user) {
-      onRequireLogin();
-      return;
-    }
     onNavigateMode('submit-proof');
   };
 
   const handleUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user) {
-      onRequireLogin();
-      return;
-    }
     if (!senderName.trim()) {
       setFeedback({ type: 'err', msg: 'Please enter the exact bank account name used for the transfer.' });
       return;
@@ -323,7 +348,7 @@ export function PaymentFlow({
           bucket: 'payment-proofs',
           file: proofFile,
           fileName: uploadedFileName,
-          folder: user.uid,
+          folder: user?.uid || cleanedEmail.replace(/[^a-z0-9]/g, '_') || 'guest',
           contentType: proofFile.type || 'image/jpeg',
         });
         if (sbUpload.ok && sbUpload.url) {
@@ -356,11 +381,11 @@ export function PaymentFlow({
 
       // Final reliable fallback: keep compressed data URL attached to the student's payment record
       if (!uploadedProofUrl) {
-        if (proofPreview.length <= 1_800_000) {
+        if (proofPreview.length <= 2_200_000) {
           uploadedProofUrl = proofPreview;
         } else {
           throw new Error(
-            'Could not upload receipt screenshot. Please use a smaller JPG or PNG image (under 1.5 MB) and try again.'
+            'Could not upload receipt screenshot. Please try taking a smaller screenshot and uploading again.'
           );
         }
       }
@@ -378,7 +403,7 @@ export function PaymentFlow({
 
       if (isSupabaseConfigured) {
         void supabaseLogActivity({
-          actorName: user.fullName,
+          actorName: user?.fullName || senderName.trim(),
           actorEmail: cleanedEmail,
           action: 'payment_proof_submitted',
           targetId: target.id,
@@ -835,29 +860,6 @@ export function PaymentFlow({
             </div>
           </div>
 
-          {!user && (
-            <div className="mt-4 rounded-xl border border-sky-200 bg-sky-50 p-4 text-sm text-sky-950 flex items-center justify-between gap-3">
-              <span>Please sign in or create a student account before submitting payment proof.</span>
-              <button
-                type="button"
-                onClick={onRequireLogin}
-                className="shrink-0 rounded-lg bg-[#0B1F3A] px-3.5 py-2 text-xs font-bold text-white"
-              >
-                Sign In
-              </button>
-            </div>
-          )}
-
-          {user && (
-            <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-950 flex items-center gap-2.5">
-              <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-700" />
-              <span>
-                Signed in as <strong>{user.fullName}</strong> ({user.email}). Your receipt will be
-                attached directly to this account with no need to sign in again.
-              </span>
-            </div>
-          )}
-
           {feedback && (
             <div
               className={`mt-4 rounded-xl border p-3.5 text-sm font-medium ${
@@ -951,7 +953,7 @@ export function PaymentFlow({
 
             <button
               type="submit"
-              disabled={submitting || !user}
+              disabled={submitting}
               className="w-full rounded-lg bg-[#0B1F3A] py-3 text-sm font-bold text-[#FDE047] transition hover:bg-[#132E54] disabled:opacity-50"
             >
               {submitting ? 'Uploading Proof...' : 'Submit Payment Proof for Admin Review'}

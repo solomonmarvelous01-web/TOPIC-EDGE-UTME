@@ -773,8 +773,8 @@ values
     'official-topicedge-interaction',
     'TopicEdge Interaction',
     'all',
-    'AI Question Assistant and study lounge for registered TopicEdge students.',
-    'Official interaction and AI study assistant platform for all registered students.',
+    'Open community lounge for EVERY TopicEdge student from different schools! Meet fellow candidates, talk together, ask questions, and share voice notes, photos, and PDF books.',
+    'Official open interaction lounge for all registered students across different schools.',
     5000, 'owner', 'TopicEdge UTME', 'approved', true, 'open'
   )
 on conflict (id) do update set

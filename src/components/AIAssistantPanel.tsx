@@ -128,9 +128,7 @@ export function AIAssistantPanel({ user, onRequireLogin }: AIAssistantPanelProps
         question,
         answer: data.answer,
         sources: Array.isArray(data.sources) ? data.sources : [],
-        googleSearchUrl:
-          data.googleSearchUrl ||
-          `https://www.google.com/search?q=${encodeURIComponent(question)}`,
+        googleSearchUrl: data.googleSearchUrl,
         createdAt: Date.now(),
       };
 
@@ -323,7 +321,7 @@ export function AIAssistantPanel({ user, onRequireLogin }: AIAssistantPanelProps
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#FEF9C3] text-[#0B1F3A]">
               <Loader2 className="h-4 w-4 animate-spin" />
             </div>
-            <span>Checking competition records and generating your answer...</span>
+            <span>Answering...</span>
           </div>
         )}
         <div ref={scrollEndRef} />

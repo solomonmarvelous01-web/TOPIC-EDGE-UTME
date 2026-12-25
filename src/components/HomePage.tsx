@@ -234,7 +234,9 @@ export function HomePage({
             const Icon = SUBJECT_ICONS[subject.id];
             const stats = computeSubjectStats(subject.id, questions, subject.targetQuestions);
             const topicCount = topics.filter((t) => t.subjectId === subject.id).length;
-            const ent = entitlements.find((e) => e.subjectId === subject.id);
+            const ent =
+              entitlements.find((e) => e.subjectId === subject.id && isEntitlementActive(e, now)) ||
+              entitlements.find((e) => e.subjectId === subject.id);
             const unlocked = isEntitlementActive(ent, now);
             const pctVerified = Math.min(
               100,

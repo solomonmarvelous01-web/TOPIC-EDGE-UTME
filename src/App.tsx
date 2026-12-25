@@ -65,9 +65,7 @@ import {
   joinStudyGroup,
   leaveStudyGroup,
   makeStudentCode,
-  refreshCurrentAuthUser,
   registerWithEmailPassword,
-  resendVerificationEmail,
   saveCloudAttempt,
   saveCloudPayment,
   saveCloudQuestion,
@@ -104,6 +102,8 @@ import {
   supabaseDeleteQuestion,
   supabaseDeleteQuestionsBatch,
   supabaseFetchAllQuestions,
+  supabaseFetchEntitlements,
+  supabaseFetchPayments,
   supabaseLoginUser,
   supabaseRegisterUser,
   supabaseSaveStudentAttempt,
@@ -288,6 +288,10 @@ export default function App() {
   const [settings, setSettings] = useState<PlatformSettings>(initial.settings);
 
   const [user, setUser] = useState<UserProfile | null>(initial.localUser);
+  const userRef = useRef<UserProfile | null>(initial.localUser);
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
   const [cloudUsers, setCloudUsers] = useState<UserProfile[]>([]);
   const [sbAdminUsers, setSbAdminUsers] = useState<UserProfile[]>([]);
   const [referrals, setReferrals] = useState<ReferralRecord[]>([]);
@@ -303,8 +307,6 @@ export default function App() {
   const [adminPinToken, setAdminPinToken] = useState<string | null>(null);
   const [adminPinSource, setAdminPinSource] = useState<'env' | 'saved'>('saved');
   const [isCloudSignedIn, setIsCloudSignedIn] = useState(false);
-  const [needsEmailVerify, setNeedsEmailVerify] = useState(false);
-  const [verifyBusy, setVerifyBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSuccess, setAuthSuccess] = useState<string | null>(() =>
     initialInvite?.groupId && !initial.localUser
@@ -462,7 +464,6 @@ export default function App() {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         setIsCloudSignedIn(false);
-        setNeedsEmailVerify(false);
         setIsAdmin(false);
         setAdminPinToken(null);
         setCloudUsers([]);
@@ -474,8 +475,19 @@ export default function App() {
         }
         return;
       }
+      const activeUser = userRef.current;
+      if (
+        isSupabaseConfigured &&
+        activeUser &&
+        fbUser.email &&
+        activeUser.email.toLowerCase() !== fbUser.email.toLowerCase()
+      ) {
+        // Stale Firebase session in browser storage does not match the active Supabase account — clear it quietly
+        await signOutUser().catch(() => {});
+        setIsCloudSignedIn(false);
+        return;
+      }
       setIsCloudSignedIn(true);
-      setNeedsEmailVerify(!fbUser.emailVerified);
       await syncCloudSession(fbUser, true);
     });
 
@@ -605,7 +617,7 @@ export default function App() {
         }
         return Array.from(byId.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
       });
-    }, user.uid);
+    }, user.uid, user.email);
 
     const unsubSbEnts = subscribeSupabaseEntitlements((sbEnts) => {
       if (sbEnts.length === 0) {
@@ -625,11 +637,16 @@ export default function App() {
             .map((e) => e.subjectId)
         )
       );
-      if (prevSbUnlockedRef.current !== null && activeIds.length > prevSbUnlockedRef.current) {
-        showSyncToast(
-          `Unlocked live! ${activeIds.length} subject${activeIds.length === 1 ? '' : 's'} now open on your account.`
-        );
-        // Immediately pull all approved questions for newly unlocked subjects (no page refresh needed!)
+      if (
+        activeIds.length > 0 &&
+        (prevSbUnlockedRef.current === null || activeIds.length > prevSbUnlockedRef.current)
+      ) {
+        if (prevSbUnlockedRef.current !== null && activeIds.length > prevSbUnlockedRef.current) {
+          showSyncToast(
+            `Unlocked live! ${activeIds.length} subject${activeIds.length === 1 ? '' : 's'} now open on your account.`
+          );
+        }
+        // Immediately pull all approved questions for unlocked subjects (no page refresh needed!)
         void Promise.all([
           supabaseFetchAllQuestions(),
           isCloudSignedIn ? fetchCloudQuestionsForSync(activeIds, false) : Promise.resolve([] as Question[]),
@@ -653,7 +670,7 @@ export default function App() {
       unsubSbPay();
       unsubSbEnts();
     };
-  }, [user?.uid, isAdmin, showSyncToast]);
+  }, [user?.uid, user?.email, isAdmin, showSyncToast]);
 
   // Live pending member join requests for Admin Portal (Realtime + 2s polling)
   useEffect(() => {
@@ -838,19 +855,67 @@ export default function App() {
     };
   }, []);
 
+  const effectiveStudentEntitlements = useMemo(() => {
+    const now = Date.now();
+    const userEmail = (user?.email || '').trim().toLowerCase();
+    const relevant = entitlements.filter(
+      (e) => !user || e.studentId === user.uid || isAdmin
+    );
+    const activeBySubject = new Map<SubjectId, Entitlement>();
+    const others: Entitlement[] = [];
+    for (const e of relevant) {
+      if (isEntitlementActive(e, now)) {
+        const prev = activeBySubject.get(e.subjectId);
+        if (!prev || e.expiresAt > prev.expiresAt) {
+          activeBySubject.set(e.subjectId, e);
+        }
+      } else {
+        others.push(e);
+      }
+    }
+    // Guarantee every approved payment matching the student's UID or email unlocks its subjects right away
+    for (const p of payments) {
+      if (p.status !== 'approved') continue;
+      const matchesUser =
+        isAdmin ||
+        !user ||
+        p.studentId === user.uid ||
+        (Boolean(userEmail) && (p.studentEmail || '').trim().toLowerCase() === userEmail);
+      if (!matchesUser) continue;
+      const approvedAt = p.reviewedAt || p.submittedAt || p.createdAt || now;
+      for (const sid of getPaymentSubjectIds(p)) {
+        const subjectMeta = subjects.find((s) => s.id === sid);
+        const days = subjectMeta?.accessDays || BANK_DETAILS.defaultAccessDays;
+        const expiresAt = approvedAt + days * 24 * 60 * 60 * 1000;
+        if (expiresAt <= now) continue;
+        const existing = activeBySubject.get(sid);
+        if (!existing || expiresAt > existing.expiresAt) {
+          activeBySubject.set(sid, {
+            id: `${user?.uid || p.studentId}_${sid}`,
+            studentId: user?.uid || p.studentId,
+            subjectId: sid,
+            paymentId: p.id,
+            approvedBy: p.reviewedBy || 'admin',
+            approvedAt,
+            expiresAt,
+            active: true,
+          });
+        }
+      }
+    }
+    return [...Array.from(activeBySubject.values()), ...others];
+  }, [entitlements, payments, subjects, user, isAdmin]);
+
   const unlockedSubjectIds = useMemo(() => {
     const set = new Set<SubjectId>();
     const now = Date.now();
-    entitlements.forEach((e) => {
-      if (
-        (!user || e.studentId === user.uid || isAdmin) &&
-        isEntitlementActive(e, now)
-      ) {
+    effectiveStudentEntitlements.forEach((e) => {
+      if (isEntitlementActive(e, now)) {
         set.add(e.subjectId);
       }
     });
     return set;
-  }, [entitlements, user, isAdmin]);
+  }, [effectiveStudentEntitlements]);
 
   const [refreshingQuestions, setRefreshingQuestions] = useState(false);
   const lastQuestionsSyncRef = useRef<number>(0);
@@ -927,7 +992,12 @@ export default function App() {
   const studentPayments = useMemo(() => {
     if (isAdmin) return payments;
     if (!user) return [];
-    return payments.filter((p) => p.studentId === user.uid);
+    const userEmail = (user.email || '').trim().toLowerCase();
+    return payments.filter(
+      (p) =>
+        p.studentId === user.uid ||
+        (Boolean(userEmail) && (p.studentEmail || '').trim().toLowerCase() === userEmail)
+    );
   }, [payments, user, isAdmin]);
 
   const handleGoogleSignIn = async (forAdmin = false) => {
@@ -989,7 +1059,7 @@ export default function App() {
         setPendingRefCode('');
       }
       setAuthSuccess(
-        'Account created! Please check your Gmail inbox (and Spam folder) if you received a verification link, then log in with your email/phone and password.'
+        'Account created successfully! Please log in with your email/phone and password.'
       );
       setPage('login');
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1005,25 +1075,22 @@ export default function App() {
       });
       const code = makeStudentCode(cred.user.uid);
       const refCode = validRef && validRef !== code ? validRef : undefined;
-      if (cred.user.emailVerified) {
-        await updateCloudUserProfile(cred.user.uid, data.fullName, data.whatsapp, refCode).catch(() => {});
-        if (refCode) {
-          await saveCloudReferral({
-            referrerCode: refCode,
-            referredUid: cred.user.uid,
-            referredName: data.fullName,
-            referredEmail: data.email,
-            referredPhone: data.whatsapp,
-          }).catch(() => {});
-        }
+      await updateCloudUserProfile(cred.user.uid, data.fullName, data.whatsapp, refCode).catch(() => {});
+      if (refCode) {
+        await saveCloudReferral({
+          referrerCode: refCode,
+          referredUid: cred.user.uid,
+          referredName: data.fullName,
+          referredEmail: data.email,
+          referredPhone: data.whatsapp,
+        }).catch(() => {});
       }
       await signOutUser().catch(() => {});
       setUser(null);
       setIsAdmin(false);
       setIsCloudSignedIn(false);
-      setNeedsEmailVerify(false);
       setAuthSuccess(
-        'Account created! Please open your Gmail inbox (and Spam folder) and click the verification link before signing in.'
+        'Account created successfully! Please log in with your email and password.'
       );
       setPage('login');
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1047,9 +1114,9 @@ export default function App() {
         return;
       }
       const isOwner = sbRes.user.email.toLowerCase() === ADMIN_EMAIL.toLowerCase();
+      await signOutUser().catch(() => {});
       setUser(isOwner ? { ...sbRes.user, role: 'admin' } : { ...sbRes.user, role: 'student' });
       setIsAdmin(isOwner);
-      setNeedsEmailVerify(false);
       setIsCloudSignedIn(false);
       showSyncToast(`Welcome back, ${sbRes.user.fullName}!`);
       navigate('dashboard');
@@ -1064,27 +1131,7 @@ export default function App() {
     }
 
     try {
-      const cred = await signInWithEmailPassword(identifier, data.password);
-      const isOwner = (cred.user.email || '').toLowerCase() === ADMIN_EMAIL.toLowerCase();
-      const createdMs = cred.user.metadata?.creationTime
-        ? Date.parse(cred.user.metadata.creationTime)
-        : 0;
-      const VERIFY_ENFORCE_AFTER_MS = Date.parse('2026-12-24T05:55:00Z');
-      const isNewlyCreated = createdMs > 0 && createdMs >= VERIFY_ENFORCE_AFTER_MS;
-
-      if (!isOwner && isNewlyCreated && !cred.user.emailVerified) {
-        await signOutUser().catch(() => {});
-        setUser(null);
-        setIsAdmin(false);
-        setIsCloudSignedIn(false);
-        setNeedsEmailVerify(true);
-        setAuthError(
-          'Please verify your Gmail inbox (and Spam folder) by clicking the verification link before logging in.'
-        );
-        return;
-      }
-
-      setNeedsEmailVerify(isOwner ? false : !cred.user.emailVerified);
+      await signInWithEmailPassword(identifier, data.password);
       navigate('dashboard');
     } catch (err) {
       setAuthError(formatFirebaseAuthError(err));
@@ -1117,7 +1164,6 @@ export default function App() {
           setAuthError('Access Denied: Reserved for platform administrator only.');
           return;
         }
-        setNeedsEmailVerify(!cred.user.emailVerified);
         showSyncToast('Signed in as Platform Administrator.');
         navigate('admin');
       } catch (err) {
@@ -1148,10 +1194,10 @@ export default function App() {
       return;
     }
 
+    await signOutUser().catch(() => {});
     setUser({ ...sbRes.user, role: 'admin' });
     setIsAdmin(true);
     setIsCloudSignedIn(false);
-    setNeedsEmailVerify(false);
     setAdminPinToken(null);
     showSyncToast('Signed in as Platform Administrator.');
     navigate('admin');
@@ -1259,7 +1305,6 @@ export default function App() {
       setUser(ownerProfile);
       setIsAdmin(true);
       setIsCloudSignedIn(false);
-      setNeedsEmailVerify(false);
       setAdminPinToken(null);
       setAuthError(null);
       if (pendingAdmin || hasOAuthHash) {
@@ -1285,9 +1330,7 @@ export default function App() {
   }, [showSyncToast]);
 
   const handleSignOut = async () => {
-    if (isCloudSignedIn) {
-      await signOutUser().catch(() => {});
-    }
+    await signOutUser().catch(() => {});
     if (isSupabaseConfigured) {
       await supabaseSignOutOAuth();
     }
@@ -1298,7 +1341,6 @@ export default function App() {
     }
     setUser(null);
     setIsAdmin(false);
-    setNeedsEmailVerify(false);
     setAdminPinToken(null);
     setCloudUsers([]);
     setReferrals([]);
@@ -1707,83 +1749,13 @@ export default function App() {
         onSignOut={handleSignOut}
       />
 
-      {isCloudSignedIn && needsEmailVerify && user && (
-        <div className="border-b border-amber-300 bg-amber-50 px-4 py-2.5">
-          <div className="mx-auto flex max-w-7xl flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-950">
-            <span>
-              <strong>Verify your email ({user.email})</strong> — click the link we sent to your inbox (check spam too) so your progress and purchases sync across devices.
-            </span>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={verifyBusy}
-                onClick={async () => {
-                  setVerifyBusy(true);
-                  const res = await resendVerificationEmail();
-                  setVerifyBusy(false);
-                  showSyncToast(
-                    res.ok
-                      ? 'Verification email sent again! Check your inbox.'
-                      : res.error || 'Could not resend email right now.'
-                  );
-                }}
-                className="rounded-lg border border-amber-400 bg-white px-2.5 py-1 font-bold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
-              >
-                Resend Link
-              </button>
-              <button
-                type="button"
-                disabled={verifyBusy}
-                onClick={async () => {
-                  setVerifyBusy(true);
-                  try {
-                    const refreshed = await refreshCurrentAuthUser();
-                    if (refreshed?.emailVerified) {
-                      setNeedsEmailVerify(false);
-                      await syncCloudSession(refreshed, true);
-                      if (user.whatsapp && isValidPhoneNumber(user.whatsapp)) {
-                        await updateCloudUserProfile(
-                          refreshed.uid,
-                          user.fullName,
-                          user.whatsapp,
-                          user.referredByCode
-                        ).catch(() => {});
-                        if (user.referredByCode && user.referredByCode !== user.studentCode) {
-                          await saveCloudReferral({
-                            referrerCode: user.referredByCode,
-                            referredUid: refreshed.uid,
-                            referredName: user.fullName,
-                            referredEmail: user.email,
-                            referredPhone: user.whatsapp,
-                          }).catch(() => {});
-                        }
-                      }
-                      showSyncToast('Email verified! Cloud sync is now active.');
-                    } else {
-                      showSyncToast('Not verified yet — tap the link in your email inbox first.');
-                    }
-                  } finally {
-                    setVerifyBusy(false);
-                  }
-                }}
-                className="rounded-lg bg-[#0B1F3A] px-2.5 py-1 font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
-              >
-                {verifyBusy ? 'Checking…' : "I've Verified — Refresh"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       <main className="flex-1">
         {(page === 'home' || page === 'subjects') && (
           <HomePage
             subjects={subjects}
             topics={topics}
             questions={questions}
-            entitlements={entitlements.filter(
-              (e) => !user || e.studentId === user.uid || isAdmin
-            )}
+            entitlements={effectiveStudentEntitlements}
             onSelectSubject={(id) => {
               setSelectedSubjectId(id);
               navigate('subject-detail');
@@ -1809,9 +1781,7 @@ export default function App() {
           <SubjectLearningView
             subjects={subjects}
             topics={topics}
-            entitlements={entitlements.filter(
-              (e) => !user || e.studentId === user.uid || isAdmin
-            )}
+            entitlements={effectiveStudentEntitlements}
             isAdmin={isAdmin}
             initialSubjectId={learningSubjectId}
             onUnlockSubject={(sid) => {
@@ -1847,9 +1817,7 @@ export default function App() {
             topics={topics}
             passages={INITIAL_PASSAGES}
             questions={questions}
-            entitlements={entitlements.filter(
-              (e) => !user || e.studentId === user.uid || isAdmin
-            )}
+            entitlements={effectiveStudentEntitlements}
             isAdmin={isAdmin}
             initialSubjectId={selectedSubjectId}
             initialTopicId={practiceTopicId}
@@ -1880,9 +1848,7 @@ export default function App() {
             topics={topics}
             questions={questions}
             attempts={attempts}
-            entitlements={entitlements.filter(
-              (e) => !user || e.studentId === user.uid || isAdmin
-            )}
+            entitlements={effectiveStudentEntitlements}
             isAdmin={isAdmin}
             onBack={() => navigate('subjects')}
             onOpenLearning={(sid) => {
@@ -2046,19 +2012,43 @@ export default function App() {
             subjects={subjects}
             topics={topics}
             attempts={attempts}
-            entitlements={entitlements.filter(
-              (e) => !user || e.studentId === user.uid || isAdmin
-            )}
+            entitlements={effectiveStudentEntitlements}
             notifications={notifications.filter(
               (n) => !user || n.studentId === user.uid || isAdmin
             )}
             referrals={referrals}
             onRefreshAccess={async () => {
+              if (isSupabaseConfigured && user) {
+                const [sbPays, sbEnts] = await Promise.all([
+                  supabaseFetchPayments(user.uid, user.email),
+                  supabaseFetchEntitlements(user.uid),
+                ]);
+                if (sbPays.length > 0) {
+                  setPayments((prev) => {
+                    const byId = new Map<string, PaymentRecord>();
+                    for (const p of prev) byId.set(p.id, p);
+                    for (const p of sbPays) byId.set(p.id, p);
+                    return Array.from(byId.values()).sort(
+                      (a, b) => (b.createdAt || 0) - (a.createdAt || 0)
+                    );
+                  });
+                }
+                if (sbEnts.length > 0) {
+                  setEntitlements((prev) => {
+                    const byId = new Map<string, Entitlement>();
+                    for (const e of prev) byId.set(e.id, e);
+                    for (const e of sbEnts) byId.set(e.id, e);
+                    return Array.from(byId.values());
+                  });
+                }
+                await refreshCloudQuestions(true);
+                return;
+              }
               const fbUser = auth.currentUser;
               if (fbUser) {
                 await syncCloudSession(fbUser, true);
               } else {
-                showSyncToast('Sign in with mobile data on to check your latest unlocked subjects.');
+                await refreshCloudQuestions(true);
               }
             }}
             onNavigate={navigate}

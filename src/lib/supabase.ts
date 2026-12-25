@@ -1850,14 +1850,52 @@ export async function supabaseUpsertPayment(
   }
 }
 
-export async function supabaseFetchPayments(studentId?: string): Promise<PaymentRecord[]> {
+export async function supabaseFetchPayments(
+  studentId?: string,
+  studentEmail?: string
+): Promise<PaymentRecord[]> {
   if (!supabase) return [];
   try {
-    let q = supabase.from('payments').select('*').order('created_at', { ascending: false }).limit(200);
-    if (studentId) q = q.eq('student_id', studentId);
-    const { data, error } = await q;
-    if (error || !Array.isArray(data)) return [];
-    return (data as SupabasePaymentRow[]).map(mapPaymentRow);
+    if (!studentId && !studentEmail) {
+      const { data, error } = await supabase
+        .from('payments')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(200);
+      if (error || !Array.isArray(data)) return [];
+      return (data as SupabasePaymentRow[]).map(mapPaymentRow);
+    }
+    const merged = new Map<string, PaymentRecord>();
+    if (studentId) {
+      const { data } = await supabase
+        .from('payments')
+        .select('*')
+        .eq('student_id', studentId)
+        .order('created_at', { ascending: false })
+        .limit(200);
+      if (Array.isArray(data)) {
+        for (const r of data as SupabasePaymentRow[]) {
+          const mapped = mapPaymentRow(r);
+          merged.set(mapped.id, mapped);
+        }
+      }
+    }
+    const cleanEmail = (studentEmail || '').trim().toLowerCase();
+    if (cleanEmail) {
+      const { data } = await supabase
+        .from('payments')
+        .select('*')
+        .ilike('student_email', cleanEmail)
+        .order('created_at', { ascending: false })
+        .limit(200);
+      if (Array.isArray(data)) {
+        for (const r of data as SupabasePaymentRow[]) {
+          const mapped = mapPaymentRow(r);
+          merged.set(mapped.id, mapped);
+        }
+      }
+    }
+    return Array.from(merged.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
   } catch {
     return [];
   }
@@ -1865,14 +1903,15 @@ export async function supabaseFetchPayments(studentId?: string): Promise<Payment
 
 export function subscribeSupabasePayments(
   onUpdate: (payments: PaymentRecord[]) => void,
-  studentId?: string
+  studentId?: string,
+  studentEmail?: string
 ): () => void {
   if (!supabase) return () => {};
   const client = supabase;
   let cancelled = false;
   const pull = () => {
     if (cancelled || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
-    void supabaseFetchPayments(studentId).then((rows) => {
+    void supabaseFetchPayments(studentId, studentEmail).then((rows) => {
       if (!cancelled) onUpdate(rows);
     });
   };

@@ -67,7 +67,9 @@ export function SubjectDetailView({
     .sort((a, b) => a.order - b.order);
   const stats = computeSubjectStats(subject.id, questions, subject.targetQuestions);
   const masteryList = computeTopicMastery(subject.id, topics, attempts);
-  const ent = entitlements.find((e) => e.subjectId === subject.id);
+  const ent =
+    entitlements.find((e) => e.subjectId === subject.id && isEntitlementActive(e, now)) ||
+    entitlements.find((e) => e.subjectId === subject.id);
   const isUnlocked = isAdmin || isEntitlementActive(ent, now);
 
   const possibleQuestions = questions.filter(

@@ -705,7 +705,9 @@ export function StudentDashboard({
         </div>
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {subjects.map((subject) => {
-            const ent = entitlements.find((e) => e.subjectId === subject.id);
+            const ent =
+              entitlements.find((e) => e.subjectId === subject.id && isEntitlementActive(e, now)) ||
+              entitlements.find((e) => e.subjectId === subject.id);
             const active = isEntitlementActive(ent, now);
             const mastery = computeTopicMastery(subject.id, topics, attempts);
             const attemptedTopics = mastery.filter((m) => m.attemptsCount > 0);

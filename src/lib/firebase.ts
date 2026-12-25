@@ -189,7 +189,6 @@ export async function registerWithEmailPassword(params: {
   if (params.fullName.trim()) {
     await updateProfile(cred.user, { displayName: params.fullName.trim().slice(0, 80) }).catch(() => {});
   }
-  await sendEmailVerification(cred.user).catch(() => {});
   return cred;
 }
 

@@ -249,8 +249,9 @@ export function SubjectLearningView({
   const isSubjectUnlocked = useMemo(() => {
     if (!selectedSubjectId) return false;
     if (isAdmin) return true;
-    const ent = entitlements.find((e) => e.subjectId === selectedSubjectId);
-    return isEntitlementActive(ent, now);
+    return entitlements.some(
+      (e) => e.subjectId === selectedSubjectId && isEntitlementActive(e, now)
+    );
   }, [selectedSubjectId, isAdmin, entitlements, now]);
 
   const isTopicAccessible = Boolean(activeTopic && (isSubjectUnlocked || activeTopic.isFree));

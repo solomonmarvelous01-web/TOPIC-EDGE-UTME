@@ -84,7 +84,9 @@ export function QAStudyView({
 
   const now = Date.now();
   const currentSubject = subjects.find((s) => s.id === subjectId) || subjects[0];
-  const ent = entitlements.find((e) => e.subjectId === subjectId);
+  const ent =
+    entitlements.find((e) => e.subjectId === subjectId && isEntitlementActive(e, now)) ||
+    entitlements.find((e) => e.subjectId === subjectId);
   const isUnlocked = isAdmin || isEntitlementActive(ent, now);
 
   const subjectTopics = useMemo(

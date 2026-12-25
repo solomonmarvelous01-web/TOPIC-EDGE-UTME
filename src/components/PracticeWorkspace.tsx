@@ -74,7 +74,7 @@ export function PracticeWorkspace({
   const [subjectId, setSubjectId] = useState<SubjectId>(initialSubjectId);
   const [topicId, setTopicId] = useState<string>(initialTopicId || 'all');
   const [subtopicFilter, setSubtopicFilter] = useState<string>(initialSubtopic || 'all');
-  const [questionCount, setQuestionCount] = useState<number>(mode === 'cbt' ? 20 : 0); // 0 = All
+  const [questionCount, setQuestionCount] = useState<number>(0); // 0 = All Available
   const [shuffleOn, setShuffleOn] = useState(true);
   const [strictCbt, setStrictCbt] = useState(false);
   const [cbtMinutes, setCbtMinutes] = useState(15);
@@ -109,10 +109,8 @@ export function PracticeWorkspace({
     }
     return questions.filter((q) => {
       if (q.subjectId !== subjectId || q.status !== 'approved') return false;
-      if (mode === 'possible') {
-        if (q.sourceType !== 'ai_possible') return false;
-      } else {
-        if (q.sourceType === 'ai_possible') return false;
+      if (mode === 'possible' && q.sourceType !== 'ai_possible') {
+        return false;
       }
       if (!isUnlocked && !q.isFree) return false;
       if (topicId !== 'all' && q.topicId !== topicId) return false;

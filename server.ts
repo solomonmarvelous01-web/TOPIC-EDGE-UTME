@@ -1377,11 +1377,300 @@ async function startServer() {
   // =========================================================================
   const aiAssistantRateMap = new Map<string, { count: number; resetAt: number }>();
 
+  interface CachedAiAnalytics {
+    fetchedAt: number;
+    summaryJson: string;
+    hasScores: boolean;
+    latestRoundId: string;
+    latestCount: number;
+    passedCount: number;
+    passedPct: number;
+    averageCount: number;
+    averagePct: number;
+    failedCount: number;
+    failedPct: number;
+    passedMin: number;
+    avgMin: number;
+    highest: { name: string; scoreOver400: number; timeUsedSec: number } | null;
+    lowest: { name: string; scoreOver400: number } | null;
+    mostImproved: Array<{ name: string; delta: number; latest: number; rounds: number }>;
+    mostConsistent: Array<{ name: string; avgScore: number; rounds: number }>;
+  }
+
+  let aiAnalyticsCache: CachedAiAnalytics | null = null;
+  const AI_ANALYTICS_CACHE_TTL_MS = 30_000;
+
+  async function fetchCachedAiAnalytics(): Promise<CachedAiAnalytics> {
+    if (aiAnalyticsCache && Date.now() - aiAnalyticsCache.fetchedAt < AI_ANALYTICS_CACHE_TTL_MS) {
+      return aiAnalyticsCache;
+    }
+
+    const empty: CachedAiAnalytics = {
+      fetchedAt: Date.now(),
+      summaryJson:
+        'Live competition database has no submitted scores yet.',
+      hasScores: false,
+      latestRoundId: '',
+      latestCount: 0,
+      passedCount: 0,
+      passedPct: 0,
+      averageCount: 0,
+      averagePct: 0,
+      failedCount: 0,
+      failedPct: 0,
+      passedMin: 60,
+      avgMin: 40,
+      highest: null,
+      lowest: null,
+      mostImproved: [],
+      mostConsistent: [],
+    };
+
+    const { url: sbUrl, anonKey: sbKey } = readServerSupabaseEnv();
+    if (!sbUrl || !sbKey) {
+      aiAnalyticsCache = empty;
+      return empty;
+    }
+
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1400);
+      const headers = { apikey: sbKey, Authorization: `Bearer ${sbKey}` };
+      const [scoresRes, settingsRes, attemptsRes] = await Promise.all([
+        fetch(
+          `${sbUrl}/rest/v1/competition_scores?select=round_id,user_id,student_name,score_over_400,correct,wrong,unanswered,total,time_used_sec,submitted_at&order=submitted_at.desc&limit=400`,
+          { headers, signal: controller.signal }
+        ),
+        fetch(
+          `${sbUrl}/rest/v1/platform_settings?select=competition_passed_min_pct,competition_average_min_pct&id=eq.default&limit=1`,
+          { headers, signal: controller.signal }
+        ),
+        fetch(
+          `${sbUrl}/rest/v1/student_attempts?select=student_id,subject_id,percentage,total,correct,created_at&order=created_at.desc&limit=300`,
+          { headers, signal: controller.signal }
+        ),
+      ]).finally(() => clearTimeout(timeout));
+
+      const scores = scoresRes.ok
+        ? ((await scoresRes.json()) as Array<{
+            round_id: string;
+            user_id: string;
+            student_name: string;
+            score_over_400: number;
+            correct: number;
+            wrong: number;
+            unanswered: number;
+            total: number;
+            time_used_sec: number;
+            submitted_at: string;
+          }>)
+        : [];
+      const settingsRows = settingsRes.ok
+        ? ((await settingsRes.json()) as Array<{
+            competition_passed_min_pct?: number;
+            competition_average_min_pct?: number;
+          }>)
+        : [];
+      const attempts = attemptsRes.ok
+        ? ((await attemptsRes.json()) as Array<{
+            student_id: string;
+          }>)
+        : [];
+
+      const passedMin = Number(settingsRows[0]?.competition_passed_min_pct ?? 60);
+      const avgMin = Number(settingsRows[0]?.competition_average_min_pct ?? 40);
+
+      if (scores.length === 0) {
+        const result: CachedAiAnalytics = {
+          ...empty,
+          passedMin,
+          avgMin,
+          summaryJson: JSON.stringify({
+            thresholds: { passedMinPct: passedMin, averageMinPct: avgMin },
+            totalSubmissionsAllRounds: 0,
+            message: 'No students have submitted scores for the Saturday competition yet.',
+            recentCbtAttemptsCount: attempts.length,
+          }),
+        };
+        aiAnalyticsCache = result;
+        return result;
+      }
+
+      const byRound = new Map<string, typeof scores>();
+      for (const s of scores) {
+        const list = byRound.get(s.round_id) || [];
+        list.push(s);
+        byRound.set(s.round_id, list);
+      }
+      const latestRoundId = scores[0].round_id;
+      const latest = [...(byRound.get(latestRoundId) || [])].sort(
+        (a, b) => b.score_over_400 - a.score_over_400 || a.time_used_sec - b.time_used_sec
+      );
+      const passedList = latest.filter((r) => (r.score_over_400 / 400) * 100 >= passedMin);
+      const avgList = latest.filter((r) => {
+        const p = (r.score_over_400 / 400) * 100;
+        return p >= avgMin && p < passedMin;
+      });
+      const failedList = latest.filter((r) => (r.score_over_400 / 400) * 100 < avgMin);
+      const passedPct = Math.round((passedList.length / latest.length) * 1000) / 10;
+      const averagePct = Math.round((avgList.length / latest.length) * 1000) / 10;
+      const failedPct = Math.round((failedList.length / latest.length) * 1000) / 10;
+
+      const byStudent = new Map<
+        string,
+        { name: string; scores: Array<{ score: number; at: string }> }
+      >();
+      for (const s of scores) {
+        const rec = byStudent.get(s.user_id) || {
+          name: s.student_name || 'Student',
+          scores: [],
+        };
+        rec.scores.push({ score: Number(s.score_over_400 || 0), at: s.submitted_at });
+        byStudent.set(s.user_id, rec);
+      }
+      const mostImproved: Array<{ name: string; delta: number; latest: number; rounds: number }> = [];
+      const mostConsistent: Array<{ name: string; avgScore: number; rounds: number }> = [];
+      for (const rec of byStudent.values()) {
+        const sorted = [...rec.scores].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+        const avgScore = Math.round(sorted.reduce((acc, x) => acc + x.score, 0) / sorted.length);
+        mostConsistent.push({ name: rec.name, avgScore, rounds: sorted.length });
+        if (sorted.length >= 2) {
+          mostImproved.push({
+            name: rec.name,
+            delta: sorted[sorted.length - 1].score - sorted[0].score,
+            latest: sorted[sorted.length - 1].score,
+            rounds: sorted.length,
+          });
+        }
+      }
+      mostImproved.sort((a, b) => b.delta - a.delta);
+      mostConsistent.sort((a, b) => b.rounds - a.rounds || b.avgScore - a.avgScore);
+
+      const highest = latest[0]
+        ? {
+            name: latest[0].student_name,
+            scoreOver400: latest[0].score_over_400,
+            timeUsedSec: latest[0].time_used_sec,
+          }
+        : null;
+      const lowest = latest[latest.length - 1]
+        ? {
+            name: latest[latest.length - 1].student_name,
+            scoreOver400: latest[latest.length - 1].score_over_400,
+          }
+        : null;
+
+      const summaryJson = JSON.stringify({
+        thresholds: { passedMinPct: passedMin, averageMinPct: avgMin },
+        totalHistoricalRounds: byRound.size,
+        latestRoundId,
+        latestParticipantCount: latest.length,
+        passedCount: passedList.length,
+        passedPct,
+        averageCount: avgList.length,
+        averagePct,
+        failedCount: failedList.length,
+        failedPct,
+        highest,
+        lowest,
+        top10: latest.slice(0, 10).map((r) => ({
+          name: r.student_name,
+          scoreOver400: r.score_over_400,
+        })),
+        mostImprovedStudents: mostImproved.slice(0, 5),
+        mostConsistentStudents: mostConsistent.slice(0, 5),
+        recentCbtAttemptsCount: attempts.length,
+      });
+
+      aiAnalyticsCache = {
+        fetchedAt: Date.now(),
+        summaryJson,
+        hasScores: true,
+        latestRoundId,
+        latestCount: latest.length,
+        passedCount: passedList.length,
+        passedPct,
+        averageCount: avgList.length,
+        averagePct,
+        failedCount: failedList.length,
+        failedPct,
+        passedMin,
+        avgMin,
+        highest,
+        lowest,
+        mostImproved,
+        mostConsistent,
+      };
+      return aiAnalyticsCache;
+    } catch {
+      return aiAnalyticsCache || empty;
+    }
+  }
+
+  function tryInstantCompetitionAnswer(
+    question: string,
+    stats: CachedAiAnalytics
+  ): string | null {
+    const q = question.toLowerCase();
+    const isHighest =
+      /(who|which student).*(highest|winner|won|first|top|best).*(competition|contest|saturday|round|latest)/.test(q) ||
+      /highest score.*(competition|latest)/.test(q);
+    const isPassPct =
+      /(pass|passed|average|fail|failed).*(percent|percentage|rate|how many|overall|pie)/.test(q) ||
+      /overall pass/.test(q);
+    const isImproved =
+      /improved.*(most|competition|round)/.test(q) || /most improved/.test(q);
+    const isPrediction =
+      /(likely|predict|probability|who will win|perform well next)/.test(q);
+
+    if (!isHighest && !isPassPct && !isImproved && !isPrediction) return null;
+
+    if (!stats.hasScores) {
+      return 'There are no submitted Saturday competition scores in the database yet. Once students complete a competition round, I will report the verified rankings, pass percentages, and progress trends directly from those records.';
+    }
+
+    if (isHighest && stats.highest) {
+      const mins = Math.floor((stats.highest.timeUsedSec || 0) / 60);
+      const secs = (stats.highest.timeUsedSec || 0) % 60;
+      return `In the latest recorded competition round (${stats.latestRoundId}), the highest scorer was ${stats.highest.name} with ${stats.highest.scoreOver400}/400 (completed in ${mins}m ${secs}s) out of ${stats.latestCount} participant(s).`;
+    }
+
+    if (isPassPct) {
+      return `For the latest recorded competition round (${stats.latestRoundId}, ${stats.latestCount} participant(s)):\n• Passed (≥ ${stats.passedMin}%): ${stats.passedCount} student(s) (${stats.passedPct}%)\n• Average (${stats.avgMin}%–${(stats.passedMin - 0.1).toFixed(1)}%): ${stats.averageCount} student(s) (${stats.averagePct}%)\n• Failed (< ${stats.avgMin}%): ${stats.failedCount} student(s) (${stats.failedPct}%)`;
+    }
+
+    if (isImproved) {
+      if (stats.mostImproved.length === 0) {
+        return 'No student has completed two or more competition rounds yet, so improvement across rounds cannot be calculated from verified records yet.';
+      }
+      const top = stats.mostImproved[0];
+      const sign = top.delta >= 0 ? '+' : '';
+      return `Based on verified multi-round competition records, ${top.name} shows the largest score change (${sign}${top.delta} marks over ${top.rounds} rounds, latest score ${top.latest}/400).`;
+    }
+
+    if (isPrediction) {
+      const topList = stats.mostConsistent
+        .slice(0, 3)
+        .map((s) => `• ${s.name} (average ${s.avgScore}/400 across ${s.rounds} round(s))`)
+        .join('\n');
+      return `This is only an estimate based strictly on past verified competition scores and consistency (not chat activity). Students currently showing the strongest recorded performance include:\n${topList}`;
+    }
+
+    return null;
+  }
+
+  function questionNeedsWebSearch(question: string): boolean {
+    const q = question.toLowerCase();
+    return /\b(202[4-9]|203\d|latest|today|current|news|recent|update|date|when will|schedule|registration|cut-?off|cutoff|syllabus change|release|result|official announcement|who is the current|president|minister|google|search|website|link)\b/.test(
+      q
+    );
+  }
+
   app.post('/api/ai/assistant', async (req: Request, res: Response) => {
     const callerKey =
       (typeof req.ip === 'string' && req.ip) ||
       String(req.headers['x-forwarded-for'] || 'guest').split(',')[0].trim();
-    if (!checkRateLimit(aiAssistantRateMap, callerKey, 20)) {
+    if (!checkRateLimit(aiAssistantRateMap, callerKey, 30)) {
       res.status(429).json({
         error: 'Too many requests. Please wait a moment before asking another question.',
       });
@@ -1395,179 +1684,31 @@ async function startServer() {
     }
 
     const historyInput = Array.isArray(req.body?.history)
-      ? (req.body.history as Array<{ question?: string; answer?: string }>).slice(-4)
+      ? (req.body.history as Array<{ question?: string; answer?: string }>).slice(-3)
       : [];
 
     const googleSearchUrl = `https://www.google.com/search?q=${encodeURIComponent(question)}`;
+    const needsCompetitionData =
+      /\b(competition|contest|score|winner|won|highest|lowest|passed|pass|failed|average|rank|leaderboard|improved|predict|likely|saturday|round|topicedge)\b/i.test(
+        question
+      );
+    const useWebSearch = questionNeedsWebSearch(question);
 
-    // Fetch real anonymized competition & practice statistics from Supabase
-    const { url: sbUrl, anonKey: sbKey } = readServerSupabaseEnv();
-    let analyticsSummary = 'Live competition database is not configured or has no submitted records yet.';
-    if (sbUrl && sbKey) {
-      try {
-        const headers = { apikey: sbKey, Authorization: `Bearer ${sbKey}` };
-        const [scoresRes, settingsRes, attemptsRes] = await Promise.all([
-          fetch(
-            `${sbUrl}/rest/v1/competition_scores?select=round_id,user_id,student_name,score_over_400,correct,wrong,unanswered,total,time_used_sec,submitted_at&order=submitted_at.desc&limit=400`,
-            { headers }
-          ),
-          fetch(
-            `${sbUrl}/rest/v1/platform_settings?select=competition_passed_min_pct,competition_average_min_pct&id=eq.default&limit=1`,
-            { headers }
-          ),
-          fetch(
-            `${sbUrl}/rest/v1/student_attempts?select=student_id,subject_id,percentage,total,correct,created_at&order=created_at.desc&limit=300`,
-            { headers }
-          ),
-        ]);
+    // Fetch cached Supabase stats only when relevant (keeps general Q&A instantaneous!)
+    const stats = needsCompetitionData
+      ? await fetchCachedAiAnalytics()
+      : null;
 
-        const scores = scoresRes.ok
-          ? ((await scoresRes.json()) as Array<{
-              round_id: string;
-              user_id: string;
-              student_name: string;
-              score_over_400: number;
-              correct: number;
-              wrong: number;
-              unanswered: number;
-              total: number;
-              time_used_sec: number;
-              submitted_at: string;
-            }>)
-          : [];
-        const settingsRows = settingsRes.ok
-          ? ((await settingsRes.json()) as Array<{
-              competition_passed_min_pct?: number;
-              competition_average_min_pct?: number;
-            }>)
-          : [];
-        const attempts = attemptsRes.ok
-          ? ((await attemptsRes.json()) as Array<{
-              student_id: string;
-              subject_id: string;
-              percentage: number;
-              total: number;
-              correct: number;
-              created_at: string;
-            }>)
-          : [];
-
-        const passedMin = Number(settingsRows[0]?.competition_passed_min_pct ?? 60);
-        const avgMin = Number(settingsRows[0]?.competition_average_min_pct ?? 40);
-
-        if (scores.length > 0) {
-          // Group by round
-          const byRound = new Map<string, typeof scores>();
-          for (const s of scores) {
-            const list = byRound.get(s.round_id) || [];
-            list.push(s);
-            byRound.set(s.round_id, list);
-          }
-          const latestRoundId = scores[0].round_id;
-          const latest = [...(byRound.get(latestRoundId) || [])].sort(
-            (a, b) =>
-              b.score_over_400 - a.score_over_400 ||
-              a.time_used_sec - b.time_used_sec
-          );
-          const passedList = latest.filter((r) => (r.score_over_400 / 400) * 100 >= passedMin);
-          const avgList = latest.filter((r) => {
-            const p = (r.score_over_400 / 400) * 100;
-            return p >= avgMin && p < passedMin;
-          });
-          const failedList = latest.filter((r) => (r.score_over_400 / 400) * 100 < avgMin);
-          const passPct = ((passedList.length / latest.length) * 100).toFixed(1);
-          const avgPct = ((avgList.length / latest.length) * 100).toFixed(1);
-          const failPct = ((failedList.length / latest.length) * 100).toFixed(1);
-
-          // Multi-round consistency & improvement (public names only, no email/phone!)
-          const byStudent = new Map<
-            string,
-            { name: string; scores: Array<{ score: number; at: string }> }
-          >();
-          for (const s of scores) {
-            const rec = byStudent.get(s.user_id) || { name: s.student_name || 'Student', scores: [] };
-            rec.scores.push({ score: Number(s.score_over_400 || 0), at: s.submitted_at });
-            byStudent.set(s.user_id, rec);
-          }
-          const improvements: Array<{ name: string; delta: number; latest: number; rounds: number }> = [];
-          const consistent: Array<{ name: string; avgScore: number; rounds: number }> = [];
-          for (const rec of byStudent.values()) {
-            const sorted = [...rec.scores].sort(
-              (a, b) => Date.parse(a.at) - Date.parse(b.at)
-            );
-            const avgScore = Math.round(
-              sorted.reduce((acc, x) => acc + x.score, 0) / sorted.length
-            );
-            consistent.push({ name: rec.name, avgScore, rounds: sorted.length });
-            if (sorted.length >= 2) {
-              const delta = sorted[sorted.length - 1].score - sorted[0].score;
-              improvements.push({
-                name: rec.name,
-                delta,
-                latest: sorted[sorted.length - 1].score,
-                rounds: sorted.length,
-              });
-            }
-          }
-          improvements.sort((a, b) => b.delta - a.delta);
-          consistent.sort((a, b) => b.rounds - a.rounds || b.avgScore - a.avgScore);
-
-          analyticsSummary = JSON.stringify(
-            {
-              thresholds: { passedMinPct: passedMin, averageMinPct: avgMin },
-              totalHistoricalRounds: byRound.size,
-              totalSubmissionsAllRounds: scores.length,
-              latestRoundId,
-              latestParticipantCount: latest.length,
-              latestSummary: {
-                passedCount: passedList.length,
-                passedPct: Number(passPct),
-                averageCount: avgList.length,
-                averagePct: Number(avgPct),
-                failedCount: failedList.length,
-                failedPct: Number(failPct),
-                highest: latest[0]
-                  ? {
-                      name: latest[0].student_name,
-                      scoreOver400: latest[0].score_over_400,
-                      timeUsedSec: latest[0].time_used_sec,
-                    }
-                  : null,
-                lowest: latest[latest.length - 1]
-                  ? {
-                      name: latest[latest.length - 1].student_name,
-                      scoreOver400: latest[latest.length - 1].score_over_400,
-                    }
-                  : null,
-                top10: latest.slice(0, 10).map((r) => ({
-                  name: r.student_name,
-                  scoreOver400: r.score_over_400,
-                  percentage: Math.round((r.score_over_400 / 400) * 1000) / 10,
-                })),
-                averageCategoryNames: avgList.slice(0, 20).map((r) => ({
-                  name: r.student_name,
-                  scoreOver400: r.score_over_400,
-                })),
-                allParticipantNamesLatest: latest.slice(0, 40).map((r) => r.student_name),
-              },
-              mostImprovedStudents: improvements.slice(0, 5),
-              mostConsistentStudents: consistent.slice(0, 8),
-              recentCbtAttemptsCount: attempts.length,
-            },
-            null,
-            0
-          );
-        } else {
-          analyticsSummary = JSON.stringify({
-            thresholds: { passedMinPct: passedMin, averageMinPct: avgMin },
-            totalSubmissionsAllRounds: 0,
-            message: 'No students have submitted scores for the Saturday competition yet.',
-            recentCbtAttemptsCount: attempts.length,
-          });
-        }
-      } catch (err) {
-        console.warn('AI assistant analytics fetch error:', err);
-        analyticsSummary = 'Unable to read live competition analytics from Supabase right now.';
+    // Instant <50ms deterministic answer for direct competition queries
+    if (stats) {
+      const instant = tryInstantCompetitionAnswer(question, stats);
+      if (instant) {
+        res.json({
+          answer: instant,
+          sources: [],
+          googleSearchUrl: undefined,
+        });
+        return;
       }
     }
 
@@ -1583,31 +1724,32 @@ async function startServer() {
     try {
       const priorContext = historyInput
         .filter((h) => h.question && h.answer)
-        .map((h) => `Student: ${String(h.question).slice(0, 300)}\nAssistant: ${String(h.answer).slice(0, 500)}`)
-        .join('\n\n');
+        .map((h) => `Q: ${String(h.question).slice(0, 220)}\nA: ${String(h.answer).slice(0, 320)}`)
+        .join('\n');
 
       const systemInstruction = [
-        'You are the official TopicEdge UTME AI Question Assistant.',
-        'Always write in clear, proper, professional standard English. Never use Nigerian Pidgin English or informal slang.',
-        'You have TWO responsibilities:',
-        '1. Platform & Competition Questions: Use ONLY the REAL VERIFIED SUPABASE COMPETITION DATA JSON provided below. NEVER invent student names, scores, rankings, or statistics. Never expose passwords, emails, or phone numbers. If the data has no submissions yet, say so honestly. For predictions of future winners, explicitly state they are estimates based on past competition performance, consistency, and learning activity (never chat frequency).',
-        '2. General Educational & Current JAMB Questions: Use your knowledge and Google Search grounding for current events (such as JAMB exam dates, top scorers in 2024/2026, registration requirements). NEVER fabricate dates, official announcements, or exam scores. If you cannot verify a fact confidently, clearly state that you cannot confirm it and direct the student to the Google Search link.',
-        'Keep answers well-structured, concise, encouraging, and academically accurate.',
+        'You are the TopicEdge UTME AI Question Assistant.',
+        'Respond in clear, direct, formal standard English. Keep answers concise (usually 2 to 5 short sentences or clean bullet points) so students get quick, accurate clarity.',
+        'Never invent student names, competition scores, exam dates, or official announcements. Never expose passwords, emails, or phone numbers.',
+        'If verified competition data is included, rely strictly on it. Frame predictions as estimates based strictly on academic performance and consistency.',
       ].join('\n');
 
       const prompt = [
-        `REAL VERIFIED SUPABASE COMPETITION DATA:\n${analyticsSummary}`,
-        priorContext ? `RECENT CONVERSATION:\n${priorContext}` : '',
-        `STUDENT QUESTION:\n${question}`,
+        stats ? `VERIFIED COMPETITION DATA:\n${stats.summaryJson}` : '',
+        priorContext ? `PREVIOUS CONTEXT:\n${priorContext}` : '',
+        `QUESTION: ${question}`,
       ]
         .filter(Boolean)
         .join('\n\n');
 
+      // Fast path: gemini-3.5-flash-lite without web search for <2s academic answers;
+      // Search path: gemini-helium with google_search only when live/current web info is requested.
       const interaction = await aiClient.interactions.create({
-        model: 'gemini-helium',
+        model: useWebSearch ? 'gemini-helium' : 'gemini-3.5-flash-lite',
         system_instruction: systemInstruction,
         input: prompt,
-        tools: [{ type: 'google_search' }],
+        ...(useWebSearch ? { tools: [{ type: 'google_search' }] } : {}),
+        generation_config: { thinking_level: 'low' },
         store: false,
       });
 
@@ -1637,8 +1779,8 @@ async function startServer() {
 
       res.json({
         answer,
-        sources: sources.slice(0, 6),
-        googleSearchUrl,
+        sources: sources.slice(0, 5),
+        googleSearchUrl: useWebSearch ? googleSearchUrl : undefined,
       });
     } catch (err) {
       console.error('AI assistant error:', err);
