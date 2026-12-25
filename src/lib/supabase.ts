@@ -66,9 +66,31 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
         persistSession: true,
         autoRefreshToken: true,
         detectSessionInUrl: true,
+        storageKey: 'topicedge-supabase-auth',
       },
     })
   : null;
+
+/**
+ * Retrieves a valid, refreshed Supabase Auth access token when a session exists.
+ * Never prompts the user to sign in again unnecessarily.
+ */
+export async function supabaseGetValidAccessToken(): Promise<string | null> {
+  if (!supabase) return null;
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const session = sessionData?.session;
+    if (!session) return null;
+    const expiresAtMs = (session.expires_at ?? 0) * 1000;
+    if (expiresAtMs > 0 && expiresAtMs - Date.now() < 60_000) {
+      const { data: refreshed } = await supabase.auth.refreshSession();
+      return refreshed?.session?.access_token ?? session.access_token;
+    }
+    return session.access_token;
+  } catch {
+    return null;
+  }
+}
 
 export async function supabaseSignInWithGoogleAdmin(): Promise<{
   ok: boolean;
@@ -300,19 +322,56 @@ export async function supabaseRegisterUser(params: {
       }
     }
 
+    // Register with Supabase Auth (never stores plain-text passwords)
+    let authUserId: string | undefined;
+    try {
+      const { data: authData, error: authErr } = await supabase.auth.signUp({
+        email,
+        password: params.password,
+        options: {
+          data: {
+            full_name: fullName,
+            whatsapp,
+            student_code: makeSupabaseStudentCode(),
+            referred_by_code: params.referredByCode || null,
+          },
+        },
+      });
+      if (authErr) {
+        const lowerMsg = String(authErr.message || '').toLowerCase();
+        if (lowerMsg.includes('already registered') || lowerMsg.includes('already exists')) {
+          return {
+            ok: false,
+            error: 'An account with this email address already exists. Please log in.',
+          };
+        }
+      } else if (authData?.user?.id) {
+        authUserId = authData.user.id;
+      }
+      // Sign out immediately after registration so user is redirected cleanly to Log In
+      await supabase.auth.signOut().catch(() => {});
+    } catch {
+      // Continue syncing profile row using PBKDF2 hash when Supabase Auth email rate-limit or disabled
+    }
+
     const passwordHash = await hashPasswordPbkdf2(params.password);
     const studentCode = makeSupabaseStudentCode();
+    const insertPayload: Record<string, unknown> = {
+      student_code: studentCode,
+      full_name: fullName,
+      email,
+      whatsapp,
+      password_hash: passwordHash,
+      role: 'student',
+      referred_by_code: params.referredByCode || null,
+    };
+    if (authUserId) {
+      insertPayload.id = authUserId;
+    }
+
     const { data, error } = await supabase
       .from('users')
-      .insert({
-        student_code: studentCode,
-        full_name: fullName,
-        email,
-        whatsapp,
-        password_hash: passwordHash,
-        role: 'student',
-        referred_by_code: params.referredByCode || null,
-      })
+      .insert(insertPayload)
       .select(
         'id, student_code, full_name, email, whatsapp, password_hash, photo_url, role, referred_by_code, created_at'
       )
@@ -327,6 +386,30 @@ export async function supabaseRegisterUser(params: {
     }
 
     const profile = mapRowToUserProfile(data as SupabaseUserRow);
+    // Best-effort sync to public.profiles table (created by complete migration)
+    void supabase
+      .from('profiles')
+      .upsert(
+        {
+          id: profile.uid,
+          student_code: profile.studentCode,
+          full_name: profile.fullName,
+          email: profile.email,
+          whatsapp: profile.whatsapp,
+          role: profile.role,
+          referred_by_code: params.referredByCode || null,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      )
+      .then(() => {});
+    void supabaseLogActivity({
+      actorName: profile.fullName,
+      actorEmail: profile.email,
+      action: 'student_registered',
+      targetId: profile.uid,
+      note: `${profile.fullName} registered (${profile.email})`,
+    });
     void supabaseAutoJoinOfficialGroups(profile, false);
     return { ok: true, user: profile };
   } catch (err) {
@@ -385,12 +468,38 @@ export async function supabaseLoginUser(params: {
       return { ok: false, error: 'No account found for that email or phone number.' };
     }
 
-    const valid = await verifyPasswordPbkdf2(password, row.password_hash);
-    if (!valid) {
-      return { ok: false, error: 'Incorrect password. Please check and try again.' };
+    // Try establishing a persistent Supabase Auth session first for email logins
+    let authSignedIn = false;
+    if (rawId.includes('@')) {
+      try {
+        const { data: authRes, error: authErr } = await supabase.auth.signInWithPassword({
+          email: rawId.toLowerCase(),
+          password,
+        });
+        if (!authErr && authRes?.session) {
+          authSignedIn = true;
+        }
+      } catch {
+        // Fallback to legacy PBKDF2 row check below
+      }
     }
 
-    return { ok: true, user: mapRowToUserProfile(row) };
+    if (!authSignedIn) {
+      const valid = await verifyPasswordPbkdf2(password, row.password_hash);
+      if (!valid) {
+        return { ok: false, error: 'Incorrect password. Please check and try again.' };
+      }
+    }
+
+    const profile = mapRowToUserProfile(row);
+    void supabaseLogActivity({
+      actorName: profile.fullName,
+      actorEmail: profile.email,
+      action: 'student_login',
+      targetId: profile.uid,
+      note: `${profile.fullName} signed in`,
+    });
+    return { ok: true, user: profile };
   } catch (err) {
     return {
       ok: false,
@@ -1099,7 +1208,9 @@ export async function supabaseSendGroupMessage(params: {
     id,
     group_id: params.groupId,
     sender_uid: params.sender.uid,
-    sender_name: params.senderIsOfficial ? 'TopicEdge UTME' : params.sender.fullName || 'Student',
+    sender_name:
+      params.sender.fullName?.trim() ||
+      (params.senderIsOfficial ? 'TopicEdge Official' : 'Student'),
     sender_photo_url: params.sender.photoUrl || null,
     sender_is_host: Boolean(params.senderIsHost),
     sender_is_official: Boolean(params.senderIsOfficial),
@@ -1566,6 +1677,87 @@ export async function supabaseFetchUsersDirectory(): Promise<SupabaseDirectoryUs
   }
 }
 
+/**
+ * Fetches registered users from Supabase (never selects password_hash) for Admin KPI counts
+ * (Total Registered, Total Paid, Left to Pay).
+ */
+export async function supabaseFetchAllUsersForAdmin(): Promise<UserProfile[]> {
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase
+      .from('users')
+      .select('id, student_code, full_name, email, whatsapp, photo_url, role, referred_by_code, created_at')
+      .order('created_at', { ascending: false })
+      .limit(1000);
+    if (error || !Array.isArray(data)) return [];
+    return (
+      data as Array<{
+        id: string;
+        student_code?: string | null;
+        full_name?: string | null;
+        email?: string | null;
+        whatsapp?: string | null;
+        photo_url?: string | null;
+        role?: string | null;
+        referred_by_code?: string | null;
+        created_at?: string | null;
+      }>
+    ).map((r) => ({
+      uid: r.id,
+      studentCode: r.student_code || 'TE-USER',
+      fullName: r.full_name || 'Student',
+      email: r.email || '',
+      whatsapp: r.whatsapp || '',
+      photoUrl: r.photo_url || undefined,
+      role: r.role === 'admin' ? 'admin' : 'student',
+      referredByCode: r.referred_by_code || undefined,
+      createdAt: r.created_at ? Date.parse(r.created_at) || Date.now() : Date.now(),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Deletes a student's own account and related rows from Supabase.
+ * Strictly blocks deleting the platform administrator account.
+ */
+export async function supabaseDeleteAccount(
+  uid: string,
+  email: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  const cleanEmail = (email || '').trim().toLowerCase();
+  if (cleanEmail === 'solomonmarvelous01@gmail.com') {
+    return { ok: false, error: 'The administrator account cannot be deleted.' };
+  }
+  try {
+    const { error: rpcErr } = await supabase.rpc('delete_my_account', {
+      p_uid: uid,
+      p_email: cleanEmail,
+    });
+    if (!rpcErr) return { ok: true };
+
+    // Fallback when RPC hasn't been created in SQL Editor yet
+    await supabase.from('group_members').delete().eq('uid', uid);
+    await supabase.from('entitlements').delete().eq('student_id', uid);
+    await supabase.from('payments').delete().eq('student_id', uid);
+    await supabase.from('competition_scores').delete().eq('user_id', uid);
+    const { error: delErr } = await supabase
+      .from('users')
+      .delete()
+      .eq('id', uid)
+      .neq('email', 'solomonmarvelous01@gmail.com');
+    if (delErr) return { ok: false, error: delErr.message };
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not delete account right now.',
+    };
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Payments & Entitlements Cloud Sync (Instant 4-subject unlock on approval)
 // ---------------------------------------------------------------------------
@@ -1794,5 +1986,360 @@ export function subscribeSupabaseEntitlements(
     void client.removeChannel(channel);
   };
 }
+
+// =========================================================================
+// Real-Time Admin Monitoring, Storage Uploads, AI History & Competition Stats
+// =========================================================================
+
+export function subscribeSupabaseUsersRealtime(
+  onUpdate: (users: UserProfile[]) => void
+): () => void {
+  if (!supabase) return () => {};
+  const client = supabase;
+  let cancelled = false;
+  const pull = () => {
+    if (cancelled || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+    void supabaseFetchAllUsersForAdmin().then((list) => {
+      if (!cancelled) onUpdate(list);
+    });
+  };
+  pull();
+  const channel = client
+    .channel('topicedge-admin-users-realtime')
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'users' },
+      () => pull()
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'profiles' },
+      () => pull()
+    )
+    .subscribe();
+  const pollId = window.setInterval(() => {
+    if (document.visibilityState === 'visible') pull();
+  }, 5_000);
+  return () => {
+    cancelled = true;
+    window.clearInterval(pollId);
+    void client.removeChannel(channel);
+  };
+}
+
+export async function supabaseUploadStorageFile(params: {
+  bucket: 'question-uploads' | 'question-images' | 'payment-proofs' | 'group-media';
+  file: Blob;
+  fileName: string;
+  folder?: string;
+  contentType?: string;
+}): Promise<{ ok: boolean; url?: string; path?: string; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  try {
+    const safeName = params.fileName
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 80);
+    const folderClean = (params.folder || 'general').replace(/[^a-zA-Z0-9/_-]/g, '_');
+    const storagePath = `${folderClean}/${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${safeName}`;
+    const { error } = await supabase.storage
+      .from(params.bucket)
+      .upload(storagePath, params.file, {
+        contentType: params.contentType || 'application/octet-stream',
+        upsert: false,
+      });
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+    const { data } = supabase.storage.from(params.bucket).getPublicUrl(storagePath);
+    return { ok: true, url: data.publicUrl, path: storagePath };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'File upload failed.',
+    };
+  }
+}
+
+export interface SupabaseActivityLog {
+  id: string;
+  actorName: string;
+  actorEmail: string;
+  action: string;
+  targetId: string;
+  note: string;
+  severity: 'info' | 'warning' | 'error';
+  createdAt: number;
+}
+
+export async function supabaseLogActivity(params: {
+  actorName?: string;
+  actorEmail?: string;
+  action: string;
+  targetId?: string;
+  note: string;
+  severity?: 'info' | 'warning' | 'error';
+}): Promise<void> {
+  if (!supabase) return;
+  try {
+    await supabase.from('activity_logs').insert({
+      actor_name: (params.actorName || '').slice(0, 120),
+      actor_email: (params.actorEmail || '').slice(0, 180),
+      action: params.action.slice(0, 80),
+      target_id: (params.targetId || '').slice(0, 120),
+      note: params.note.slice(0, 600),
+      severity: params.severity || 'info',
+    });
+  } catch {
+    // Graceful no-op if activity_logs migration has not been run yet
+  }
+}
+
+export async function supabaseFetchActivityLogs(limit = 100): Promise<SupabaseActivityLog[]> {
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase
+      .from('activity_logs')
+      .select('id, actor_name, actor_email, action, target_id, note, severity, created_at')
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (error || !Array.isArray(data)) return [];
+    return data.map((r: Record<string, unknown>) => ({
+      id: String(r.id || ''),
+      actorName: String(r.actor_name || ''),
+      actorEmail: String(r.actor_email || ''),
+      action: String(r.action || ''),
+      targetId: String(r.target_id || ''),
+      note: String(r.note || ''),
+      severity: (r.severity === 'error' || r.severity === 'warning' ? r.severity : 'info') as
+        | 'info'
+        | 'warning'
+        | 'error',
+      createdAt: r.created_at ? Date.parse(String(r.created_at)) || Date.now() : Date.now(),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export interface SupabaseAttemptSummary {
+  id: string;
+  studentId: string;
+  subjectId: SubjectId;
+  topicId: string;
+  mode: string;
+  total: number;
+  correct: number;
+  percentage: number;
+  timeUsedSec: number;
+  createdAt: number;
+}
+
+export async function supabaseSaveStudentAttempt(params: {
+  id: string;
+  studentId: string;
+  subjectId: SubjectId;
+  topicId: string;
+  mode: string;
+  total: number;
+  correct: number;
+  incorrect: number;
+  unanswered: number;
+  percentage: number;
+  timeUsedSec: number;
+  answers?: Record<string, string>;
+}): Promise<void> {
+  if (!supabase) return;
+  try {
+    await supabase.from('student_attempts').upsert(
+      {
+        id: params.id,
+        student_id: params.studentId,
+        subject_id: params.subjectId,
+        topic_id: params.topicId,
+        mode: params.mode,
+        total: params.total,
+        correct: params.correct,
+        incorrect: params.incorrect,
+        unanswered: params.unanswered,
+        percentage: params.percentage,
+        time_used_sec: params.timeUsedSec,
+        answers_json: params.answers || {},
+      },
+      { onConflict: 'id' }
+    );
+  } catch {
+    // Graceful no-op before migration
+  }
+}
+
+export async function supabaseFetchAllAttemptsForAdmin(
+  limit = 500
+): Promise<SupabaseAttemptSummary[]> {
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase
+      .from('student_attempts')
+      .select('id, student_id, subject_id, topic_id, mode, total, correct, percentage, time_used_sec, created_at')
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (error || !Array.isArray(data)) return [];
+    return data.map((r: Record<string, unknown>) => ({
+      id: String(r.id || ''),
+      studentId: String(r.student_id || ''),
+      subjectId: String(r.subject_id || 'biology') as SubjectId,
+      topicId: String(r.topic_id || ''),
+      mode: String(r.mode || 'topic'),
+      total: Number(r.total || 0),
+      correct: Number(r.correct || 0),
+      percentage: Number(r.percentage || 0),
+      timeUsedSec: Number(r.time_used_sec || 0),
+      createdAt: r.created_at ? Date.parse(String(r.created_at)) || Date.now() : Date.now(),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function supabaseFetchAllCompetitionScores(limit = 500): Promise<
+  Array<SupabaseCompetitionEntry & { roundId: string }>
+> {
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase
+      .from('competition_scores')
+      .select(
+        'round_id, user_id, student_name, student_photo_url, phone_masked, selected_subjects, score_over_400, correct, wrong, unanswered, total, time_used_sec, subject_scores, submitted_at'
+      )
+      .order('submitted_at', { ascending: false })
+      .limit(limit);
+    if (error || !Array.isArray(data)) return [];
+    return data.map((r: Record<string, unknown>) => ({
+      roundId: String(r.round_id || ''),
+      uid: String(r.user_id || ''),
+      studentName: String(r.student_name || 'Student'),
+      studentPhotoUrl: r.student_photo_url ? String(r.student_photo_url) : undefined,
+      phoneMasked: String(r.phone_masked || 'Hidden'),
+      selectedSubjects: Array.isArray(r.selected_subjects)
+        ? (r.selected_subjects as SubjectId[])
+        : [],
+      scoreOver400: Number(r.score_over_400 || 0),
+      correct: Number(r.correct || 0),
+      wrong: Number(r.wrong || 0),
+      unanswered: Number(r.unanswered || 0),
+      total: Number(r.total || 100),
+      timeUsedSec: Number(r.time_used_sec || 0),
+      subjectScores: (r.subject_scores || {}) as Partial<
+        Record<SubjectId, { correct: number; total: number }>
+      >,
+      submittedAt: r.submitted_at ? Date.parse(String(r.submitted_at)) || Date.now() : Date.now(),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export interface CompetitionThresholdsRow {
+  passedMinPct: number;
+  averageMinPct: number;
+}
+
+export async function supabaseFetchCompetitionThresholds(): Promise<CompetitionThresholdsRow> {
+  const fallback: CompetitionThresholdsRow = { passedMinPct: 60, averageMinPct: 40 };
+  if (!supabase) return fallback;
+  try {
+    const { data, error } = await supabase
+      .from('platform_settings')
+      .select('competition_passed_min_pct, competition_average_min_pct')
+      .eq('id', 'default')
+      .maybeSingle();
+    if (error || !data) return fallback;
+    return {
+      passedMinPct: Math.max(10, Math.min(100, Number(data.competition_passed_min_pct ?? 60))),
+      averageMinPct: Math.max(0, Math.min(99, Number(data.competition_average_min_pct ?? 40))),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export async function supabaseSaveCompetitionThresholds(
+  thresholds: CompetitionThresholdsRow
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  try {
+    const { error } = await supabase.from('platform_settings').upsert(
+      {
+        id: 'default',
+        competition_passed_min_pct: thresholds.passedMinPct,
+        competition_average_min_pct: thresholds.averageMinPct,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'id' }
+    );
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not save competition thresholds.',
+    };
+  }
+}
+
+export interface AiHistoryMessage {
+  id: string;
+  userId: string;
+  question: string;
+  answer: string;
+  sources: Array<{ url: string; title?: string }>;
+  googleSearchUrl?: string;
+  createdAt: number;
+}
+
+export async function supabaseFetchAiHistory(userId: string): Promise<AiHistoryMessage[]> {
+  if (!supabase || !userId) return [];
+  try {
+    const { data, error } = await supabase
+      .from('ai_question_history')
+      .select('id, user_id, question, answer, sources_json, google_search_url, created_at')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: true })
+      .limit(100);
+    if (error || !Array.isArray(data)) return [];
+    return data.map((r: Record<string, unknown>) => ({
+      id: String(r.id || ''),
+      userId: String(r.user_id || ''),
+      question: String(r.question || ''),
+      answer: String(r.answer || ''),
+      sources: Array.isArray(r.sources_json)
+        ? (r.sources_json as Array<{ url: string; title?: string }>)
+        : [],
+      googleSearchUrl: r.google_search_url ? String(r.google_search_url) : undefined,
+      createdAt: r.created_at ? Date.parse(String(r.created_at)) || Date.now() : Date.now(),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function supabaseSaveAiHistory(msg: AiHistoryMessage): Promise<void> {
+  if (!supabase || !msg.userId) return;
+  try {
+    await supabase.from('ai_question_history').upsert(
+      {
+        id: msg.id,
+        user_id: msg.userId,
+        question: msg.question.slice(0, 2000),
+        answer: msg.answer.slice(0, 8000),
+        sources_json: msg.sources || [],
+        google_search_url: msg.googleSearchUrl || null,
+      },
+      { onConflict: 'id' }
+    );
+  } catch {
+    // Graceful no-op before migration
+  }
+}
+
 
 

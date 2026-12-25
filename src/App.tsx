@@ -4,7 +4,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged } from 'firebase/auth';
+import { deleteUser, onAuthStateChanged } from 'firebase/auth';
 import {
   AppNotification,
   AppPage,
@@ -96,14 +96,17 @@ import {
   subscribeSupabaseLiveSessions,
   subscribeSupabasePayments,
   subscribeSupabaseQuestions,
+  subscribeSupabaseUsersRealtime,
   supabase,
   supabaseAddGroupMember,
   supabaseAutoJoinOfficialGroups,
+  supabaseDeleteAccount,
   supabaseDeleteQuestion,
   supabaseDeleteQuestionsBatch,
   supabaseFetchAllQuestions,
   supabaseLoginUser,
   supabaseRegisterUser,
+  supabaseSaveStudentAttempt,
   supabaseSignInWithGoogleAdmin,
   supabaseSignOutOAuth,
   supabaseUpdateGroupMemberStatus,
@@ -286,9 +289,14 @@ export default function App() {
 
   const [user, setUser] = useState<UserProfile | null>(initial.localUser);
   const [cloudUsers, setCloudUsers] = useState<UserProfile[]>([]);
+  const [sbAdminUsers, setSbAdminUsers] = useState<UserProfile[]>([]);
   const [referrals, setReferrals] = useState<ReferralRecord[]>([]);
   const [studyGroups, setStudyGroups] = useState<StudyGroup[]>([]);
   const [pendingJoinRequests, setPendingJoinRequests] = useState<PendingJoinRequest[]>([]);
+  const [showDeleteAccountModal, setShowDeleteAccountModal] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deleteAccountBusy, setDeleteAccountBusy] = useState(false);
+  const [deleteAccountError, setDeleteAccountError] = useState('');
   const [supabaseLiveSessions, setSupabaseLiveSessions] = useState<SupabaseLiveSession[]>([]);
   const [pendingRefCode, setPendingRefCode] = useState<string>(() => readInitialPendingRef());
   const [isAdmin, setIsAdmin] = useState(false);
@@ -621,6 +629,22 @@ export default function App() {
         showSyncToast(
           `Unlocked live! ${activeIds.length} subject${activeIds.length === 1 ? '' : 's'} now open on your account.`
         );
+        // Immediately pull all approved questions for newly unlocked subjects (no page refresh needed!)
+        void Promise.all([
+          supabaseFetchAllQuestions(),
+          isCloudSignedIn ? fetchCloudQuestionsForSync(activeIds, false) : Promise.resolve([] as Question[]),
+        ])
+          .then(([sbQs, fbQs]) => {
+            const combined = [...fbQs, ...sbQs];
+            if (combined.length === 0) return;
+            setQuestions((prev) => {
+              const byId = new Map<string, Question>();
+              for (const q of prev) byId.set(q.id, q);
+              for (const q of combined) byId.set(q.id, q);
+              return Array.from(byId.values());
+            });
+          })
+          .catch(() => {});
       }
       prevSbUnlockedRef.current = activeIds.length;
     }, user.uid);
@@ -638,6 +662,15 @@ export default function App() {
       return;
     }
     return subscribeSupabaseAllPendingGroupMembers(setPendingJoinRequests);
+  }, [isAdmin]);
+
+  // Live Supabase registered users count & profiles for Admin (Supabase Realtime + fallback refresh)
+  useEffect(() => {
+    if (!isSupabaseConfigured || !isAdmin) {
+      setSbAdminUsers([]);
+      return;
+    }
+    return subscribeSupabaseUsersRealtime(setSbAdminUsers);
   }, [isAdmin]);
 
   // Auto-consume pending group invite link once a student finishes creating/logging into their account
@@ -1608,13 +1641,61 @@ export default function App() {
     return { ok: true };
   };
 
+  const handleConfirmDeleteAccount = async () => {
+    if (!user || isAdmin) return;
+    if (deleteConfirmText.trim().toUpperCase() !== 'DELETE') {
+      setDeleteAccountError('Please type DELETE to permanently remove your account.');
+      return;
+    }
+    setDeleteAccountBusy(true);
+    setDeleteAccountError('');
+    try {
+      if (isSupabaseConfigured) {
+        const res = await supabaseDeleteAccount(user.uid, user.email || '');
+        if (!res.ok) {
+          setDeleteAccountError(res.error || 'Could not delete your account right now.');
+          setDeleteAccountBusy(false);
+          return;
+        }
+      }
+      if (isCloudSignedIn && auth.currentUser) {
+        await deleteUser(auth.currentUser).catch(() => {
+          // If Firebase requires recent login, still sign out cleanly after Supabase deletion
+        });
+      }
+      await handleSignOut();
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+        localStorage.removeItem(PENDING_REF_KEY);
+        sessionStorage.removeItem(PENDING_INVITE_KEY);
+      } catch {
+        // ignore storage errors
+      }
+      setShowDeleteAccountModal(false);
+      setDeleteConfirmText('');
+      showSyncToast('Your TopicEdge account has been permanently deleted.');
+    } catch (err) {
+      setDeleteAccountError(
+        err instanceof Error ? err.message : 'Could not delete your account. Please try again.'
+      );
+    } finally {
+      setDeleteAccountBusy(false);
+    }
+  };
+
   const currentSubject = subjects.find((s) => s.id === selectedSubjectId) || subjects[0];
   const allStudents = useMemo(() => {
-    const map = new Map<string, UserProfile>();
-    cloudUsers.forEach((u) => map.set(u.uid, u));
-    if (user) map.set(user.uid, user);
-    return Array.from(map.values());
-  }, [cloudUsers, user]);
+    const byKey = new Map<string, UserProfile>();
+    const add = (u: UserProfile) => {
+      const key = (u.email || '').trim().toLowerCase() || u.uid;
+      if (!key) return;
+      if (!byKey.has(key)) byKey.set(key, u);
+    };
+    sbAdminUsers.forEach(add);
+    cloudUsers.forEach(add);
+    if (user) add(user);
+    return Array.from(byKey.values());
+  }, [cloudUsers, sbAdminUsers, user]);
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F6F8FB] text-[#0B1F3A]">
@@ -1861,6 +1942,22 @@ export default function App() {
               if (isCloudSignedIn && user) {
                 saveCloudAttempt(att).catch(() => {});
               }
+              if (isSupabaseConfigured && user) {
+                void supabaseSaveStudentAttempt({
+                  id: att.id,
+                  studentId: user.uid,
+                  subjectId: att.subjectId,
+                  topicId: att.topicId,
+                  mode: att.mode,
+                  total: att.total,
+                  correct: att.correct,
+                  incorrect: att.incorrect,
+                  unanswered: att.unanswered,
+                  percentage: att.percentage,
+                  timeUsedSec: att.timeUsedSec,
+                  answers: att.answers,
+                });
+              }
             }}
             onExit={() => navigate('subject-detail')}
             onUnlockSubject={(sid) => {
@@ -1881,6 +1978,22 @@ export default function App() {
               setAttempts((prev) => [att, ...prev]);
               if (isCloudSignedIn && user) {
                 saveCloudAttempt(att).catch(() => {});
+              }
+              if (isSupabaseConfigured && user) {
+                void supabaseSaveStudentAttempt({
+                  id: att.id,
+                  studentId: user.uid,
+                  subjectId: att.subjectId,
+                  topicId: att.topicId,
+                  mode: att.mode,
+                  total: att.total,
+                  correct: att.correct,
+                  incorrect: att.incorrect,
+                  unanswered: att.unanswered,
+                  percentage: att.percentage,
+                  timeUsedSec: att.timeUsedSec,
+                  answers: att.answers,
+                });
               }
             }}
             onExit={() => navigate('dashboard')}
@@ -2512,7 +2625,75 @@ export default function App() {
           ))}
       </main>
 
-      <Footer onNavigate={navigate} />
+      <Footer
+        onNavigate={navigate}
+        canDeleteAccount={Boolean(user && !isAdmin)}
+        onRequestDeleteAccount={() => {
+          setDeleteConfirmText('');
+          setDeleteAccountError('');
+          setShowDeleteAccountModal(true);
+        }}
+      />
+
+      {/* Delete Account Confirmation Modal (opened only from the bottom Footer near Terms & Conditions) */}
+      {showDeleteAccountModal && user && !isAdmin && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm"
+          onClick={() => !deleteAccountBusy && setShowDeleteAccountModal(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-red-200 bg-white p-6 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div>
+              <h2 className="font-display text-xl font-extrabold text-red-700">
+                Delete Your Account
+              </h2>
+              <p className="mt-1.5 text-xs text-[#475569] leading-relaxed">
+                This will permanently delete your TopicEdge UTME account (<strong>{user.email}</strong>), group memberships, and saved access records. This action cannot be undone.
+              </p>
+            </div>
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-[#0B1F3A]">
+                Type <span className="font-mono text-red-700">DELETE</span> to confirm
+              </label>
+              <input
+                type="text"
+                value={deleteConfirmText}
+                onChange={(e) => {
+                  setDeleteConfirmText(e.target.value);
+                  setDeleteAccountError('');
+                }}
+                placeholder="Type DELETE"
+                className="w-full rounded-xl border border-[#CBD5E1] px-3.5 py-2.5 text-sm text-[#0B1F3A] focus:border-red-500 focus:outline-none"
+              />
+            </div>
+            {deleteAccountError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-800">
+                {deleteAccountError}
+              </div>
+            )}
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deleteAccountBusy}
+                onClick={() => setShowDeleteAccountModal(false)}
+                className="rounded-xl border border-[#CBD5E1] px-4 py-2 text-xs font-bold text-[#0B1F3A] hover:bg-[#F8FAFC] disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleteAccountBusy || deleteConfirmText.trim().toUpperCase() !== 'DELETE'}
+                onClick={() => void handleConfirmDeleteAccount()}
+                className="rounded-xl bg-red-600 px-4 py-2 text-xs font-extrabold text-white hover:bg-red-700 disabled:opacity-45"
+              >
+                {deleteAccountBusy ? 'Deleting…' : 'Permanently Delete Account'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {syncNotice && (
         <div
           role="status"

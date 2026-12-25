@@ -4,10 +4,12 @@ import {
   Check,
   Clock,
   Copy,
+  Download,
   FileUp,
   History,
   Info,
   Lock,
+  Receipt,
   ShieldCheck,
   Unlock,
 } from 'lucide-react';
@@ -25,7 +27,15 @@ import {
   getRemainingCountdown,
 } from '../utils/topicEdgeLogic';
 import { getAuthIdToken } from '../lib/firebase';
+import {
+  isSupabaseConfigured,
+  supabaseGetValidAccessToken,
+  supabaseLogActivity,
+  supabaseUploadStorageFile,
+} from '../lib/supabase';
 import { WhatsAppButton } from './WhatsAppButton';
+import { PaymentReceiptModal } from './PaymentReceiptModal';
+import { downloadPaymentReceiptPng } from '../utils/paymentReceipt';
 
 interface PaymentFlowProps {
   mode: 'instructions' | 'submit-proof' | 'history';
@@ -96,6 +106,12 @@ export function PaymentFlow({
   const [proofPreview, setProofPreview] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
+  const [receiptModal, setReceiptModal] = useState<PaymentRecord | null>(null);
+
+  const latestApprovedPayment =
+    payments
+      .filter((p) => p.status === 'approved')
+      .sort((a, b) => (b.reviewedAt || b.createdAt) - (a.reviewedAt || a.createdAt))[0] || null;
 
   useEffect(() => {
     if (user?.email) setAccountEmail((prev) => prev || user.email);
@@ -297,21 +313,56 @@ export function PaymentFlow({
         setActivePayment(target);
       }
 
-      const idToken = await getAuthIdToken();
-      if (!idToken) {
-        throw new Error('Please sign in first before uploading your payment screenshot.');
+      let uploadedProofUrl = '';
+      let uploadedFileName = proofFile.name || `receipt-${target.id}.jpg`;
+
+      // Prefer Supabase Storage when configured (works seamlessly for Supabase-authenticated students)
+      if (isSupabaseConfigured) {
+        await supabaseGetValidAccessToken();
+        const sbUpload = await supabaseUploadStorageFile({
+          bucket: 'payment-proofs',
+          file: proofFile,
+          fileName: uploadedFileName,
+          folder: user.uid,
+          contentType: proofFile.type || 'image/jpeg',
+        });
+        if (sbUpload.ok && sbUpload.url) {
+          uploadedProofUrl = sbUpload.url;
+          uploadedFileName = sbUpload.path || uploadedFileName;
+        }
       }
-      const uploadRes = await fetch('/api/payments/proof', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({ paymentId: target.id, dataUrl: proofPreview }),
-      });
-      const uploadJson = await uploadRes.json();
-      if (!uploadRes.ok) {
-        throw new Error(uploadJson.error || 'Could not upload screenshot.');
+
+      // Fallback to server upload endpoint using whichever active token is available
+      if (!uploadedProofUrl) {
+        const fbToken = await getAuthIdToken();
+        const sbToken = isSupabaseConfigured ? await supabaseGetValidAccessToken() : null;
+        const activeToken = fbToken || sbToken;
+        if (activeToken) {
+          const uploadRes = await fetch('/api/payments/proof', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${activeToken}`,
+            },
+            body: JSON.stringify({ paymentId: target.id, dataUrl: proofPreview }),
+          });
+          if (uploadRes.ok) {
+            const uploadJson = await uploadRes.json();
+            uploadedProofUrl = uploadJson.proofUrl || '';
+            uploadedFileName = uploadJson.fileName || uploadedFileName;
+          }
+        }
+      }
+
+      // Final reliable fallback: keep compressed data URL attached to the student's payment record
+      if (!uploadedProofUrl) {
+        if (proofPreview.length <= 1_800_000) {
+          uploadedProofUrl = proofPreview;
+        } else {
+          throw new Error(
+            'Could not upload receipt screenshot. Please use a smaller JPG or PNG image (under 1.5 MB) and try again.'
+          );
+        }
       }
 
       await onSubmitProof({
@@ -321,16 +372,26 @@ export function PaymentFlow({
         transactionRef: txRef.trim(),
         narration: target.narration || narration,
         studentWhatsapp: whatsapp.trim(),
-        proofUrl: uploadJson.proofUrl,
-        proofFileName: uploadJson.fileName,
+        proofUrl: uploadedProofUrl,
+        proofFileName: uploadedFileName,
       });
+
+      if (isSupabaseConfigured) {
+        void supabaseLogActivity({
+          actorName: user.fullName,
+          actorEmail: cleanedEmail,
+          action: 'payment_proof_submitted',
+          targetId: target.id,
+          note: `Submitted payment proof for ${combinedLabel} (${formatNaira(target.amount)})`,
+        });
+      }
 
       setProofFile(null);
       setProofPreview('');
       setTxRef('');
       setFeedback({
         type: 'ok',
-        msg: 'Payment proof submitted! Your subject will be unlocked after administrator verification.',
+        msg: 'Payment proof submitted successfully! Your selected subjects will unlock automatically as soon as the administrator approves your payment.',
       });
     } catch (err) {
       setFeedback({
@@ -572,6 +633,16 @@ export function PaymentFlow({
                     Go to Dashboard
                   </button>
                 )}
+                {latestApprovedPayment && (
+                  <button
+                    type="button"
+                    onClick={() => setReceiptModal(latestApprovedPayment)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-4 py-2.5 text-xs sm:text-sm font-bold text-[#FDE047] hover:bg-[#132E54]"
+                  >
+                    <Receipt className="h-4 w-4" />
+                    View / Download Receipt ({formatNaira(latestApprovedPayment.amount || BUNDLE_PRICE_NAIRA)})
+                  </button>
+                )}
               </div>
             </div>
           ) : (
@@ -777,20 +848,13 @@ export function PaymentFlow({
             </div>
           )}
 
-          {user && !isCloudSignedIn && (
-            <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs sm:text-sm text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          {user && (
+            <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-950 flex items-center gap-2.5">
+              <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-700" />
               <span>
-                <strong>Important for instant unlock:</strong> Please sign in with{' '}
-                <strong>Google</strong> before sending proof so your subjects unlock automatically
-                the exact second Admin approves your transfer.
+                Signed in as <strong>{user.fullName}</strong> ({user.email}). Your receipt will be
+                attached directly to this account with no need to sign in again.
               </span>
-              <button
-                type="button"
-                onClick={onRequireLogin}
-                className="shrink-0 rounded-lg bg-[#0B1F3A] px-3.5 py-2 text-xs font-bold text-[#FDE047]"
-              >
-                Sign In with Google
-              </button>
             </div>
           )}
 
@@ -912,6 +976,7 @@ export function PaymentFlow({
                     <th className="px-4 py-3">Sender Account</th>
                     <th className="px-4 py-3">Status</th>
                     <th className="px-4 py-3">Date</th>
+                    <th className="px-4 py-3">Receipt</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E2E8F0]">
@@ -948,6 +1013,30 @@ export function PaymentFlow({
                         <td className="px-4 py-3 text-xs text-[#64748B] whitespace-nowrap">
                           {new Date(p.createdAt).toLocaleDateString()}
                         </td>
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          {p.status === 'approved' ? (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setReceiptModal(p)}
+                                className="inline-flex items-center gap-1 rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-bold text-[#0B1F3A] hover:bg-[#F8FAFC]"
+                              >
+                                <Receipt className="h-3.5 w-3.5" />
+                                View
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => downloadPaymentReceiptPng(p, subjects, user)}
+                                className="inline-flex items-center gap-1 rounded-md bg-[#0B1F3A] px-2.5 py-1.5 text-xs font-bold text-[#FDE047] hover:bg-[#132E54]"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                Download
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-xs text-[#94A3B8]">Pending approval</span>
+                          )}
+                        </td>
                       </tr>
                     );
                   })}
@@ -956,6 +1045,15 @@ export function PaymentFlow({
             </div>
           )}
         </div>
+      )}
+
+      {receiptModal && (
+        <PaymentReceiptModal
+          payment={receiptModal}
+          subjects={subjects}
+          student={user}
+          onClose={() => setReceiptModal(null)}
+        />
       )}
     </div>
   );

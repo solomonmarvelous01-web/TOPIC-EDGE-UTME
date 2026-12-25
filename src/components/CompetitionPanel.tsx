@@ -63,13 +63,19 @@ import {
   type CompetitionScoreResult,
 } from '../utils/competitionLogic';
 import {
+  DEFAULT_COMPETITION_THRESHOLDS,
+  type CompetitionAnalyticsThresholds,
+} from '../utils/competitionLogic';
+import {
   isSupabaseConfigured,
   subscribeSupabaseCompetitionScores,
+  supabaseFetchCompetitionThresholds,
   supabaseSubmitCompetitionScore,
   supabaseUpdateWinnerPhone,
   type SupabaseCompetitionEntry,
 } from '../lib/supabase';
 import { isValidPhoneNumber, normalizePhoneNumber } from '../utils/jambReadiness';
+import { CompetitionPieChart } from './CompetitionPieChart';
 
 interface CompetitionPanelProps {
   user: UserProfile | null;
@@ -328,6 +334,20 @@ export function CompetitionPanel({
     for (const e of sbEntries) byUid.set(e.uid, e);
     return sortLeaderboardEntries(Array.from(byUid.values()));
   }, [fbEntries, sbEntries]);
+
+  const [thresholds, setThresholds] = useState<CompetitionAnalyticsThresholds>(
+    DEFAULT_COMPETITION_THRESHOLDS
+  );
+  useEffect(() => {
+    if (!isSupabaseConfigured) return;
+    let cancelled = false;
+    void supabaseFetchCompetitionThresholds().then((t) => {
+      if (!cancelled) setThresholds(t);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentRound?.id]);
 
   const myEntry = useMemo(
     () => (user ? entries.find((e) => e.uid === user.uid) || null : null),
@@ -1594,6 +1614,13 @@ export function CompetitionPanel({
           </div>
         )}
       </div>
+
+      {/* Competition Performance Pie Chart (Visible to ALL registered students) */}
+      <CompetitionPieChart
+        entries={entries}
+        thresholds={thresholds}
+        roundLabel={currentRound?.weekLabel || currentRound?.title}
+      />
 
       {/* Round Switcher (only shown when multiple weeks exist) */}
       {rounds.length > 1 && (

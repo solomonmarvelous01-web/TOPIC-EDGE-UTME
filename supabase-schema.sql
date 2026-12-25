@@ -388,3 +388,124 @@ cross join (
 ) as g(id)
 on conflict (group_id, uid) do nothing;
 
+-- =========================================================================
+-- 10. Fast Instant Unlock Trigger (Payment Approved => ALL Subjects Unlocked!)
+-- =========================================================================
+create index if not exists idx_questions_subject_status_source
+  on public.questions (subject_id, status, source_type);
+create index if not exists idx_entitlements_student_subject_active
+  on public.entitlements (student_id, subject_id, active);
+
+create or replace function public.auto_unlock_payment_entitlements()
+returns trigger
+language plpgsql
+security definer
+as $$
+declare
+  v_sid text;
+  v_uid text;
+  v_subjects text[];
+begin
+  if new.status = 'approved' then
+    v_subjects := case
+      when new.subject_ids is not null and array_length(new.subject_ids, 1) > 0 then new.subject_ids
+      when new.subject_id is not null and new.subject_id <> '' then array[new.subject_id]
+      else array[]::text[]
+    end;
+
+    -- Unlock for payment.student_id AND any user row matching the same email (zero missed unlocks!)
+    for v_uid in
+      select distinct u_id from (
+        select new.student_id::text as u_id
+        union
+        select u.id::text as u_id
+        from public.users u
+        where new.student_email <> '' and lower(u.email) = lower(new.student_email)
+      ) matched
+      where u_id is not null and u_id <> ''
+    loop
+      foreach v_sid in array v_subjects loop
+        insert into public.entitlements (
+          id, student_id, subject_id, payment_id, approved_by, approved_at, expires_at, active
+        ) values (
+          v_uid || '_' || v_sid,
+          v_uid,
+          v_sid,
+          new.id,
+          coalesce(nullif(new.reviewed_by, ''), 'admin'),
+          now(),
+          now() + interval '365 days',
+          true
+        )
+        on conflict (id) do update set
+          payment_id = excluded.payment_id,
+          approved_by = excluded.approved_by,
+          approved_at = now(),
+          expires_at = greatest(public.entitlements.expires_at, now() + interval '365 days'),
+          active = true;
+      end loop;
+    end loop;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_auto_unlock_payment_entitlements on public.payments;
+create trigger trg_auto_unlock_payment_entitlements
+  after insert or update of status, subject_ids on public.payments
+  for each row
+  execute function public.auto_unlock_payment_entitlements();
+
+-- Backfill: ensure every already-approved payment has all its purchased subjects unlocked!
+insert into public.entitlements (id, student_id, subject_id, payment_id, approved_by, approved_at, expires_at, active)
+select
+  p.student_id || '_' || sid,
+  p.student_id,
+  sid,
+  p.id,
+  coalesce(nullif(p.reviewed_by, ''), 'admin'),
+  coalesce(p.reviewed_at, now()),
+  now() + interval '365 days',
+  true
+from public.payments p,
+lateral unnest(
+  case
+    when p.subject_ids is not null and array_length(p.subject_ids, 1) > 0 then p.subject_ids
+    else array[p.subject_id]
+  end
+) as sid
+where p.status = 'approved' and p.student_id is not null and p.student_id <> ''
+on conflict (id) do update set
+  active = true,
+  expires_at = greatest(public.entitlements.expires_at, now() + interval '365 days');
+
+-- =========================================================================
+-- 11. Self-Service Account Deletion RPC (Student Footer -> Delete Account)
+-- =========================================================================
+create or replace function public.delete_my_account(p_uid text, p_email text default '')
+returns boolean
+language plpgsql
+security definer
+as $$
+declare
+  v_email text := lower(trim(coalesce(p_email, '')));
+begin
+  if v_email = 'solomonmarvelous01@gmail.com' then
+    raise exception 'The platform administrator account cannot be deleted.';
+  end if;
+  if p_uid is null or trim(p_uid) = '' then
+    return false;
+  end if;
+
+  delete from public.group_members where uid = p_uid;
+  delete from public.entitlements where student_id = p_uid;
+  delete from public.payments where student_id = p_uid;
+  delete from public.competition_scores where user_id = p_uid;
+  delete from public.users
+    where id::text = p_uid
+      and lower(email) <> 'solomonmarvelous01@gmail.com';
+  return true;
+end;
+$$;
+
+

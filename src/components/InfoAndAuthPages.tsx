@@ -392,7 +392,7 @@ export function AuthPage({
 
           <div>
             <label htmlFor="auth-email" className="block text-xs font-bold text-[#475569] mb-1">
-              {mode === 'register' ? 'Gmail / Email Address' : 'Email or WhatsApp / Phone Number'}{' '}
+              {mode === 'register' ? 'Gmail / Email Address' : 'Email Address'}{' '}
               <span className="text-red-600">*</span>
             </label>
             <input
@@ -408,7 +408,7 @@ export function AuthPage({
               placeholder={
                 mode === 'register'
                   ? 'student@gmail.com'
-                  : 'student@gmail.com or 08031234567'
+                  : 'Enter your registered email address'
               }
               className="w-full rounded-xl border border-[#CBD5E1] px-3.5 py-3 text-sm focus:border-[#0B1F3A] focus:outline-none focus:ring-2 focus:ring-[#0B1F3A]/10"
             />
@@ -417,7 +417,7 @@ export function AuthPage({
           {mode === 'register' && (
             <div>
               <label htmlFor="auth-phone" className="block text-xs font-bold text-[#475569] mb-1">
-                Phone / WhatsApp Number <span className="text-red-600">*</span>
+                WhatsApp Phone Number <span className="text-red-600">*</span>
               </label>
               <input
                 id="auth-phone"
@@ -433,7 +433,7 @@ export function AuthPage({
                 className="w-full rounded-xl border border-[#CBD5E1] px-3.5 py-3 text-sm focus:border-[#0B1F3A] focus:outline-none focus:ring-2 focus:ring-[#0B1F3A]/10"
               />
               <p className="mt-1 text-[11px] text-[#64748B]">
-                Required for payment support &amp; ₦100 airtime referral bonuses.
+                Used for payment verification support and referral reward notifications.
               </p>
             </div>
           )}

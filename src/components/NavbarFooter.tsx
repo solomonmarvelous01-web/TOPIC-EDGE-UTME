@@ -225,9 +225,15 @@ export function Navbar({
 
 interface FooterProps {
   onNavigate: (page: AppPage) => void;
+  canDeleteAccount?: boolean;
+  onRequestDeleteAccount?: () => void;
 }
 
-export function Footer({ onNavigate }: FooterProps) {
+export function Footer({
+  onNavigate,
+  canDeleteAccount = false,
+  onRequestDeleteAccount,
+}: FooterProps) {
   return (
     <footer className="mt-20 border-t border-[#E2E8F0] bg-[#0B1F3A] text-white">
       <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6">
@@ -306,6 +312,17 @@ export function Footer({ onNavigate }: FooterProps) {
                   Administrator Login
                 </button>
               </li>
+              {canDeleteAccount && onRequestDeleteAccount && (
+                <li className="pt-2 border-t border-white/10">
+                  <button
+                    type="button"
+                    onClick={onRequestDeleteAccount}
+                    className="text-xs font-semibold text-red-300 hover:text-red-200 underline underline-offset-2"
+                  >
+                    Delete Account
+                  </button>
+                </li>
+              )}
             </ul>
           </div>
         </div>

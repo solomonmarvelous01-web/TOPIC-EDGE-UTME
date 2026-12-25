@@ -75,7 +75,7 @@ export function PracticeWorkspace({
   const [topicId, setTopicId] = useState<string>(initialTopicId || 'all');
   const [subtopicFilter, setSubtopicFilter] = useState<string>(initialSubtopic || 'all');
   const [questionCount, setQuestionCount] = useState<number>(mode === 'cbt' ? 20 : 0); // 0 = All
-  const [shuffleOn, setShuffleOn] = useState(false);
+  const [shuffleOn, setShuffleOn] = useState(true);
   const [strictCbt, setStrictCbt] = useState(false);
   const [cbtMinutes, setCbtMinutes] = useState(15);
 
@@ -474,7 +474,7 @@ export function PracticeWorkspace({
                 className="h-4 w-4 rounded border-[#CBD5E1] text-[#0B1F3A]"
               />
               <Shuffle className="h-4 w-4 text-[#64748B]" />
-              Randomize question order
+              Shuffle question order (on by default)
             </label>
             {mode === 'cbt' && (
               <label className="inline-flex items-center gap-2 text-sm font-medium text-[#334155] cursor-pointer">
@@ -638,7 +638,13 @@ export function PracticeWorkspace({
                 <button
                   type="button"
                   onClick={() => {
-                    const retrySet = sessionQs.filter((q) => wrongIds.includes(q.id));
+                    const retrySet = [...sessionQs.filter((q) => wrongIds.includes(q.id))];
+                    if (shuffleOn) {
+                      for (let i = retrySet.length - 1; i > 0; i -= 1) {
+                        const j = Math.floor(Math.random() * (i + 1));
+                        [retrySet[i], retrySet[j]] = [retrySet[j], retrySet[i]];
+                      }
+                    }
                     setSessionQs(retrySet);
                     setCurrentIndex(0);
                     setAnswers({});

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Ban,
+  Bot,
   Camera,
   Check,
   CheckCheck,
@@ -112,6 +113,8 @@ import {
   isOfficialStudyGroup,
 } from '../utils/groupBadges';
 import { CompetitionPanel } from './CompetitionPanel';
+import { CompetitionQAPanel } from './CompetitionQAPanel';
+import { AIAssistantPanel } from './AIAssistantPanel';
 
 interface StudyChatPageProps {
   user: UserProfile | null;
@@ -366,6 +369,7 @@ export function StudyChatPage({
   const [interactionBusy, setInteractionBusy] = useState(false);
   const [competitionRounds, setCompetitionRounds] = useState<CompetitionRound[]>([]);
   const [competitionTab, setCompetitionTab] = useState<'competition' | 'chat'>('competition');
+  const [directoryHubTab, setDirectoryHubTab] = useState<'assistant' | 'groups'>('assistant');
 
   const isOwnerAdmin = Boolean(
     isAdmin || user?.email?.toLowerCase() === OWNER_ADMIN_EMAIL
@@ -847,11 +851,55 @@ export function StudyChatPage({
     ? Math.max(groupCounts[activeGroup.id] || 0, approvedMembers.length)
     : 0;
   const activeStarTier = getGroupStarTier(activeApprovedCount, isOfficialGroup);
+  const participantNameByUid = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const u of cloudUsers) {
+      if (u?.uid && u?.fullName?.trim()) map.set(u.uid, u.fullName.trim());
+    }
+    for (const d of directoryUsers) {
+      if (d?.id && d?.fullName?.trim()) map.set(d.id, d.fullName.trim());
+    }
+    for (const m of members) {
+      if (m?.uid && m?.name?.trim()) map.set(m.uid, m.name.trim());
+    }
+    return map;
+  }, [cloudUsers, directoryUsers, members]);
+
+  const resolveParticipantName = (
+    uid: string | undefined,
+    rawName: string | undefined,
+    isOfficialBroadcast = false
+  ): string => {
+    const lookup = uid ? participantNameByUid.get(uid) : undefined;
+    const candidate = (lookup || rawName || '').trim();
+    const isOtherUser = Boolean(uid && user?.uid && uid !== user.uid);
+    // Never display the current viewer's name as another participant's name
+    if (
+      isOtherUser &&
+      user?.fullName &&
+      candidate.toLowerCase() === user.fullName.trim().toLowerCase()
+    ) {
+      return lookup && lookup.toLowerCase() !== user.fullName.trim().toLowerCase()
+        ? lookup
+        : 'Participant';
+    }
+    // Only label explicit official platform broadcasts without a human name
+    if (isOfficialBroadcast && (!candidate || /^topicedge\s*utme$/i.test(candidate))) {
+      return OFFICIAL_BRAND_NAME;
+    }
+    // Never display "UTME" alone or a blank label as a person's name
+    if (!candidate || /^utme$/i.test(candidate)) {
+      return lookup && !/^utme$/i.test(lookup) ? lookup : 'Participant';
+    }
+    return candidate;
+  };
+
   const activeHostDisplayName = activeGroup
-    ? getPublicDisplayName(activeGroup.creatorName, isOfficialGroup)
+    ? resolveParticipantName(activeGroup.creatorUid, activeGroup.creatorName, isOfficialGroup)
     : '';
   const activeLiveHostDisplayName = activeGroup
-    ? getPublicDisplayName(
+    ? resolveParticipantName(
+        activeGroup.liveHostUid || activeGroup.creatorUid,
         activeGroup.liveHostName || activeGroup.creatorName,
         isOfficialGroup
       )
@@ -2357,8 +2405,8 @@ export function StudyChatPage({
                   : 'text-[#475569] hover:bg-[#F8FAFC]'
               }`}
             >
-              <MessageCircle className="h-4 w-4" />
-              Group Chat ({messages.length})
+              <Sparkles className="h-4 w-4" />
+              AI-Verified Q&amp;A ({messages.length})
             </button>
           </div>
         )}
@@ -2376,8 +2424,29 @@ export function StudyChatPage({
           />
         )}
 
-        {/* Messages Feed */}
-        {(!isCompetitionGroup || competitionTab === 'chat') && (
+        {/* AI-Verified Question & Answer Tab (exclusively inside TopicEdge Competition) */}
+        {isCompetitionGroup && competitionTab === 'chat' && (
+          <CompetitionQAPanel
+            groupId={activeGroup.id}
+            user={user}
+            isAdmin={isAdmin}
+            isCloudSignedIn={isCloudSignedIn}
+            messages={messages}
+            onRequireLogin={onRequireLogin}
+            onOpenImage={(url, name) => {
+              setLightboxZoom(1);
+              setLightboxImg({ url, fileName: name || 'Question photo' });
+            }}
+          />
+        )}
+
+        {/* AI Question Assistant replaces casual group chat inside TopicEdge Interaction */}
+        {isInteractionGroup && (
+          <AIAssistantPanel user={user} onRequireLogin={onRequireLogin} />
+        )}
+
+        {/* Messages Feed (Announcement Channels & Peer Groups) */}
+        {!isCompetitionGroup && !isInteractionGroup && (
         <div className="rounded-2xl border border-[#CBD5E1] bg-white flex flex-col overflow-hidden h-[56vh] min-h-[380px]">
           <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#F8FAFC]">
             {messages.length === 0 ? (
@@ -2392,7 +2461,9 @@ export function StudyChatPage({
                   m.senderIsOfficial ||
                     (isOfficialGroup && (m.senderIsHost || m.senderUid === activeGroup.creatorUid))
                 );
-                const msgSenderName = getPublicDisplayName(m.senderName, isOfficialMsg);
+                const msgSenderName = isMine
+                  ? user?.fullName || 'You'
+                  : resolveParticipantName(m.senderUid, m.senderName, isOfficialMsg);
                 const msgStars = isOfficialMsg
                   ? 3
                   : m.senderIsHost || m.senderUid === activeGroup.creatorUid
@@ -3789,11 +3860,14 @@ export function StudyChatPage({
             Online Community · Text and Chat
           </p>
           <h1 className="mt-1 font-display text-3xl font-extrabold text-[#0B1F3A]">
-            Verified Study Groups
+            {directoryHubTab === 'assistant'
+              ? 'AI Question Assistant'
+              : 'Verified Channels & Competition'}
           </h1>
           <p className="mt-1 text-sm text-[#475569] max-w-2xl">
-            Chat with fellow JAMB students, share voice notes, photos, and study books, and
-            compete every Saturday (12:00 AM – 11:59 PM WAT).
+            {directoryHubTab === 'assistant'
+              ? 'Ask about real Saturday competition results, student progress, JAMB syllabus topics, or current examination updates.'
+              : 'Open TopicEdge Competition for the weekly Saturday contest and live performance pie chart, or view official announcements.'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -3805,7 +3879,7 @@ export function StudyChatPage({
                 return;
               }
               if (!isCloudSignedIn) {
-                showNotice('err', 'Please verify your Gmail address (check your inbox link) before requesting a new group.');
+                showNotice('err', 'Please verify your email address before requesting a new group.');
                 return;
               }
               setShowCreateModal(true);
@@ -3817,6 +3891,38 @@ export function StudyChatPage({
           </button>
         </div>
       </div>
+
+      {/* Primary Hub Switcher: AI Question Assistant (replaces generic Group Chat) vs Official Channels & Competition */}
+      <div className="grid grid-cols-2 gap-2 rounded-2xl border border-[#CBD5E1] bg-white p-1.5 shadow-sm">
+        <button
+          type="button"
+          onClick={() => setDirectoryHubTab('assistant')}
+          className={`flex items-center justify-center gap-2 rounded-xl py-2.5 text-xs sm:text-sm font-extrabold transition ${
+            directoryHubTab === 'assistant'
+              ? 'bg-[#0B1F3A] text-[#FDE047] shadow-sm'
+              : 'text-[#475569] hover:bg-[#F8FAFC]'
+          }`}
+        >
+          <Bot className="h-4 w-4" />
+          AI Question Assistant
+        </button>
+        <button
+          type="button"
+          onClick={() => setDirectoryHubTab('groups')}
+          className={`flex items-center justify-center gap-2 rounded-xl py-2.5 text-xs sm:text-sm font-extrabold transition ${
+            directoryHubTab === 'groups'
+              ? 'bg-[#0B1F3A] text-[#FDE047] shadow-sm'
+              : 'text-[#475569] hover:bg-[#F8FAFC]'
+          }`}
+        >
+          <Trophy className="h-4 w-4" />
+          Competition &amp; Channels
+        </button>
+      </div>
+
+      {directoryHubTab === 'assistant' && (
+        <AIAssistantPanel user={user} onRequireLogin={onRequireLogin} />
+      )}
 
       {notice && (
         <div
@@ -4042,7 +4148,7 @@ export function StudyChatPage({
             const announceOnly = g.postMode === 'announcements';
             const count = groupCounts[g.id] || 0;
             const tier = getGroupStarTier(count, official);
-            const hostName = getPublicDisplayName(g.creatorName, official);
+            const hostName = resolveParticipantName(g.creatorUid, g.creatorName, official);
             return (
             <div
               key={g.id}

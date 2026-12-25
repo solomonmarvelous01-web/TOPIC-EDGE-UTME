@@ -302,3 +302,93 @@ export function formatSubjectFull(subjectId: SubjectId): string {
   if (subjectId === 'physics') return 'Physics';
   return 'Mathematics';
 }
+
+export interface CompetitionAnalyticsThresholds {
+  passedMinPct: number; // e.g., 60 => >= 60% Passed
+  averageMinPct: number; // e.g., 40 => 40% to 59.9% Average; < 40% Failed
+}
+
+export const DEFAULT_COMPETITION_THRESHOLDS: CompetitionAnalyticsThresholds = {
+  passedMinPct: 60,
+  averageMinPct: 40,
+};
+
+export interface CompetitionPerformanceStats {
+  total: number;
+  passedCount: number;
+  averageCount: number;
+  failedCount: number;
+  passedPct: number;
+  averagePct: number;
+  failedPct: number;
+  averageScoreOver400: number;
+  highestScoreOver400: number;
+  lowestScoreOver400: number;
+  passedMinPct: number;
+  averageMinPct: number;
+}
+
+export function computeCompetitionAnalytics(
+  entries: Array<{ scoreOver400: number }>,
+  thresholds: CompetitionAnalyticsThresholds = DEFAULT_COMPETITION_THRESHOLDS
+): CompetitionPerformanceStats {
+  const passedMinPct = Math.max(10, Math.min(100, Number(thresholds.passedMinPct) || 60));
+  const averageMinPct = Math.max(0, Math.min(passedMinPct - 1, Number(thresholds.averageMinPct) || 40));
+
+  const total = entries.length;
+  if (total === 0) {
+    return {
+      total: 0,
+      passedCount: 0,
+      averageCount: 0,
+      failedCount: 0,
+      passedPct: 0,
+      averagePct: 0,
+      failedPct: 0,
+      averageScoreOver400: 0,
+      highestScoreOver400: 0,
+      lowestScoreOver400: 0,
+      passedMinPct,
+      averageMinPct,
+    };
+  }
+
+  let passedCount = 0;
+  let averageCount = 0;
+  let failedCount = 0;
+  let sum = 0;
+  let highest = -Infinity;
+  let lowest = Infinity;
+
+  for (const e of entries) {
+    const score = Math.max(0, Math.min(400, Number(e.scoreOver400) || 0));
+    const pct = (score / 400) * 100;
+    sum += score;
+    if (score > highest) highest = score;
+    if (score < lowest) lowest = score;
+
+    if (pct >= passedMinPct) passedCount += 1;
+    else if (pct >= averageMinPct) averageCount += 1;
+    else failedCount += 1;
+  }
+
+  const passedPct = Math.round((passedCount / total) * 1000) / 10;
+  const averagePct = Math.round((averageCount / total) * 1000) / 10;
+  const failedPct = Math.max(0, Math.round((100 - passedPct - averagePct) * 10) / 10);
+
+  return {
+    total,
+    passedCount,
+    averageCount,
+    failedCount,
+    passedPct,
+    averagePct,
+    failedPct,
+    averageScoreOver400: Math.round(sum / total),
+    highestScoreOver400: Math.round(highest),
+    lowestScoreOver400: Math.round(lowest),
+    passedMinPct,
+    averageMinPct,
+  };
+}
+

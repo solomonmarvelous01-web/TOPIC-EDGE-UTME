@@ -1,11 +1,15 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
+  Activity,
+  AlertTriangle,
   ArrowRight,
+  BarChart3,
   Calendar,
   CheckCircle2,
   Clock,
   Copy,
+  Database,
   Download,
   Eye,
   FileSpreadsheet,
@@ -14,6 +18,7 @@ import {
   HelpCircle,
   Image as ImageIcon,
   KeyRound,
+  Loader2,
   Lock,
   LockOpen,
   Maximize2,
@@ -54,7 +59,22 @@ import {
   Topic,
   UserProfile,
 } from '../types';
-import type { PendingJoinRequest } from '../lib/supabase';
+import {
+  isSupabaseConfigured,
+  supabaseFetchActivityLogs,
+  supabaseFetchAllAttemptsForAdmin,
+  supabaseFetchAllCompetitionScores,
+  supabaseFetchAllQuestions,
+  supabaseFetchCompetitionThresholds,
+  supabaseGetValidAccessToken,
+  supabaseLogActivity,
+  supabaseSaveCompetitionThresholds,
+  supabaseUploadStorageFile,
+  type PendingJoinRequest,
+  type SupabaseActivityLog,
+  type SupabaseAttemptSummary,
+  type SupabaseCompetitionEntry,
+} from '../lib/supabase';
 import {
   BANK_DETAILS,
   BULK_COLUMNS,
@@ -144,7 +164,7 @@ interface AdminDashboardProps {
   onGrantManualEntitlement: (studentId: string, subjectId: SubjectId, note?: string) => void;
 }
 
-type AdminTab = 'overview' | 'payments' | 'referrals' | 'groups' | 'topics' | 'questions' | 'bulk' | 'ai' | 'settings';
+type AdminTab = 'overview' | 'students' | 'payments' | 'referrals' | 'groups' | 'topics' | 'questions' | 'bulk' | 'ai' | 'settings';
 type PaymentFilter = 'all' | 'pending' | 'approved' | 'unpaid' | 'closed';
 
 export function AdminDashboard({
@@ -360,10 +380,79 @@ export function AdminDashboard({
   const [bulkInputTab, setBulkInputTab] = useState<'pdf' | 'paste' | 'sheet'>('pdf');
   const [bulkPasteText, setBulkPasteText] = useState('');
   const [bulkPdfBusy, setBulkPdfBusy] = useState(false);
+  const [selectedPdfFile, setSelectedPdfFile] = useState<File | null>(null);
+  const [pdfDragActive, setPdfDragActive] = useState(false);
+  const [pdfStorageNotice, setPdfStorageNotice] = useState('');
+  const pdfInputRef = useRef<HTMLInputElement | null>(null);
   const [aiSortingBusy, setAiSortingBusy] = useState(false);
   const [aiSortProgress, setAiSortProgress] = useState('');
   const [showBulkValidPreview, setShowBulkValidPreview] = useState(false);
   const [payingReferralId, setPayingReferralId] = useState<string | null>(null);
+
+  // Live Admin System Monitoring & Student Management state
+  const [activityLogs, setActivityLogs] = useState<SupabaseActivityLog[]>([]);
+  const [allAttempts, setAllAttempts] = useState<SupabaseAttemptSummary[]>([]);
+  const [allCompScores, setAllCompScores] = useState<Array<SupabaseCompetitionEntry & { roundId: string }>>([]);
+  const [studentSearch, setStudentSearch] = useState('');
+  const [selectedStudentProfile, setSelectedStudentProfile] = useState<UserProfile | null>(null);
+
+  // Export Questions Backup state
+  const [exportScope, setExportScope] = useState<'all' | 'subject' | 'topic'>('all');
+  const [exportSubject, setExportSubject] = useState<SubjectId>('biology');
+  const [exportTopicId, setExportTopicId] = useState<string>('');
+  const [exportFormat, setExportFormat] = useState<'json' | 'csv'>('csv');
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportNotice, setExportNotice] = useState('');
+
+  // Competition Pie Chart Thresholds state
+  const [compPassedMin, setCompPassedMin] = useState(60);
+  const [compAvgMin, setCompAvgMin] = useState(40);
+  const [compThresholdMsg, setCompThresholdMsg] = useState('');
+  const [compThresholdBusy, setCompThresholdBusy] = useState(false);
+
+  // Load real-time monitoring logs, CBT attempts, competition scores, and thresholds
+  useEffect(() => {
+    if (!isSupabaseConfigured) return;
+    let cancelled = false;
+    const loadMonitoring = () => {
+      if (cancelled || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+      void Promise.all([
+        supabaseFetchActivityLogs(60),
+        supabaseFetchAllAttemptsForAdmin(500),
+        supabaseFetchAllCompetitionScores(500),
+        supabaseFetchCompetitionThresholds(),
+      ]).then(([logs, atts, comp, thresh]) => {
+        if (cancelled) return;
+        setActivityLogs(logs);
+        setAllAttempts(atts);
+        setAllCompScores(comp);
+        setCompPassedMin(thresh.passedMinPct);
+        setCompAvgMin(thresh.averageMinPct);
+      });
+    };
+    loadMonitoring();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') loadMonitoring();
+    }, 10_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  // Prevent browser from accidentally opening a dropped PDF outside our dropzone when on Bulk Upload tab
+  useEffect(() => {
+    if (tab !== 'bulk') return;
+    const preventOpen = (e: DragEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('dragover', preventOpen);
+    window.addEventListener('drop', preventOpen);
+    return () => {
+      window.removeEventListener('dragover', preventOpen);
+      window.removeEventListener('drop', preventOpen);
+    };
+  }, [tab]);
 
   // AI generator state
   const [aiSubj, setAiSubj] = useState<SubjectId>('biology');
@@ -393,6 +482,32 @@ export function AdminDashboard({
   const closedPayments = payments.filter((p) => ['rejected', 'expired'].includes(p.status));
   const nowMs = Date.now();
   const activeUnlockedCount = entitlements.filter((e) => isEntitlementActive(e, nowMs)).length;
+  const studentAccounts = useMemo(
+    () =>
+      students.filter(
+        (s) => s.role !== 'admin' && (s.email || '').toLowerCase() !== 'solomonmarvelous01@gmail.com'
+      ),
+    [students]
+  );
+  const totalPaidStudents = useMemo(() => {
+    const paidKeys = new Set<string>();
+    const emailByUid = new Map<string, string>();
+    studentAccounts.forEach((s) => {
+      if (s.uid && s.email) emailByUid.set(s.uid, s.email.trim().toLowerCase());
+    });
+    approvedPayments.forEach((p) => {
+      const em = (p.studentEmail || '').trim().toLowerCase() || emailByUid.get(p.studentId);
+      paidKeys.add(em || p.studentId);
+    });
+    entitlements.forEach((e) => {
+      if (!isEntitlementActive(e, nowMs)) return;
+      const em = emailByUid.get(e.studentId);
+      paidKeys.add(em || e.studentId);
+    });
+    return paidKeys.size;
+  }, [approvedPayments, entitlements, nowMs, studentAccounts]);
+  const totalRegisteredCount = Math.max(studentAccounts.length, totalPaidStudents);
+  const leftToPayCount = Math.max(0, totalRegisteredCount - totalPaidStudents);
   const draftQuestions = questions.filter((q) => q.status === 'draft');
   const verifiedTotal = questions.filter((q) => q.sourceType === 'past_verified' && q.status === 'approved').length;
   const demoTotal = questions.filter((q) => q.sourceType === 'demo_sample' && q.status === 'approved').length;
@@ -936,36 +1051,79 @@ export function AdminDashboard({
     }
   };
 
-  const handleBulkPdfFile = async (file: File | null) => {
+  const handleSelectPdfFile = (file: File | null) => {
     setBulkMsg('');
     setBulkError('');
+    setPdfStorageNotice('');
     setBulkResult(null);
-    setBulkFileName(file?.name || '');
-    if (!file) return;
-    if (bulkMode === 'topic' && selectedBulkTopics.length === 0) {
-      setBulkError('Please tick at least 1 topic in Step 1 before uploading your PDF.');
+    if (!file) {
+      setSelectedPdfFile(null);
       setBulkFileName('');
       return;
     }
     if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
-      setBulkError('Please choose a .PDF file, or switch to the CSV / Excel tab.');
+      setBulkError('Please select a valid .PDF file, or switch to the CSV / Excel tab.');
+      setSelectedPdfFile(null);
       setBulkFileName('');
       return;
     }
     if (file.size > 8 * 1024 * 1024) {
       setBulkError('That PDF is larger than 8 MB. Split it into smaller parts or paste the text directly.');
+      setSelectedPdfFile(null);
       setBulkFileName('');
+      return;
+    }
+    setSelectedPdfFile(file);
+    setBulkFileName(file.name);
+  };
+
+  const handleBulkPdfFile = async (file: File | null) => {
+    setBulkMsg('');
+    setBulkError('');
+    setPdfStorageNotice('');
+    setBulkResult(null);
+    setBulkFileName(file?.name || '');
+    if (!file) return;
+    if (bulkMode === 'topic' && selectedBulkTopics.length === 0) {
+      setBulkError('Please select at least 1 topic in Step 1 before extracting your PDF.');
+      return;
+    }
+    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+      setBulkError('Please select a valid .PDF file, or switch to the CSV / Excel tab.');
+      return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      setBulkError('That PDF is larger than 8 MB. Split it into smaller parts or paste the text directly.');
       return;
     }
     setBulkPdfBusy(true);
     try {
+      // 1. Upload original PDF permanently to Supabase Storage when connected
+      let storedPathMsg = '';
+      if (isSupabaseConfigured) {
+        const up = await supabaseUploadStorageFile({
+          bucket: 'question-uploads',
+          file,
+          fileName: file.name,
+          folder: `pdfs/${bulkSubj}`,
+          contentType: 'application/pdf',
+        });
+        if (up.ok && up.path) {
+          storedPathMsg = `Archived to Supabase Storage (${up.path}).`;
+          setPdfStorageNotice(storedPathMsg);
+        }
+      }
+
+      // 2. Read file as base64 data URL and send to server parser
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Could not read file.'));
+        reader.onerror = () => reject(new Error('Could not read the selected PDF file.'));
         reader.readAsDataURL(file);
       });
-      const token = await getAuthIdToken();
+      const fbToken = await getAuthIdToken();
+      const sbToken = isSupabaseConfigured ? await supabaseGetValidAccessToken() : null;
+      const token = fbToken || sbToken;
       const resp = await fetch('/api/admin/parse-pdf', {
         method: 'POST',
         headers: {
@@ -977,10 +1135,18 @@ export function AdminDashboard({
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        setBulkError(
-          data.error || 'Could not read this PDF. Try pasting the questions in the Paste Questions tab.'
-        );
-        setBulkFileName('');
+        const errMsg =
+          data.error || 'Could not read this PDF. Try pasting the questions in the Paste Questions tab.';
+        setBulkError(errMsg);
+        if (isSupabaseConfigured) {
+          void supabaseLogActivity({
+            actorEmail,
+            action: 'pdf_parse_error',
+            targetId: file.name,
+            note: errMsg,
+            severity: 'error',
+          });
+        }
         return;
       }
       const subjName = getSubjectName(bulkSubj);
@@ -997,7 +1163,7 @@ export function AdminDashboard({
       });
       if (parsed.length === 0) {
         setBulkError(
-          `Read ${data.totalPages || 1} page(s) from "${file.name}", but could not find numbered questions with options A–D. Download our PDF Template to see the clean format, or paste the text in the Paste Questions tab.`
+          `Read ${data.totalPages || 1} page(s) from "${file.name}", but could not find numbered questions with options A–D. Download our PDF Template to verify the format, or use Paste Questions.`
         );
         return;
       }
@@ -1005,6 +1171,14 @@ export function AdminDashboard({
         parsed as unknown as Array<Record<string, unknown>>,
         `${file.name} (${data.totalPages || 1} pg PDF)`
       );
+      if (isSupabaseConfigured) {
+        void supabaseLogActivity({
+          actorEmail,
+          action: 'pdf_questions_extracted',
+          targetId: file.name,
+          note: `Extracted ${parsed.length} questions from ${file.name} (${data.totalPages || 1} pages). ${storedPathMsg}`,
+        });
+      }
     } catch {
       setBulkError('Could not process the PDF right now. Please try again or paste the text directly.');
       setBulkFileName('');
@@ -1273,6 +1447,7 @@ export function AdminDashboard({
         <div className="flex flex-wrap gap-1.5">
           {[
             { id: 'overview', label: 'Overview' },
+            { id: 'students', label: `Students (${totalRegisteredCount})` },
             {
               id: 'payments',
               label:
@@ -1324,6 +1499,267 @@ export function AdminDashboard({
       {/* OVERVIEW */}
       {tab === 'overview' && (
         <div className="mt-6 space-y-6">
+          {/* Live Student Registration & Payment Summary */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="rounded-2xl border-2 border-[#0B1F3A] bg-[#0B1F3A] p-4 text-white">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-[#FDE047]">
+                Total Registered
+              </div>
+              <div className="mt-1 font-display text-3xl font-extrabold tabular-nums">
+                {totalRegisteredCount}
+              </div>
+              <div className="mt-1 text-xs text-slate-200">
+                All student accounts registered on TopicEdge UTME
+              </div>
+            </div>
+            <div className="rounded-2xl border-2 border-emerald-500 bg-emerald-50 p-4">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-900">
+                Total Paid (Unlocked)
+              </div>
+              <div className="mt-1 font-display text-3xl font-extrabold text-emerald-950 tabular-nums">
+                {totalPaidStudents}
+              </div>
+              <div className="mt-1 text-xs text-emerald-900">
+                Students with verified payment &amp; unlocked questions
+              </div>
+            </div>
+            <div className="rounded-2xl border-2 border-amber-400 bg-amber-50 p-4">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-amber-900">
+                Left to Pay
+              </div>
+              <div className="mt-1 font-display text-3xl font-extrabold text-amber-950 tabular-nums">
+                {leftToPayCount}
+              </div>
+              <div className="mt-1 text-xs text-amber-900">
+                Registered students who have not paid yet
+              </div>
+            </div>
+          </div>
+
+          {/* General System Monitoring Metrics (Real Database Records) */}
+          {(() => {
+            const startOfToday = new Date();
+            startOfToday.setHours(0, 0, 0, 0);
+            const todayStartMs = startOfToday.getTime();
+            const dayAgoMs = Date.now() - 24 * 60 * 60 * 1000;
+            const todayRegs = studentAccounts.filter((s) => (s.createdAt || 0) >= todayStartMs);
+            const last24hRegs = studentAccounts.filter((s) => (s.createdAt || 0) >= dayAgoMs);
+            const activeStudentIds = new Set<string>([
+              ...allAttempts.map((a) => a.studentId),
+              ...payments.filter((p) => p.status === 'approved').map((p) => p.studentId),
+              ...allCompScores.map((c) => c.uid),
+            ]);
+            const uniqueCompParticipants = new Set(allCompScores.map((c) => c.uid)).size;
+            const errorLogs = activityLogs.filter((l) => l.severity === 'error');
+            const recentRegs = [...studentAccounts]
+              .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+              .slice(0, 12);
+
+            return (
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
+                  <div className="rounded-xl border border-[#CBD5E1] bg-white p-3.5">
+                    <div className="text-[10px] font-bold uppercase text-[#64748B]">Active Students</div>
+                    <div className="mt-1 font-display text-2xl font-extrabold text-[#0B1F3A] tabular-nums">
+                      {activeStudentIds.size}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5">
+                    <div className="text-[10px] font-bold uppercase text-emerald-900">Registered Today</div>
+                    <div className="mt-1 font-display text-2xl font-extrabold text-emerald-950 tabular-nums">
+                      {todayRegs.length}
+                    </div>
+                    <div className="text-[10px] text-emerald-800">{last24hRegs.length} in last 24h</div>
+                  </div>
+                  <div className="rounded-xl border border-[#CBD5E1] bg-white p-3.5">
+                    <div className="text-[10px] font-bold uppercase text-[#64748B]">Questions Uploaded</div>
+                    <div className="mt-1 font-display text-2xl font-extrabold text-[#0B1F3A] tabular-nums">
+                      {questions.length}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-[#CBD5E1] bg-white p-3.5">
+                    <div className="text-[10px] font-bold uppercase text-[#64748B]">Subjects / Topics</div>
+                    <div className="mt-1 font-display text-2xl font-extrabold text-[#0B1F3A] tabular-nums">
+                      {subjects.length} / {topics.length}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-[#CBD5E1] bg-white p-3.5">
+                    <div className="text-[10px] font-bold uppercase text-[#64748B]">CBT Attempts</div>
+                    <div className="mt-1 font-display text-2xl font-extrabold text-[#0B1F3A] tabular-nums">
+                      {allAttempts.length}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5">
+                    <div className="text-[10px] font-bold uppercase text-amber-900">Competition Players</div>
+                    <div className="mt-1 font-display text-2xl font-extrabold text-amber-950 tabular-nums">
+                      {uniqueCompParticipants}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Live Recent Registrations Table with Exact Timestamps (updates in real time) */}
+                <div className="rounded-2xl border border-[#CBD5E1] bg-white overflow-hidden">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] px-5 py-3.5 bg-[#F8FAFC]">
+                    <div>
+                      <h3 className="flex items-center gap-2 font-display text-sm font-bold text-[#0B1F3A]">
+                        <Users className="h-4 w-4 text-[#D4A017]" />
+                        Recent Student Registrations (Live)
+                      </h3>
+                      <p className="text-[11px] text-[#64748B]">
+                        Exact date and time recorded to the second. Updates automatically as new students register.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setTab('students')}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#0B1F3A] px-3 py-1.5 text-xs font-bold text-[#FDE047] hover:bg-[#132E54]"
+                    >
+                      Manage All Students <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  {recentRegs.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-[#64748B]">
+                      No student registrations recorded yet.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-[#F8FAFC] text-[10px] font-bold uppercase text-[#64748B] border-b border-[#E2E8F0]">
+                          <tr>
+                            <th className="px-4 py-2.5">Student Name</th>
+                            <th className="px-4 py-2.5">Email Address</th>
+                            <th className="px-4 py-2.5">WhatsApp</th>
+                            <th className="px-4 py-2.5">Exact Registration Time</th>
+                            <th className="px-4 py-2.5 text-right">Profile</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#E2E8F0]">
+                          {recentRegs.map((st) => (
+                            <tr key={st.uid} className="hover:bg-[#F8FAFC]">
+                              <td className="px-4 py-2.5 font-bold text-[#0B1F3A] whitespace-nowrap">
+                                {st.fullName}
+                              </td>
+                              <td className="px-4 py-2.5 text-[#334155] whitespace-nowrap">
+                                {st.email}
+                              </td>
+                              <td className="px-4 py-2.5 font-mono text-[#334155] whitespace-nowrap">
+                                {st.whatsapp || '—'}
+                              </td>
+                              <td className="px-4 py-2.5 font-mono text-[#475569] whitespace-nowrap tabular-nums">
+                                {st.createdAt
+                                  ? new Date(st.createdAt).toLocaleString('en-NG', {
+                                      month: 'short',
+                                      day: 'numeric',
+                                      year: 'numeric',
+                                      hour: 'numeric',
+                                      minute: '2-digit',
+                                      second: '2-digit',
+                                      hour12: true,
+                                    })
+                                  : '—'}
+                              </td>
+                              <td className="px-4 py-2.5 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedStudentProfile(st)}
+                                  className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
+                                >
+                                  View
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Recent Activities & Errors Feed */}
+                <div className="grid gap-4 lg:grid-cols-2">
+                  <div className="rounded-2xl border border-[#CBD5E1] bg-white p-4">
+                    <h3 className="flex items-center gap-2 font-display text-sm font-bold text-[#0B1F3A] mb-3">
+                      <Activity className="h-4 w-4 text-emerald-700" />
+                      Recent Platform Activity ({activityLogs.length + auditLogs.length})
+                    </h3>
+                    <div className="max-h-56 overflow-y-auto space-y-2 pr-1">
+                      {activityLogs.length === 0 && auditLogs.length === 0 ? (
+                        <p className="text-xs text-[#64748B]">No recent activities logged yet.</p>
+                      ) : (
+                        [
+                          ...activityLogs.slice(0, 15).map((l) => ({
+                            id: l.id,
+                            title: l.action.replace(/_/g, ' '),
+                            note: l.note,
+                            at: l.createdAt,
+                            severity: l.severity,
+                          })),
+                          ...auditLogs.slice(0, 10).map((a) => ({
+                            id: a.id,
+                            title: a.action,
+                            note: a.note,
+                            at: a.createdAt,
+                            severity: 'info' as const,
+                          })),
+                        ]
+                          .sort((a, b) => b.at - a.at)
+                          .slice(0, 15)
+                          .map((item) => (
+                            <div
+                              key={item.id}
+                              className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 text-xs"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-bold capitalize text-[#0B1F3A]">
+                                  {item.title}
+                                </span>
+                                <span className="text-[10px] font-mono text-[#64748B] tabular-nums">
+                                  {new Date(item.at).toLocaleTimeString([], {
+                                    hour: 'numeric',
+                                    minute: '2-digit',
+                                    second: '2-digit',
+                                  })}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 text-[11px] text-[#475569]">{item.note}</p>
+                            </div>
+                          ))
+                      )}
+                    </div>
+                  </div>
+                  <div className="rounded-2xl border border-[#CBD5E1] bg-white p-4">
+                    <h3 className="flex items-center gap-2 font-display text-sm font-bold text-[#0B1F3A] mb-3">
+                      <AlertTriangle className="h-4 w-4 text-red-600" />
+                      Database &amp; Upload Errors ({errorLogs.length})
+                    </h3>
+                    <div className="max-h-56 overflow-y-auto space-y-2 pr-1">
+                      {errorLogs.length === 0 ? (
+                        <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs font-semibold text-emerald-900">
+                          No database or upload errors reported.
+                        </div>
+                      ) : (
+                        errorLogs.map((e) => (
+                          <div
+                            key={e.id}
+                            className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-900"
+                          >
+                            <div className="flex items-center justify-between gap-2 font-bold">
+                              <span>{e.action.replace(/_/g, ' ')}</span>
+                              <span className="font-mono text-[10px]">
+                                {new Date(e.createdAt).toLocaleString()}
+                              </span>
+                            </div>
+                            <p className="mt-0.5 text-[11px]">{e.note}</p>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
           {/* Primary Clickable KPI Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
             <button
@@ -2170,9 +2606,316 @@ export function AdminDashboard({
         </div>
       )}
 
+      {/* STUDENTS MANAGEMENT TAB */}
+      {tab === 'students' && (() => {
+        const q = studentSearch.trim().toLowerCase();
+        const filteredStudents = [...studentAccounts]
+          .filter((s) =>
+            !q
+              ? true
+              : s.fullName.toLowerCase().includes(q) ||
+                s.email.toLowerCase().includes(q) ||
+                (s.whatsapp || '').toLowerCase().includes(q) ||
+                (s.studentCode || '').toLowerCase().includes(q)
+          )
+          .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+        return (
+          <div className="mt-6 space-y-4">
+            <div className="rounded-2xl border border-[#CBD5E1] bg-white p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-lg font-bold text-[#0B1F3A]">
+                    Registered Students ({filteredStudents.length})
+                  </h2>
+                  <p className="text-xs text-[#64748B]">
+                    Search students by name, email, WhatsApp number, or ID. Inspect practice attempts,
+                    competition scores, and unlocked subjects.
+                  </p>
+                </div>
+                <div className="relative w-full sm:w-72">
+                  <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[#94A3B8]" />
+                  <input
+                    type="text"
+                    value={studentSearch}
+                    onChange={(e) => setStudentSearch(e.target.value)}
+                    placeholder="Search name, email, or phone..."
+                    className="w-full rounded-lg border border-[#CBD5E1] py-2 pl-9 pr-3 text-xs focus:border-[#0B1F3A] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="overflow-x-auto rounded-xl border border-[#E2E8F0]">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-[#F8FAFC] text-[10px] font-bold uppercase text-[#64748B] border-b border-[#E2E8F0]">
+                    <tr>
+                      <th className="px-4 py-3">Student</th>
+                      <th className="px-4 py-3">Email &amp; WhatsApp</th>
+                      <th className="px-4 py-3">Registered On</th>
+                      <th className="px-4 py-3">Unlocked</th>
+                      <th className="px-4 py-3">Attempts / Comp</th>
+                      <th className="px-4 py-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E2E8F0]">
+                    {filteredStudents.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="px-4 py-8 text-center text-[#64748B]">
+                          No matching students found.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredStudents.map((st) => {
+                        const unlocked = entitlements.filter(
+                          (e) => e.studentId === st.uid && isEntitlementActive(e, Date.now())
+                        );
+                        const stAttempts = allAttempts.filter((a) => a.studentId === st.uid);
+                        const stComps = allCompScores.filter((c) => c.uid === st.uid);
+                        return (
+                          <tr key={st.uid} className="hover:bg-[#F8FAFC]">
+                            <td className="px-4 py-3">
+                              <div className="font-bold text-[#0B1F3A]">{st.fullName}</div>
+                              <div className="font-mono text-[10px] text-[#64748B]">
+                                {st.studentCode}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3">
+                              <div className="text-[#334155]">{st.email}</div>
+                              <div className="font-mono text-[11px] text-[#64748B]">
+                                {st.whatsapp || '—'}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 font-mono text-[#475569] whitespace-nowrap tabular-nums">
+                              {st.createdAt
+                                ? new Date(st.createdAt).toLocaleString('en-NG', {
+                                    month: 'short',
+                                    day: 'numeric',
+                                    year: 'numeric',
+                                    hour: 'numeric',
+                                    minute: '2-digit',
+                                    second: '2-digit',
+                                    hour12: true,
+                                  })
+                                : '—'}
+                            </td>
+                            <td className="px-4 py-3">
+                              <span
+                                className={`inline-block rounded-md px-2 py-0.5 text-[10px] font-bold ${
+                                  unlocked.length > 0
+                                    ? 'bg-emerald-100 text-emerald-900'
+                                    : 'bg-amber-100 text-amber-900'
+                                }`}
+                              >
+                                {unlocked.length > 0
+                                  ? `${unlocked.length} Subject${unlocked.length === 1 ? '' : 's'} Open`
+                                  : 'Unpaid'}
+                              </span>
+                            </td>
+                            <td className="px-4 py-3 font-mono tabular-nums text-[#334155]">
+                              {stAttempts.length} CBT · {stComps.length} Comp
+                            </td>
+                            <td className="px-4 py-3 text-right">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedStudentProfile(st)}
+                                className="rounded-lg bg-[#0B1F3A] px-3 py-1.5 text-[11px] font-bold text-[#FDE047] hover:bg-[#132E54]"
+                              >
+                                View Profile
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* QUESTIONS */}
       {tab === 'questions' && (
         <div className="mt-6 space-y-5">
+          {/* Admin Question Bank Export & Backup */}
+          <div className="rounded-2xl border border-[#CBD5E1] bg-white p-4 sm:p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="flex items-center gap-2 font-display text-sm font-bold text-[#0B1F3A]">
+                  <Database className="h-4 w-4 text-[#D4A017]" />
+                  Export &amp; Back Up Question Bank (Supabase Cloud)
+                </h3>
+                <p className="text-[11px] text-[#64748B]">
+                  Export all questions, a single subject, or a single topic in CSV or JSON format,
+                  including options A–D, answers, explanations, metadata, and image references.
+                </p>
+              </div>
+            </div>
+            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+              <select
+                value={exportScope}
+                onChange={(e) => setExportScope(e.target.value as 'all' | 'subject' | 'topic')}
+                className="rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-3 py-2 text-xs font-semibold"
+              >
+                <option value="all">All Questions</option>
+                <option value="subject">Single Subject</option>
+                <option value="topic">Single Topic</option>
+              </select>
+              {exportScope !== 'all' && (
+                <select
+                  value={exportSubject}
+                  onChange={(e) => {
+                    const nextSubj = e.target.value as SubjectId;
+                    setExportSubject(nextSubj);
+                    const firstT = topics.find((t) => t.subjectId === nextSubj);
+                    setExportTopicId(firstT?.id || '');
+                  }}
+                  className="rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-3 py-2 text-xs font-semibold"
+                >
+                  {subjects.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {exportScope === 'topic' && (
+                <select
+                  value={exportTopicId}
+                  onChange={(e) => setExportTopicId(e.target.value)}
+                  className="rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-3 py-2 text-xs font-semibold"
+                >
+                  {topics
+                    .filter((t) => t.subjectId === exportSubject)
+                    .map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                </select>
+              )}
+              <select
+                value={exportFormat}
+                onChange={(e) => setExportFormat(e.target.value as 'json' | 'csv')}
+                className="rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-3 py-2 text-xs font-semibold"
+              >
+                <option value="csv">CSV Spreadsheet</option>
+                <option value="json">JSON Backup</option>
+              </select>
+              <button
+                type="button"
+                disabled={exportBusy}
+                onClick={async () => {
+                  setExportBusy(true);
+                  setExportNotice('');
+                  try {
+                    const sourceList = isSupabaseConfigured
+                      ? await supabaseFetchAllQuestions()
+                      : questions;
+                    const pool = sourceList.length > 0 ? sourceList : questions;
+                    const filtered = pool.filter((q) => {
+                      if (exportScope === 'subject') return q.subjectId === exportSubject;
+                      if (exportScope === 'topic')
+                        return (
+                          q.subjectId === exportSubject &&
+                          (!exportTopicId || q.topicId === exportTopicId)
+                        );
+                      return true;
+                    });
+                    if (filtered.length === 0) {
+                      setExportNotice('No questions found for that selection.');
+                      return;
+                    }
+                    const stamp = new Date().toISOString().slice(0, 10);
+                    const fileSlug = `TopicEdge_${exportScope}_${stamp}`;
+                    if (exportFormat === 'json') {
+                      const blob = new Blob([JSON.stringify(filtered, null, 2)], {
+                        type: 'application/json',
+                      });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `${fileSlug}.json`;
+                      a.click();
+                      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+                    } else {
+                      const headers = [
+                        'id',
+                        'subjectId',
+                        'topicId',
+                        'subtopic',
+                        'text',
+                        'optionA',
+                        'optionB',
+                        'optionC',
+                        'optionD',
+                        'correctAnswer',
+                        'explanation',
+                        'examYear',
+                        'sourceType',
+                        'difficulty',
+                        'status',
+                        'imageUrl',
+                        'createdAt',
+                      ];
+                      const esc = (v: unknown) =>
+                        `"${String(v ?? '').replace(/"/g, '""')}"`;
+                      const rows = filtered.map((q) =>
+                        [
+                          q.id,
+                          q.subjectId,
+                          q.topicId,
+                          q.subtopic,
+                          q.text,
+                          q.options?.A || '',
+                          q.options?.B || '',
+                          q.options?.C || '',
+                          q.options?.D || '',
+                          q.correctAnswer,
+                          q.explanation,
+                          q.examYear ?? '',
+                          q.sourceType,
+                          q.difficulty,
+                          q.status,
+                          q.imageUrl || '',
+                          q.createdAt ? new Date(q.createdAt).toISOString() : '',
+                        ]
+                          .map(esc)
+                          .join(',')
+                      );
+                      const csv = [headers.join(','), ...rows].join('\n');
+                      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `${fileSlug}.csv`;
+                      a.click();
+                      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+                    }
+                    setExportNotice(
+                      `Exported ${filtered.length} question(s) as ${exportFormat.toUpperCase()} (${fileSlug}.${exportFormat}).`
+                    );
+                  } catch {
+                    setExportNotice('Could not export questions right now. Please try again.');
+                  } finally {
+                    setExportBusy(false);
+                  }
+                }}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0B1F3A] px-4 py-2 text-xs font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
+              >
+                {exportBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                Export Questions
+              </button>
+            </div>
+            {exportNotice && (
+              <div className="text-xs font-semibold text-emerald-800">{exportNotice}</div>
+            )}
+          </div>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap gap-2">
               <select
@@ -2326,7 +3069,7 @@ export function AdminDashboard({
                   type="button"
                   disabled={generatingExpBusy}
                   onClick={() => void handleGenerateExplanationsForList(filteredMissingExpQs)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-2 text-xs font-bold text-indigo-800 hover:bg-indigo-100 disabled:opacity-60"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-[#EEF2F7] px-3 py-2 text-xs font-bold text-[#0B1F3A] hover:bg-[#E2E8F0] disabled:opacity-60"
                 >
                   <Sparkles className={`h-3.5 w-3.5 ${generatingExpBusy ? 'animate-pulse' : ''}`} />
                   {generatingExpBusy
@@ -2811,7 +3554,7 @@ export function AdminDashboard({
                             uploadInfo.bucket === 'today'
                               ? 'bg-sky-100 text-sky-900 border border-sky-300'
                               : uploadInfo.bucket === 'yesterday'
-                              ? 'bg-indigo-50 text-indigo-900 border border-indigo-200'
+                              ? 'bg-amber-50 text-amber-900 border border-amber-200'
                               : 'bg-slate-100 text-slate-700 border border-slate-200'
                           }`}
                         >
@@ -3012,7 +3755,7 @@ export function AdminDashboard({
                         type="button"
                         disabled={singleExpBusyId === q.id || generatingExpBusy}
                         onClick={() => void handleGenerateExplanationsForList([q], q.id)}
-                        className="inline-flex items-center gap-1 rounded border border-indigo-300 bg-indigo-50 px-2.5 py-1.5 text-xs font-bold text-indigo-800 hover:bg-indigo-100 disabled:opacity-60"
+                        className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-[#EEF2F7] px-2.5 py-1.5 text-xs font-bold text-[#0B1F3A] hover:bg-[#E2E8F0] disabled:opacity-60"
                       >
                         <Sparkles className="h-3.5 w-3.5" />
                         {singleExpBusyId === q.id ? 'Writing…' : 'Add Reason'}
@@ -3254,9 +3997,9 @@ export function AdminDashboard({
                 </p>
               </div>
             ) : bulkMode === 'ai-sort' ? (
-              <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-4 space-y-4">
-                <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-indigo-950">
-                  <Wand2 className="h-4 w-4 text-indigo-700" />
+              <div className="rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] p-4 space-y-4">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-[#0B1F3A]">
+                  <Wand2 className="h-4 w-4 text-[#D4A017]" />
                   <span>
                     Step 1: AI Auto-Sort Mode — Just pick the Subject &amp; upload your mixed questions!
                   </span>
@@ -3306,7 +4049,7 @@ export function AdminDashboard({
                     </select>
                   </div>
                 </div>
-                <p className="text-[11px] text-indigo-900 leading-relaxed">
+                <p className="text-[11px] text-[#334155] leading-relaxed">
                   You do <strong>not</strong> need to tick any topics. Upload a mixed PDF, pasted text, or spreadsheet for{' '}
                   <strong>{getSubjectName(bulkSubj)}</strong> — AI will read every question and sort it into the best-matching topic among all{' '}
                   <strong>{bulkSubjectTopics.length} {getSubjectName(bulkSubj)} syllabus topics</strong> automatically. You can review or change any question&apos;s topic before saving.
@@ -3429,33 +4172,109 @@ export function AdminDashboard({
               </div>
 
               {bulkInputTab === 'pdf' && (
-                <div className="space-y-2 rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] p-4">
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setPdfDragActive(true);
+                  }}
+                  onDragLeave={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setPdfDragActive(false);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setPdfDragActive(false);
+                    const dropped = e.dataTransfer.files?.[0] || null;
+                    handleSelectPdfFile(dropped);
+                  }}
+                  className={`space-y-3 rounded-xl border-2 border-dashed p-5 transition ${
+                    pdfDragActive
+                      ? 'border-[#D4A017] bg-[#FFFDF5]'
+                      : 'border-[#CBD5E1] bg-[#F8FAFC]'
+                  }`}
+                >
+                  <input
+                    ref={pdfInputRef}
+                    type="file"
+                    accept="application/pdf,.pdf"
+                    disabled={bulkPdfBusy}
+                    onChange={(e) => {
+                      const picked = e.target.files?.[0] || null;
+                      handleSelectPdfFile(picked);
+                      e.target.value = '';
+                    }}
+                    className="sr-only"
+                  />
+
                   <div className="flex flex-wrap items-center gap-3">
-                    <label
-                      className={`inline-flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-[#0B1F3A] bg-white px-4 py-3 text-xs font-bold text-[#0B1F3A] hover:bg-[#EEF2F7] ${
-                        bulkPdfBusy ? 'opacity-60 pointer-events-none' : ''
-                      }`}
+                    <button
+                      type="button"
+                      disabled={bulkPdfBusy}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        pdfInputRef.current?.click();
+                      }}
+                      className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-[#0B1F3A] bg-white px-4 py-3 text-xs font-bold text-[#0B1F3A] shadow-sm hover:bg-[#EEF2F7] disabled:opacity-60"
                     >
-                      <Upload className="h-4 w-4" />
-                      {bulkPdfBusy
-                        ? 'Reading PDF pages…'
-                        : bulkFileName
-                        ? `Selected: ${bulkFileName}`
-                        : 'Choose Your .PDF Question Sheet'}
-                      <input
-                        type="file"
-                        accept=".pdf,application/pdf"
-                        disabled={bulkPdfBusy}
-                        onChange={(e) => {
-                          handleBulkPdfFile(e.target.files?.[0] || null);
-                          e.target.value = '';
-                        }}
-                        className="hidden"
-                      />
-                    </label>
+                      <Upload className="h-4 w-4 text-[#D4A017]" />
+                      {selectedPdfFile ? 'Change PDF File' : 'Select PDF Question Sheet'}
+                    </button>
+                    <span className="text-[11px] font-medium text-[#64748B]">
+                      or drag and drop your .PDF file here (up to 8 MB — selects &amp; imports without opening a PDF viewer)
+                    </span>
                   </div>
+
+                  {selectedPdfFile && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-300 bg-emerald-50 p-3.5">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <FileText className="h-5 w-5 shrink-0 text-emerald-700" />
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-bold text-emerald-950">
+                            {selectedPdfFile.name}
+                          </div>
+                          <div className="text-[11px] font-semibold text-emerald-800">
+                            Selected &amp; ready to extract · {(selectedPdfFile.size / 1024).toFixed(1)} KB
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={bulkPdfBusy}
+                          onClick={() => handleSelectPdfFile(null)}
+                          className="rounded-lg border border-emerald-300 bg-white px-3 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
+                        >
+                          Remove
+                        </button>
+                        <button
+                          type="button"
+                          disabled={bulkPdfBusy}
+                          onClick={() => void handleBulkPdfFile(selectedPdfFile)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-4 py-2 text-xs font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
+                        >
+                          {bulkPdfBusy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Upload className="h-3.5 w-3.5" />
+                          )}
+                          {bulkPdfBusy ? 'Processing PDF...' : 'Upload & Extract Questions'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {pdfStorageNotice && (
+                    <div className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-[11px] font-semibold text-sky-900">
+                      {pdfStorageNotice}
+                    </div>
+                  )}
+
                   <p className="text-[11px] text-[#64748B]">
-                    Works with typed or exported digital PDFs (up to 8 MB). Use <strong>Topic: Topic Name</strong> headings to sort questions into multiple selected topics automatically. PDF import reads <strong>text only</strong> — for questions that include diagrams or pictures, click <strong>Add Image</strong> on that question inside the <strong>Questions</strong> tab after importing.
+                    Works with typed or exported digital PDFs on mobile phones, tablets, and desktop browsers. Use <strong>Topic: Topic Name</strong> headings to sort questions automatically. For questions with diagrams, click <strong>Add Image</strong> inside the <strong>Questions</strong> tab after importing.
                   </p>
                 </div>
               )}
@@ -3543,8 +4362,8 @@ export function AdminDashboard({
             )}
 
             {aiSortingBusy && (
-              <div className="flex items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-xs font-bold text-indigo-900">
-                <Wand2 className="h-4 w-4 animate-pulse text-indigo-700" />
+              <div className="flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs font-bold text-[#0B1F3A]">
+                <Wand2 className="h-4 w-4 animate-pulse text-[#D4A017]" />
                 <span>{aiSortProgress || 'AI is sorting questions into matching topics…'}</span>
               </div>
             )}
@@ -3563,7 +4382,7 @@ export function AdminDashboard({
                       type="button"
                       disabled={aiSortingBusy}
                       onClick={() => void runAiAutoSortTopics(bulkResult.validQuestions, bulkSubj)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-800 disabled:opacity-50"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3 py-1.5 text-xs font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
                     >
                       <Wand2 className="h-3.5 w-3.5" />
                       {aiSortingBusy ? 'AI Sorting…' : 'AI Auto-Sort Topics Now'}
@@ -3685,7 +4504,7 @@ export function AdminDashboard({
                                         return { ...prev, validQuestions: nextValid };
                                       });
                                     }}
-                                    className="max-w-[260px] rounded border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] font-bold text-[#0B1F3A] focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                                    className="max-w-[260px] rounded border border-[#CBD5E1] bg-[#F8FAFC] px-2 py-1 text-[11px] font-bold text-[#0B1F3A] focus:outline-none focus:ring-1 focus:ring-[#D4A017]"
                                   >
                                     {subjTopics.map((tp) => (
                                       <option key={tp.id} value={tp.id}>
@@ -4674,6 +5493,79 @@ export function AdminDashboard({
       {/* SETTINGS & STUDENTS */}
       {tab === 'settings' && (
         <div className="mt-6 space-y-6">
+          {/* Competition Performance Pie Chart Score Boundaries */}
+          <div className="rounded-2xl border border-[#CBD5E1] bg-white p-6 space-y-4">
+            <h2 className="flex items-center gap-2 font-display text-lg font-bold text-[#0B1F3A]">
+              <BarChart3 className="h-5 w-5 text-[#D4A017]" />
+              Competition Analytics Boundaries (Pie Chart)
+            </h2>
+            <p className="text-xs text-[#64748B]">
+              Configure the percentage cutoffs used to classify Saturday competition scores as
+              <strong> Passed</strong>, <strong>Average</strong>, or <strong>Failed</strong> on the
+              student-visible performance pie chart.
+            </p>
+            <div className="grid gap-4 sm:grid-cols-3 sm:items-end">
+              <div>
+                <label className="block text-xs font-bold text-[#475569] mb-1">
+                  Passed Minimum (%)
+                </label>
+                <input
+                  type="number"
+                  min={20}
+                  max={100}
+                  value={compPassedMin}
+                  onChange={(e) => setCompPassedMin(Number(e.target.value) || 60)}
+                  className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm font-mono font-bold"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-[#475569] mb-1">
+                  Average Minimum (%)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={Math.max(10, compPassedMin - 1)}
+                  value={compAvgMin}
+                  onChange={(e) => setCompAvgMin(Number(e.target.value) || 40)}
+                  className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm font-mono font-bold"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={compThresholdBusy}
+                onClick={async () => {
+                  const safePassed = Math.max(20, Math.min(100, compPassedMin));
+                  const safeAvg = Math.max(0, Math.min(safePassed - 1, compAvgMin));
+                  setCompThresholdBusy(true);
+                  setCompThresholdMsg('');
+                  const res = await supabaseSaveCompetitionThresholds({
+                    passedMinPct: safePassed,
+                    averageMinPct: safeAvg,
+                  });
+                  setCompThresholdBusy(false);
+                  if (res.ok) {
+                    setCompPassedMin(safePassed);
+                    setCompAvgMin(safeAvg);
+                    setCompThresholdMsg(
+                      `Saved! Passed ≥ ${safePassed}%, Average ${safeAvg}%–${(safePassed - 0.1).toFixed(1)}%, Failed < ${safeAvg}%.`
+                    );
+                  } else {
+                    setCompThresholdMsg(
+                      res.error || 'Could not save boundaries. Ensure platform_settings SQL migration has been run.'
+                    );
+                  }
+                }}
+                className="rounded-lg bg-[#0B1F3A] px-4 py-2.5 text-xs font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
+              >
+                {compThresholdBusy ? 'Saving...' : 'Save Pie Chart Thresholds'}
+              </button>
+            </div>
+            {compThresholdMsg && (
+              <p className="text-xs font-semibold text-emerald-800">{compThresholdMsg}</p>
+            )}
+          </div>
+
           {/* 4-Digit Admin PIN Security */}
           <div className="rounded-2xl border border-[#CBD5E1] bg-white p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -5571,6 +6463,214 @@ export function AdminDashboard({
                     />
                   </label>
                 </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Student Profile & Performance Modal */}
+      {selectedStudentProfile && (() => {
+        const st = selectedStudentProfile;
+        const stUnlocks = entitlements.filter((e) => e.studentId === st.uid && e.active);
+        const stAttempts = allAttempts.filter((a) => a.studentId === st.uid);
+        const stComps = allCompScores.filter((c) => c.uid === st.uid);
+        const avgAcc = stAttempts.length
+          ? Math.round(stAttempts.reduce((sum, a) => sum + a.percentage, 0) / stAttempts.length)
+          : 0;
+        const regStr = st.createdAt
+          ? new Date(st.createdAt).toLocaleString('en-NG', {
+              year: 'numeric',
+              month: 'short',
+              day: 'numeric',
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit',
+              hour12: true,
+            })
+          : '—';
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/65 p-4 backdrop-blur-sm"
+            role="dialog"
+            aria-modal="true"
+            onClick={() => setSelectedStudentProfile(null)}
+          >
+            <div
+              className="my-auto w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-[#CBD5E1] bg-white p-5 sm:p-6 shadow-2xl space-y-5"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3 border-b border-[#E2E8F0] pb-4">
+                <div>
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#B48A10]">
+                    Student Profile
+                  </span>
+                  <h3 className="font-display text-xl font-extrabold text-[#0B1F3A]">
+                    {st.fullName || 'Student'}
+                  </h3>
+                  <p className="text-xs text-[#64748B]">{st.email}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedStudentProfile(null)}
+                  className="rounded-lg border border-[#CBD5E1] p-1.5 text-[#475569] hover:bg-[#F1F5F9]"
+                  aria-label="Close student profile"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3">
+                  <div className="text-[10px] font-bold uppercase text-[#64748B]">Student Code</div>
+                  <div className="mt-0.5 font-mono font-bold text-[#0B1F3A]">{st.studentCode || '—'}</div>
+                </div>
+                <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3">
+                  <div className="text-[10px] font-bold uppercase text-[#64748B]">WhatsApp</div>
+                  <div className="mt-0.5 font-mono font-semibold text-[#0B1F3A]">
+                    {st.whatsapp || '—'}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3 sm:col-span-2">
+                  <div className="text-[10px] font-bold uppercase text-[#64748B]">Registered At</div>
+                  <div className="mt-0.5 font-semibold text-[#0B1F3A]">{regStr}</div>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="font-display text-sm font-bold text-[#0B1F3A]">
+                    Unlocked Subjects ({stUnlocks.length}/{subjects.length})
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      subjects.forEach((sub) =>
+                        onGrantManualEntitlement(
+                          st.uid,
+                          sub.id,
+                          `Unlocked all ${subjects.length} subjects for ${st.fullName}`
+                        )
+                      );
+                      setActionBanner(`Unlocked all ${subjects.length} subjects for ${st.fullName}.`);
+                    }}
+                    className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-700"
+                  >
+                    Grant All 5 Subjects
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {subjects.map((sub) => {
+                    const isUnlocked = stUnlocks.some((e) => e.subjectId === sub.id);
+                    return (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        onClick={() => {
+                          if (!isUnlocked) {
+                            onGrantManualEntitlement(st.uid, sub.id, `Manual grant for ${st.fullName}`);
+                            setActionBanner(`Unlocked ${sub.name} for ${st.fullName}.`);
+                          }
+                        }}
+                        className={`rounded-lg border px-3 py-1.5 text-xs font-bold ${
+                          isUnlocked
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                            : 'border-[#CBD5E1] bg-white text-[#475569] hover:bg-[#FEF9C3]'
+                        }`}
+                      >
+                        {isUnlocked ? '✓ ' : '+ '}
+                        {sub.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <h4 className="font-display text-sm font-bold text-[#0B1F3A]">
+                  CBT &amp; Practice Attempts ({stAttempts.length} · Avg {avgAcc}%)
+                </h4>
+                {stAttempts.length === 0 ? (
+                  <p className="rounded-xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-3 text-xs text-[#64748B]">
+                    No practice or CBT attempts recorded yet for this student.
+                  </p>
+                ) : (
+                  <div className="max-h-48 overflow-y-auto rounded-xl border border-[#E2E8F0]">
+                    <table className="w-full text-left text-xs">
+                      <thead className="sticky top-0 bg-[#F6F8FB] uppercase text-[#475569]">
+                        <tr>
+                          <th className="px-3 py-2">Subject</th>
+                          <th className="px-3 py-2">Mode</th>
+                          <th className="px-3 py-2">Score</th>
+                          <th className="px-3 py-2">Date</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E2E8F0]">
+                        {stAttempts.slice(0, 20).map((att) => (
+                          <tr key={att.id}>
+                            <td className="px-3 py-2 font-semibold capitalize text-[#0B1F3A]">
+                              {att.subjectId}
+                            </td>
+                            <td className="px-3 py-2 uppercase text-[#64748B]">{att.mode}</td>
+                            <td className="px-3 py-2 font-mono font-bold text-[#0B1F3A]">
+                              {att.correct}/{att.total} ({Math.round(att.percentage)}%)
+                            </td>
+                            <td className="px-3 py-2 text-[#64748B]">
+                              {new Date(att.createdAt).toLocaleString()}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                <h4 className="font-display text-sm font-bold text-[#0B1F3A]">
+                  Weekly Competition Records ({stComps.length})
+                </h4>
+                {stComps.length === 0 ? (
+                  <p className="rounded-xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-3 text-xs text-[#64748B]">
+                    No Saturday competition submissions recorded yet for this student.
+                  </p>
+                ) : (
+                  <div className="max-h-44 overflow-y-auto rounded-xl border border-[#E2E8F0]">
+                    <table className="w-full text-left text-xs">
+                      <thead className="sticky top-0 bg-[#F6F8FB] uppercase text-[#475569]">
+                        <tr>
+                          <th className="px-3 py-2">Round</th>
+                          <th className="px-3 py-2">Score</th>
+                          <th className="px-3 py-2">Time</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E2E8F0]">
+                        {stComps.slice(0, 15).map((comp, idx) => (
+                          <tr key={`${comp.roundId}-${idx}`}>
+                            <td className="px-3 py-2 font-mono text-[#0B1F3A]">{comp.roundId}</td>
+                            <td className="px-3 py-2 font-mono font-bold text-[#0B1F3A]">
+                              {comp.scoreOver400}/400 ({comp.correct}/{comp.total})
+                            </td>
+                            <td className="px-3 py-2 font-mono text-[#64748B]">
+                              {Math.floor((comp.timeUsedSec || 0) / 60)}m {(comp.timeUsedSec || 0) % 60}s
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex justify-end border-t border-[#E2E8F0] pt-3">
+                <button
+                  type="button"
+                  onClick={() => setSelectedStudentProfile(null)}
+                  className="rounded-lg bg-[#0B1F3A] px-4 py-2 text-xs font-bold text-[#FDE047] hover:bg-[#132E54]"
+                >
+                  Close Profile
+                </button>
               </div>
             </div>
           </div>

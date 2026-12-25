@@ -80,10 +80,64 @@ async function verifySignedInRequest(req: Request): Promise<VerifiedFirebaseUser
   return verifyFirebaseIdToken(match[1]);
 }
 
+function readServerSupabaseEnv() {
+  const url = String(
+    process.env.SUPABASEURL ||
+      process.env.VITE_SUPABASE_URL ||
+      process.env.NEXT_PUBLIC_SUPABASE_URL ||
+      process.env.SUPABASE_URL ||
+      ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const anonKey = String(
+    process.env.SUPABASEKEY ||
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+      process.env.SUPABASE_ANON_KEY ||
+      ''
+  ).trim();
+  return { url, anonKey };
+}
+
+async function verifySupabaseOwnerToken(rawToken: string): Promise<string | null> {
+  const { url, anonKey } = readServerSupabaseEnv();
+  if (!url || !anonKey || !rawToken) return null;
+  try {
+    const r = await fetch(`${url}/auth/v1/user`, {
+      headers: {
+        apikey: anonKey,
+        Authorization: `Bearer ${rawToken}`,
+      },
+    });
+    if (!r.ok) return null;
+    const data = (await r.json()) as { email?: string; email_confirmed_at?: string };
+    const email = String(data.email || '').toLowerCase();
+    if (email === OWNER_ADMIN_EMAIL && data.email_confirmed_at) {
+      return email;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 async function verifyOwnerAdminRequest(req: Request): Promise<string | null> {
   const u = await verifySignedInRequest(req);
   if (u && u.emailVerified && u.email === OWNER_ADMIN_EMAIL) {
     return u.email;
+  }
+  const authHeader = String(req.headers.authorization || '');
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (match?.[1]) {
+    const sbOwner = await verifySupabaseOwnerToken(match[1]);
+    if (sbOwner) return sbOwner;
+  }
+  // If a valid HMAC-signed Admin PIN session token was issued to the verified owner email,
+  // allow owner-scoped operations like PDF parsing while keeping PIN verification mandatory.
+  const pinToken = String(req.headers['x-admin-pin-token'] || '');
+  if (pinToken && verifyPinSessionToken(pinToken)) {
+    return OWNER_ADMIN_EMAIL;
   }
   return null;
 }
@@ -1162,6 +1216,439 @@ async function startServer() {
 
     res.status(400).json({ allowed: false, reason: 'Invalid moderation type.' });
   });
+
+  // AI Question Verifier for TopicEdge Competition Q&A tab
+  // Ensures students only post genuine academic/UTME questions (text or image) before sending.
+  const verifyQRateMap = new Map<string, { count: number; resetAt: number }>();
+  app.post('/api/chat/verify-question', async (req: Request, res: Response) => {
+    const callerKey =
+      (typeof req.ip === 'string' && req.ip) ||
+      String(req.headers['x-forwarded-for'] || 'guest').split(',')[0].trim();
+    if (!checkRateLimit(verifyQRateMap, callerKey, 25)) {
+      res.status(429).json({
+        verified: false,
+        reason: 'Too many verification checks in a minute. Please wait briefly and try again.',
+      });
+      return;
+    }
+
+    const cleanText = String(req.body?.text || '').trim().slice(0, 1500);
+    const imageDataUrl = String(req.body?.imageDataUrl || '').trim();
+    let base64Image = '';
+    let imageMime = '';
+    if (imageDataUrl) {
+      const m = imageDataUrl.match(
+        /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=]+)$/i
+      );
+      if (!m || imageDataUrl.length > 4_000_000) {
+        res.status(400).json({
+          verified: false,
+          reason: 'Please upload a valid JPG, PNG, or WEBP image (under 3 MB).',
+        });
+        return;
+      }
+      imageMime = m[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : m[1].toLowerCase();
+      base64Image = m[2];
+    }
+
+    if (!cleanText && !base64Image) {
+      res.status(400).json({
+        verified: false,
+        reason: 'Type a question or attach a clear photo of a question first.',
+      });
+      return;
+    }
+
+    // Deterministic fallback when GEMINI_API_KEY is not configured
+    const runFallbackCheck = () => {
+      if (base64Image) {
+        return {
+          verified: true,
+          subject: 'General Science',
+          reason: 'Image attached for Q&A (AI service offline — verified via fallback).',
+        };
+      }
+      const lower = cleanText.toLowerCase();
+      const hasQuestionPattern =
+        cleanText.includes('?') ||
+        /\b(calculate|solve|find|define|explain|what|which|who|when|why|how|simplify|factori[sz]e|balance|state|name|list|compute|evaluate|determine|derive|show that|if x|given that)\b/i.test(
+          lower
+        ) ||
+        /[=+\-*/^√]/.test(cleanText);
+      const isCasualOnly =
+        /^(hi|hey|hello|good morning|good afternoon|good evening|how are you|who won|thanks|thank you|ok|okay|lol|nice|welcome|congrats|congratulations)[!.?\s]*$/i.test(
+          lower
+        );
+      if (isCasualOnly || cleanText.length < 8 || !hasQuestionPattern) {
+        return {
+          verified: false,
+          reason:
+            'This does not look like an academic or UTME question. Please post a clear study question, or use TopicEdge Interaction for general chatting.',
+        };
+      }
+      return {
+        verified: true,
+        subject: 'UTME Question',
+        reason: 'Question verified for the Q&A board.',
+      };
+    };
+
+    if (!aiClient) {
+      res.json(runFallbackCheck());
+      return;
+    }
+
+    try {
+      const inputBlocks: Array<Record<string, unknown>> = [
+        {
+          type: 'text',
+          text: [
+            'Inspect the submission below and decide if it is a genuine academic / JAMB UTME / secondary-school question (or math/science problem/equation to be solved).',
+            cleanText ? `Submitted text:\n"""${cleanText}"""` : 'No text provided — inspect the attached image.',
+          ].join('\n\n'),
+        },
+      ];
+      if (base64Image) {
+        inputBlocks.push({
+          type: 'image',
+          data: base64Image,
+          mime_type: imageMime,
+        });
+      }
+
+      const interaction = await aiClient.interactions.create({
+        model: 'gemini-helium',
+        system_instruction: [
+          'You are the strict AI Question Verifier for TopicEdge Competition Q&A (a Nigerian JAMB UTME science prep app: Biology, Chemistry, Physics, English Language, Mathematics).',
+          'Return verified: true ONLY if the submitted text and/or image clearly contains a genuine academic question, exam problem, math/physics/chemistry equation to solve, or textbook question screenshot.',
+          'Return verified: false if it is casual chatting, greetings ("hi", "hello", "good morning"), congratulations, jokes, memes, selfies, random photos, payment receipts, advertisements, or gibberish.',
+          'Keep reason short (1 sentence, plain English). If verified is true, detect subject as one of: Biology, Chemistry, Physics, English Language, Mathematics, or General Science.',
+        ].join('\n'),
+        input: inputBlocks as never,
+        generation_config: { thinking_level: 'minimal' },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              verified: { type: 'boolean' },
+              subject: { type: 'string' },
+              reason: { type: 'string' },
+            },
+            required: ['verified', 'reason'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((interaction.output_text || '{}').trim()) as {
+        verified?: boolean;
+        subject?: string;
+        reason?: string;
+      };
+      if (parsed.verified === true) {
+        res.json({
+          verified: true,
+          subject: String(parsed.subject || 'UTME Question').slice(0, 40),
+          reason:
+            String(parsed.reason || 'Verified academic question.').slice(0, 220),
+        });
+        return;
+      }
+      res.json({
+        verified: false,
+        reason:
+          String(
+            parsed.reason ||
+              'Not a valid academic question. Please submit a real UTME question or use TopicEdge Interaction for general chat.'
+          ).slice(0, 260),
+      });
+    } catch (err) {
+      console.warn('AI question verification fallback:', err);
+      res.json(runFallbackCheck());
+    }
+  });
+
+  // =========================================================================
+  // AI Question Assistant (replaces generic Group Chat)
+  // Connects to real Supabase competition & learning records (anonymized)
+  // and uses Google Search grounding for current educational questions.
+  // =========================================================================
+  const aiAssistantRateMap = new Map<string, { count: number; resetAt: number }>();
+
+  app.post('/api/ai/assistant', async (req: Request, res: Response) => {
+    const callerKey =
+      (typeof req.ip === 'string' && req.ip) ||
+      String(req.headers['x-forwarded-for'] || 'guest').split(',')[0].trim();
+    if (!checkRateLimit(aiAssistantRateMap, callerKey, 20)) {
+      res.status(429).json({
+        error: 'Too many requests. Please wait a moment before asking another question.',
+      });
+      return;
+    }
+
+    const question = String(req.body?.question || '').trim().slice(0, 1200);
+    if (!question) {
+      res.status(400).json({ error: 'Please enter a question to ask the AI assistant.' });
+      return;
+    }
+
+    const historyInput = Array.isArray(req.body?.history)
+      ? (req.body.history as Array<{ question?: string; answer?: string }>).slice(-4)
+      : [];
+
+    const googleSearchUrl = `https://www.google.com/search?q=${encodeURIComponent(question)}`;
+
+    // Fetch real anonymized competition & practice statistics from Supabase
+    const { url: sbUrl, anonKey: sbKey } = readServerSupabaseEnv();
+    let analyticsSummary = 'Live competition database is not configured or has no submitted records yet.';
+    if (sbUrl && sbKey) {
+      try {
+        const headers = { apikey: sbKey, Authorization: `Bearer ${sbKey}` };
+        const [scoresRes, settingsRes, attemptsRes] = await Promise.all([
+          fetch(
+            `${sbUrl}/rest/v1/competition_scores?select=round_id,user_id,student_name,score_over_400,correct,wrong,unanswered,total,time_used_sec,submitted_at&order=submitted_at.desc&limit=400`,
+            { headers }
+          ),
+          fetch(
+            `${sbUrl}/rest/v1/platform_settings?select=competition_passed_min_pct,competition_average_min_pct&id=eq.default&limit=1`,
+            { headers }
+          ),
+          fetch(
+            `${sbUrl}/rest/v1/student_attempts?select=student_id,subject_id,percentage,total,correct,created_at&order=created_at.desc&limit=300`,
+            { headers }
+          ),
+        ]);
+
+        const scores = scoresRes.ok
+          ? ((await scoresRes.json()) as Array<{
+              round_id: string;
+              user_id: string;
+              student_name: string;
+              score_over_400: number;
+              correct: number;
+              wrong: number;
+              unanswered: number;
+              total: number;
+              time_used_sec: number;
+              submitted_at: string;
+            }>)
+          : [];
+        const settingsRows = settingsRes.ok
+          ? ((await settingsRes.json()) as Array<{
+              competition_passed_min_pct?: number;
+              competition_average_min_pct?: number;
+            }>)
+          : [];
+        const attempts = attemptsRes.ok
+          ? ((await attemptsRes.json()) as Array<{
+              student_id: string;
+              subject_id: string;
+              percentage: number;
+              total: number;
+              correct: number;
+              created_at: string;
+            }>)
+          : [];
+
+        const passedMin = Number(settingsRows[0]?.competition_passed_min_pct ?? 60);
+        const avgMin = Number(settingsRows[0]?.competition_average_min_pct ?? 40);
+
+        if (scores.length > 0) {
+          // Group by round
+          const byRound = new Map<string, typeof scores>();
+          for (const s of scores) {
+            const list = byRound.get(s.round_id) || [];
+            list.push(s);
+            byRound.set(s.round_id, list);
+          }
+          const latestRoundId = scores[0].round_id;
+          const latest = [...(byRound.get(latestRoundId) || [])].sort(
+            (a, b) =>
+              b.score_over_400 - a.score_over_400 ||
+              a.time_used_sec - b.time_used_sec
+          );
+          const passedList = latest.filter((r) => (r.score_over_400 / 400) * 100 >= passedMin);
+          const avgList = latest.filter((r) => {
+            const p = (r.score_over_400 / 400) * 100;
+            return p >= avgMin && p < passedMin;
+          });
+          const failedList = latest.filter((r) => (r.score_over_400 / 400) * 100 < avgMin);
+          const passPct = ((passedList.length / latest.length) * 100).toFixed(1);
+          const avgPct = ((avgList.length / latest.length) * 100).toFixed(1);
+          const failPct = ((failedList.length / latest.length) * 100).toFixed(1);
+
+          // Multi-round consistency & improvement (public names only, no email/phone!)
+          const byStudent = new Map<
+            string,
+            { name: string; scores: Array<{ score: number; at: string }> }
+          >();
+          for (const s of scores) {
+            const rec = byStudent.get(s.user_id) || { name: s.student_name || 'Student', scores: [] };
+            rec.scores.push({ score: Number(s.score_over_400 || 0), at: s.submitted_at });
+            byStudent.set(s.user_id, rec);
+          }
+          const improvements: Array<{ name: string; delta: number; latest: number; rounds: number }> = [];
+          const consistent: Array<{ name: string; avgScore: number; rounds: number }> = [];
+          for (const rec of byStudent.values()) {
+            const sorted = [...rec.scores].sort(
+              (a, b) => Date.parse(a.at) - Date.parse(b.at)
+            );
+            const avgScore = Math.round(
+              sorted.reduce((acc, x) => acc + x.score, 0) / sorted.length
+            );
+            consistent.push({ name: rec.name, avgScore, rounds: sorted.length });
+            if (sorted.length >= 2) {
+              const delta = sorted[sorted.length - 1].score - sorted[0].score;
+              improvements.push({
+                name: rec.name,
+                delta,
+                latest: sorted[sorted.length - 1].score,
+                rounds: sorted.length,
+              });
+            }
+          }
+          improvements.sort((a, b) => b.delta - a.delta);
+          consistent.sort((a, b) => b.rounds - a.rounds || b.avgScore - a.avgScore);
+
+          analyticsSummary = JSON.stringify(
+            {
+              thresholds: { passedMinPct: passedMin, averageMinPct: avgMin },
+              totalHistoricalRounds: byRound.size,
+              totalSubmissionsAllRounds: scores.length,
+              latestRoundId,
+              latestParticipantCount: latest.length,
+              latestSummary: {
+                passedCount: passedList.length,
+                passedPct: Number(passPct),
+                averageCount: avgList.length,
+                averagePct: Number(avgPct),
+                failedCount: failedList.length,
+                failedPct: Number(failPct),
+                highest: latest[0]
+                  ? {
+                      name: latest[0].student_name,
+                      scoreOver400: latest[0].score_over_400,
+                      timeUsedSec: latest[0].time_used_sec,
+                    }
+                  : null,
+                lowest: latest[latest.length - 1]
+                  ? {
+                      name: latest[latest.length - 1].student_name,
+                      scoreOver400: latest[latest.length - 1].score_over_400,
+                    }
+                  : null,
+                top10: latest.slice(0, 10).map((r) => ({
+                  name: r.student_name,
+                  scoreOver400: r.score_over_400,
+                  percentage: Math.round((r.score_over_400 / 400) * 1000) / 10,
+                })),
+                averageCategoryNames: avgList.slice(0, 20).map((r) => ({
+                  name: r.student_name,
+                  scoreOver400: r.score_over_400,
+                })),
+                allParticipantNamesLatest: latest.slice(0, 40).map((r) => r.student_name),
+              },
+              mostImprovedStudents: improvements.slice(0, 5),
+              mostConsistentStudents: consistent.slice(0, 8),
+              recentCbtAttemptsCount: attempts.length,
+            },
+            null,
+            0
+          );
+        } else {
+          analyticsSummary = JSON.stringify({
+            thresholds: { passedMinPct: passedMin, averageMinPct: avgMin },
+            totalSubmissionsAllRounds: 0,
+            message: 'No students have submitted scores for the Saturday competition yet.',
+            recentCbtAttemptsCount: attempts.length,
+          });
+        }
+      } catch (err) {
+        console.warn('AI assistant analytics fetch error:', err);
+        analyticsSummary = 'Unable to read live competition analytics from Supabase right now.';
+      }
+    }
+
+    if (!aiClient) {
+      res.status(503).json({
+        error:
+          'GEMINI_API_KEY is not configured on the server. Please add it in Settings > Secrets to enable the AI Question Assistant.',
+        googleSearchUrl,
+      });
+      return;
+    }
+
+    try {
+      const priorContext = historyInput
+        .filter((h) => h.question && h.answer)
+        .map((h) => `Student: ${String(h.question).slice(0, 300)}\nAssistant: ${String(h.answer).slice(0, 500)}`)
+        .join('\n\n');
+
+      const systemInstruction = [
+        'You are the official TopicEdge UTME AI Question Assistant.',
+        'Always write in clear, proper, professional standard English. Never use Nigerian Pidgin English or informal slang.',
+        'You have TWO responsibilities:',
+        '1. Platform & Competition Questions: Use ONLY the REAL VERIFIED SUPABASE COMPETITION DATA JSON provided below. NEVER invent student names, scores, rankings, or statistics. Never expose passwords, emails, or phone numbers. If the data has no submissions yet, say so honestly. For predictions of future winners, explicitly state they are estimates based on past competition performance, consistency, and learning activity (never chat frequency).',
+        '2. General Educational & Current JAMB Questions: Use your knowledge and Google Search grounding for current events (such as JAMB exam dates, top scorers in 2024/2026, registration requirements). NEVER fabricate dates, official announcements, or exam scores. If you cannot verify a fact confidently, clearly state that you cannot confirm it and direct the student to the Google Search link.',
+        'Keep answers well-structured, concise, encouraging, and academically accurate.',
+      ].join('\n');
+
+      const prompt = [
+        `REAL VERIFIED SUPABASE COMPETITION DATA:\n${analyticsSummary}`,
+        priorContext ? `RECENT CONVERSATION:\n${priorContext}` : '',
+        `STUDENT QUESTION:\n${question}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const interaction = await aiClient.interactions.create({
+        model: 'gemini-helium',
+        system_instruction: systemInstruction,
+        input: prompt,
+        tools: [{ type: 'google_search' }],
+        store: false,
+      });
+
+      const answer = (interaction.output_text || '').trim();
+      const sources: Array<{ url: string; title?: string }> = [];
+      for (const step of interaction.steps ?? []) {
+        if (step.type === 'model_output') {
+          for (const block of step.content ?? []) {
+            if (block.type === 'text') {
+              for (const ann of block.annotations ?? []) {
+                if (ann.type === 'url_citation' && ann.url) {
+                  sources.push({ url: ann.url, title: ann.title });
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (!answer) {
+        res.status(502).json({
+          error: 'The AI assistant did not return a response. Please try asking again.',
+          googleSearchUrl,
+        });
+        return;
+      }
+
+      res.json({
+        answer,
+        sources: sources.slice(0, 6),
+        googleSearchUrl,
+      });
+    } catch (err) {
+      console.error('AI assistant error:', err);
+      res.status(500).json({
+        error: 'Could not reach the AI Question Assistant right now. Please try again in a moment.',
+        googleSearchUrl,
+      });
+    }
+  });
+
 
   // Safely serve stored AI-converted WAV voice notes
   app.get('/api/chat/voice/:filename', (req: Request, res: Response) => {
