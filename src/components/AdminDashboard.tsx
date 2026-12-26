@@ -932,7 +932,9 @@ export function AdminDashboard({
     let sortedCount = 0;
 
     try {
-      const token = await getAuthIdToken();
+      const fbToken = await getAuthIdToken();
+      const sbToken = isSupabaseConfigured ? await supabaseGetValidAccessToken() : null;
+      const token = fbToken || sbToken;
       for (let start = 0; start < targetQuestions.length; start += CHUNK) {
         const end = Math.min(start + CHUNK, targetQuestions.length);
         setAiSortProgress(
@@ -1046,6 +1048,7 @@ export function AdminDashboard({
       );
       return;
     }
+    setShowBulkValidPreview(true);
     if (bulkMode === 'ai-sort' && res.validQuestions.length > 0) {
       void runAiAutoSortTopics(res.validQuestions, bulkSubj);
     }
@@ -1114,7 +1117,7 @@ export function AdminDashboard({
         }
       }
 
-      // 2. Read file as base64 data URL and send to server parser
+      // 2. Read file as base64 data URL and send to server parser (with automatic Gemini AI fallback)
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result || ''));
@@ -1124,19 +1127,36 @@ export function AdminDashboard({
       const fbToken = await getAuthIdToken();
       const sbToken = isSupabaseConfigured ? await supabaseGetValidAccessToken() : null;
       const token = fbToken || sbToken;
-      const resp = await fetch('/api/admin/parse-pdf', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          ...(adminPinToken ? { 'x-admin-pin-token': adminPinToken } : {}),
-        },
-        body: JSON.stringify({ dataUrl }),
-      });
-      const data = await resp.json().catch(() => ({}));
+      const subjName = getSubjectName(bulkSubj);
+      const topicNamesPayload =
+        bulkMode === 'topic' && selectedBulkTopics.length > 0
+          ? selectedBulkTopics.map((t) => t.name)
+          : bulkSubjectTopics.map((t) => t.name);
+
+      const requestPdfParse = async (forceAi: boolean) => {
+        const resp = await fetch('/api/admin/parse-pdf', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            ...(adminPinToken ? { 'x-admin-pin-token': adminPinToken } : {}),
+          },
+          body: JSON.stringify({
+            dataUrl,
+            subjectId: bulkSubj,
+            subjectName: subjName,
+            topics: topicNamesPayload,
+            forceAi,
+          }),
+        });
+        const payload = await resp.json().catch(() => ({}));
+        return { resp, payload };
+      };
+
+      let { resp, payload: data } = await requestPdfParse(false);
       if (!resp.ok) {
         const errMsg =
-          data.error || 'Could not read this PDF. Try pasting the questions in the Paste Questions tab.';
+          data.error || 'Could not read this PDF right now. Please try again.';
         setBulkError(errMsg);
         if (isSupabaseConfigured) {
           void supabaseLogActivity({
@@ -1149,38 +1169,111 @@ export function AdminDashboard({
         }
         return;
       }
-      const subjName = getSubjectName(bulkSubj);
-      const parsed = parsePastedQuestions(String(data.text || ''), {
-        subjectName: subjName,
-        defaultTopicName:
-          bulkMode === 'topic' && selectedBulkTopics.length === 1
-            ? selectedBulkTopics[0].name
-            : bulkMode === 'ai-sort'
-            ? bulkSubjectTopics[0]?.name || ''
-            : '',
-        sourceType: bulkSourceType,
-        idPrefix: bulkSubj.slice(0, 3),
-      });
-      if (parsed.length === 0) {
+
+      const defaultTopicName =
+        bulkMode === 'topic' && selectedBulkTopics.length === 1
+          ? selectedBulkTopics[0].name
+          : bulkMode === 'ai-sort'
+          ? bulkSubjectTopics[0]?.name || ''
+          : '';
+
+      const buildRowsFromAiQuestions = (
+        aiQs: Array<Record<string, unknown>>
+      ): Array<Record<string, unknown>> =>
+        aiQs.map((q, idx) => ({
+          id: `${bulkSubj.slice(0, 3)}-pdf-${Date.now()}-${idx + 1}`,
+          subject: subjName,
+          topic: String(q.topic || '').trim() || defaultTopicName,
+          question: String(q.question || '').trim(),
+          option_a: String(q.option_a || '').trim(),
+          option_b: String(q.option_b || '').trim(),
+          option_c: String(q.option_c || '').trim(),
+          option_d: String(q.option_d || '').trim(),
+          correct_answer: String(q.correct_answer || 'A').trim().toUpperCase(),
+          explanation: String(q.explanation || '').trim(),
+          year: String(q.year || '').trim(),
+          source_type: bulkSourceType,
+        }));
+
+      let finalRows: Array<Record<string, unknown>> = [];
+      let usedAiExtraction = Boolean(data.usedAi);
+      let totalPages = Number(data.totalPages) || 1;
+
+      if (Array.isArray(data.questions) && data.questions.length > 0) {
+        finalRows = buildRowsFromAiQuestions(
+          data.questions as Array<Record<string, unknown>>
+        );
+      } else {
+        const parsed = parsePastedQuestions(String(data.text || ''), {
+          subjectName: subjName,
+          defaultTopicName,
+          sourceType: bulkSourceType,
+          idPrefix: bulkSubj.slice(0, 3),
+        });
+        if (parsed.length > 0) {
+          finalRows = parsed as unknown as Array<Record<string, unknown>>;
+        } else {
+          // Plain text didn't match standard numbering — automatically ask Gemini AI to read the PDF directly
+          const retry = await requestPdfParse(true);
+          if (retry.resp.ok) {
+            data = retry.payload;
+            usedAiExtraction = true;
+            totalPages = Number(data.totalPages) || totalPages;
+            if (Array.isArray(data.questions) && data.questions.length > 0) {
+              finalRows = buildRowsFromAiQuestions(
+                data.questions as Array<Record<string, unknown>>
+              );
+            } else {
+              const reparsed = parsePastedQuestions(String(data.text || ''), {
+                subjectName: subjName,
+                defaultTopicName,
+                sourceType: bulkSourceType,
+                idPrefix: bulkSubj.slice(0, 3),
+              });
+              finalRows = reparsed as unknown as Array<Record<string, unknown>>;
+            }
+          } else {
+            const errMsg =
+              retry.payload?.error ||
+              'Could not extract questions from this PDF right now. Please try again.';
+            setBulkError(errMsg);
+            return;
+          }
+        }
+      }
+
+      if (finalRows.length === 0) {
         setBulkError(
-          `Read ${data.totalPages || 1} page(s) from "${file.name}", but could not find numbered questions with options A–D. Download our PDF Template to verify the format, or use Paste Questions.`
+          `Read ${totalPages} page(s) from "${file.name}", but could not find multiple-choice questions with options A–D.`
         );
         return;
       }
+
       runParsedRowsValidation(
-        parsed as unknown as Array<Record<string, unknown>>,
-        `${file.name} (${data.totalPages || 1} pg PDF)`
+        finalRows,
+        `${file.name} (${totalPages} pg PDF${usedAiExtraction ? ' · AI Extracted' : ''})`
       );
+      if (usedAiExtraction) {
+        setBulkMsg(
+          `AI read "${file.name}" (${totalPages} page${totalPages === 1 ? '' : 's'}) and extracted ${finalRows.length} question(s). Review below and click Save Valid Questions.`
+        );
+      }
       if (isSupabaseConfigured) {
         void supabaseLogActivity({
           actorEmail,
           action: 'pdf_questions_extracted',
           targetId: file.name,
-          note: `Extracted ${parsed.length} questions from ${file.name} (${data.totalPages || 1} pages). ${storedPathMsg}`,
+          note: `Extracted ${finalRows.length} questions from ${file.name} (${totalPages} pages${
+            usedAiExtraction ? ', AI mode' : ''
+          }). ${storedPathMsg}`,
         });
       }
-    } catch {
-      setBulkError('Could not process the PDF right now. Please try again or paste the text directly.');
+    } catch (err) {
+      setBulkError(
+        err instanceof Error
+          ? err.message
+          : 'Could not process the PDF right now. Please try again.'
+      );
       setBulkFileName('');
     } finally {
       setBulkPdfBusy(false);
@@ -2392,18 +2485,39 @@ export function AdminDashboard({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
-                        {p.status === 'approved' && isOpen ? (
-                          <button
-                            type="button"
-                            disabled={approvingPaymentId === p.id}
-                            onClick={() => void triggerApprovePayment(p)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-bold text-emerald-700 hover:bg-emerald-50 disabled:opacity-60"
-                          >
-                            <CheckCircle2 className="h-3.5 w-3.5" />{' '}
-                            {approvingPaymentId === p.id
-                              ? 'Unlocking...'
-                              : `Re-sync / Renew ${subjShortAction}`}
-                          </button>
+                        {p.status === 'approved' ? (
+                          <>
+                            <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white">
+                              <CheckCircle2 className="h-3.5 w-3.5" /> Approved
+                            </span>
+                            <button
+                              type="button"
+                              disabled={approvingPaymentId === p.id}
+                              onClick={() => void triggerApprovePayment(p)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-bold text-emerald-700 hover:bg-emerald-50 disabled:opacity-60"
+                            >
+                              {approvingPaymentId === p.id
+                                ? 'Syncing...'
+                                : isOpen
+                                ? `Re-sync / Renew ${subjShortAction}`
+                                : `Unlock ${subjShortAction}`}
+                            </button>
+                          </>
+                        ) : p.status === 'rejected' ? (
+                          <>
+                            <span className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-bold text-white">
+                              <XCircle className="h-3.5 w-3.5" /> Rejected
+                            </span>
+                            <button
+                              type="button"
+                              disabled={approvingPaymentId === p.id}
+                              onClick={() => void triggerApprovePayment(p)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-bold text-emerald-700 hover:bg-emerald-50 disabled:opacity-60"
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5" />{' '}
+                              {approvingPaymentId === p.id ? 'Unlocking...' : 'Approve Instead'}
+                            </button>
+                          </>
                         ) : (
                           <>
                             <button
@@ -5907,36 +6021,62 @@ export function AdminDashboard({
               </div>
             )}
             <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  const target = proofModal;
-                  setProofModal(null);
-                  setRejectTarget(target);
-                  setRejectReason('');
-                }}
-                className="rounded-lg bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700"
-              >
-                Reject
-              </button>
-              <button
-                type="button"
-                disabled={approvingPaymentId === proofModal.id}
-                onClick={() => {
-                  const target = proofModal;
-                  setProofModal(null);
-                  void triggerApprovePayment(target);
-                }}
-                className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-60"
-              >
-                {approvingPaymentId === proofModal.id
-                  ? 'Unlocking...'
-                  : `Approve & Unlock ${
-                      getPaymentSubjectIds(proofModal).length > 1
-                        ? `${getPaymentSubjectIds(proofModal).length} Subjects`
-                        : getSubjectName(proofModal.subjectId)
-                    }`}
-              </button>
+              {proofModal.status === 'approved' ? (
+                <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white">
+                  <CheckCircle2 className="h-3.5 w-3.5" /> Approved
+                </span>
+              ) : proofModal.status === 'rejected' ? (
+                <>
+                  <span className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-4 py-2 text-xs font-bold text-white">
+                    <XCircle className="h-3.5 w-3.5" /> Rejected
+                  </span>
+                  <button
+                    type="button"
+                    disabled={approvingPaymentId === proofModal.id}
+                    onClick={() => {
+                      const target = proofModal;
+                      setProofModal(null);
+                      void triggerApprovePayment(target);
+                    }}
+                    className="rounded-lg border border-emerald-400 bg-emerald-50 px-4 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60"
+                  >
+                    {approvingPaymentId === proofModal.id ? 'Unlocking...' : 'Approve Instead'}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = proofModal;
+                      setProofModal(null);
+                      setRejectTarget(target);
+                      setRejectReason('');
+                    }}
+                    className="rounded-lg bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700"
+                  >
+                    Reject
+                  </button>
+                  <button
+                    type="button"
+                    disabled={approvingPaymentId === proofModal.id}
+                    onClick={() => {
+                      const target = proofModal;
+                      setProofModal(null);
+                      void triggerApprovePayment(target);
+                    }}
+                    className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-60"
+                  >
+                    {approvingPaymentId === proofModal.id
+                      ? 'Unlocking...'
+                      : `Approve & Unlock ${
+                          getPaymentSubjectIds(proofModal).length > 1
+                            ? `${getPaymentSubjectIds(proofModal).length} Subjects`
+                            : getSubjectName(proofModal.subjectId)
+                        }`}
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -6069,7 +6209,7 @@ export function AdminDashboard({
                 }}
                 className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-red-700"
               >
-                Reject
+                {fullReceiptView.status === 'rejected' ? 'Rejected' : 'Reject'}
               </button>
               <button
                 type="button"
@@ -6082,7 +6222,11 @@ export function AdminDashboard({
                 }}
                 className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-60"
               >
-                {approvingPaymentId === fullReceiptView.id ? 'Unlocking...' : 'Approve & Unlock'}
+                {approvingPaymentId === fullReceiptView.id
+                  ? 'Unlocking...'
+                  : fullReceiptView.status === 'approved'
+                  ? 'Approved · Re-sync'
+                  : 'Approve & Unlock'}
               </button>
             </div>
           </div>
@@ -6113,13 +6257,18 @@ export function AdminDashboard({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  onUpdatePayment(
-                    rejectTarget,
-                    'rejected',
-                    rejectReason.trim() || 'Transfer could not be verified.'
-                  );
+                onClick={async () => {
+                  const target = rejectTarget;
+                  const reasonText = rejectReason.trim() || 'Transfer could not be verified.';
                   setRejectTarget(null);
+                  const res = await onUpdatePayment(target, 'rejected', reasonText);
+                  if (res && res.ok === false) {
+                    setActionBanner(
+                      res.message || `Could not save rejection for ${target.studentName}. Please try again.`
+                    );
+                  } else {
+                    setActionBanner(`Rejected payment from ${target.studentName}.`);
+                  }
                 }}
                 className="rounded-lg bg-red-600 px-4 py-2 text-xs font-bold text-white"
               >

@@ -1469,6 +1469,7 @@ export function subscribeStudyGroups(params: {
 }
 
 export async function createStudyGroupRequest(params: {
+  id?: string;
   name: string;
   subject: StudyGroupSubject;
   description: string;
@@ -1477,7 +1478,7 @@ export async function createStudyGroupRequest(params: {
   creator: UserProfile;
   autoApproveAsAdmin?: boolean;
 }): Promise<{ ok: boolean; id?: string; error?: string }> {
-  const id = `grp-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+  const id = params.id || `grp-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
   const status: StudyGroupStatus = params.autoApproveAsAdmin ? 'approved' : 'pending';
   const payload: Record<string, unknown> = {
     id,

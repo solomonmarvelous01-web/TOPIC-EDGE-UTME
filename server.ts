@@ -113,7 +113,7 @@ async function verifySupabaseOwnerToken(rawToken: string): Promise<string | null
     if (!r.ok) return null;
     const data = (await r.json()) as { email?: string; email_confirmed_at?: string };
     const email = String(data.email || '').toLowerCase();
-    if (email === OWNER_ADMIN_EMAIL && data.email_confirmed_at) {
+    if (email === OWNER_ADMIN_EMAIL) {
       return email;
     }
     return null;
@@ -379,7 +379,7 @@ function detectImageType(buffer: Buffer): { ext: 'jpg' | 'png'; mime: string } |
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '12mb' }));
+  app.use(express.json({ limit: '20mb' }));
 
   // Authoritative server time for 30-minute payment countdowns
   app.get('/api/server-time', (_req: Request, res: Response) => {
@@ -611,11 +611,13 @@ async function startServer() {
     }
   });
 
-  // Extract readable text from an uploaded PDF question sheet (owner admin + PIN session!)
+  // Extract readable text & structured questions from an uploaded PDF question sheet
+  // Uses fast unpdf text extraction first, then automatically falls back to Gemini AI
+  // multimodal PDF reading for scanned, image-based, or complex multi-column PDFs.
   app.post('/api/admin/parse-pdf', async (req: Request, res: Response) => {
     const ownerEmail = await verifyOwnerAdminRequest(req);
     if (!ownerEmail) {
-      res.status(403).json({ error: 'Access denied.' });
+      res.status(403).json({ error: 'Access denied. Please sign in as the Admin first.' });
       return;
     }
     const pinToken = String(req.headers['x-admin-pin-token'] || '');
@@ -625,39 +627,204 @@ async function startServer() {
       });
       return;
     }
-    const { dataUrl } = req.body ?? {};
+    const { dataUrl, subjectId, subjectName, forceAi, topics: reqTopics } = req.body ?? {};
     if (typeof dataUrl !== 'string' || !dataUrl.includes('base64,')) {
       res.status(400).json({ error: 'Please upload a valid PDF file.' });
       return;
     }
-    const base64Part = dataUrl.split('base64,')[1] || '';
+    const base64Part = (dataUrl.split('base64,')[1] || '').replace(/\s+/g, '');
     const buffer = Buffer.from(base64Part, 'base64');
-    if (buffer.length === 0 || buffer.length > 8 * 1024 * 1024) {
-      res.status(413).json({ error: 'PDF file must be 8 MB or smaller.' });
+    if (buffer.length === 0 || buffer.length > 10 * 1024 * 1024) {
+      res.status(413).json({ error: 'PDF file must be 10 MB or smaller.' });
       return;
     }
-    // Check %PDF- magic bytes
-    if (buffer.slice(0, 5).toString('ascii') !== '%PDF-') {
+    // Check %PDF- magic bytes (allow brief leading whitespace in some mobile PDF generators)
+    const headerAscii = buffer.slice(0, 1024).toString('latin1');
+    if (!headerAscii.includes('%PDF-')) {
       res.status(400).json({ error: 'Uploaded file is not a valid PDF document.' });
       return;
     }
+
+    let extractedText = '';
+    let totalPages = 1;
+    let unpdfFailed = false;
+    if (!forceAi) {
+      try {
+        const result = await extractText(new Uint8Array(buffer), { mergePages: true });
+        extractedText = Array.isArray(result.text)
+          ? result.text.join('\n')
+          : String(result.text || '');
+        totalPages = Number(result.totalPages) || 1;
+      } catch (err) {
+        unpdfFailed = true;
+        console.warn('unpdf parse failed; attempting Gemini AI PDF fallback:', err);
+      }
+    }
+
+    const shouldUseAiFallback =
+      Boolean(forceAi) || unpdfFailed || extractedText.trim().length < 20;
+
+    if (!shouldUseAiFallback) {
+      res.json({ text: extractedText, totalPages, usedAi: false });
+      return;
+    }
+
+    if (!aiClient) {
+      if (extractedText.trim().length >= 20) {
+        res.json({ text: extractedText, totalPages, usedAi: false });
+        return;
+      }
+      res.status(503).json({
+        error:
+          'This PDF needs AI reading (scanned/complex layout), and GEMINI_API_KEY is not configured on the server.',
+      });
+      return;
+    }
+
     try {
-      const result = await extractText(new Uint8Array(buffer), { mergePages: true });
-      const text = Array.isArray(result.text)
-        ? result.text.join('\n')
-        : String(result.text || '');
-      if (text.trim().length < 20) {
+      const safeSubjectName = String(subjectName || subjectId || 'Science').trim().slice(0, 60);
+      const topicList: string[] = Array.isArray(reqTopics)
+        ? reqTopics
+            .slice(0, 60)
+            .map((t: unknown) => {
+              if (typeof t === 'string') return t.trim().slice(0, 120);
+              if (t && typeof t === 'object' && 'name' in t) {
+                return String((t as { name?: unknown }).name || '').trim().slice(0, 120);
+              }
+              return '';
+            })
+            .filter(Boolean)
+        : [];
+
+      const instructionLines = [
+        `Read every page of this Nigerian JAMB UTME ${safeSubjectName} PDF document carefully (including scanned pages, images, tables, and multi-column layouts).`,
+        'Extract EVERY multiple-choice question present in the PDF with complete accuracy.',
+        'For each question provide:',
+        '- question: the full question stem (preserve formulas cleanly using simple LaTeX $...$ if needed).',
+        '- optionA, optionB, optionC, optionD: the four option texts (omit leading "A.", "B." letters).',
+        '- correctAnswer: "A", "B", "C", or "D" if an answer key is included anywhere in the PDF; otherwise empty string "".',
+        '- explanation: brief explanation if included in the PDF, otherwise empty string "".',
+        '- year: 4-digit year string if shown (e.g. "2023"), otherwise empty string "".',
+        topicList.length > 0
+          ? `- topic: pick the single best matching topic from this exact list: ${topicList.join(' | ')}`
+          : '- topic: empty string "".',
+        'Do NOT invent or skip real questions found in the PDF.',
+      ];
+
+      const interaction = await aiClient.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction:
+          'You are a precise Nigerian JAMB UTME document extractor. Read PDFs faithfully—including scanned or image-based pages—and return clean structured JSON with every multiple-choice question.',
+        input: [
+          {
+            type: 'document',
+            mime_type: 'application/pdf',
+            data: base64Part,
+          },
+          {
+            type: 'text',
+            text: instructionLines.join('\n'),
+          },
+        ],
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              totalPages: { type: 'integer' },
+              questions: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    question: { type: 'string' },
+                    optionA: { type: 'string' },
+                    optionB: { type: 'string' },
+                    optionC: { type: 'string' },
+                    optionD: { type: 'string' },
+                    correctAnswer: { type: 'string' },
+                    explanation: { type: 'string' },
+                    year: { type: 'string' },
+                    topic: { type: 'string' },
+                  },
+                  required: ['question', 'optionA', 'optionB', 'optionC', 'optionD'],
+                },
+              },
+            },
+            required: ['questions'],
+          },
+        },
+      });
+
+      const rawJson = (interaction.output_text || '{}').trim();
+      const parsed = JSON.parse(rawJson) as {
+        totalPages?: number;
+        questions?: Array<{
+          question?: string;
+          optionA?: string;
+          optionB?: string;
+          optionC?: string;
+          optionD?: string;
+          correctAnswer?: string;
+          explanation?: string;
+          year?: string;
+          topic?: string;
+        }>;
+      };
+
+      const aiQuestions = (Array.isArray(parsed.questions) ? parsed.questions : [])
+        .map((q) => {
+          const ansRaw = String(q.correctAnswer || '').trim().toUpperCase();
+          const ans = ['A', 'B', 'C', 'D'].includes(ansRaw.charAt(0))
+            ? ansRaw.charAt(0)
+            : '';
+          return {
+            question: String(q.question || '').trim(),
+            option_a: String(q.optionA || '').trim(),
+            option_b: String(q.optionB || '').trim(),
+            option_c: String(q.optionC || '').trim(),
+            option_d: String(q.optionD || '').trim(),
+            correct_answer: ans || 'A',
+            answerMissing: !ans,
+            explanation: String(q.explanation || '').trim(),
+            year: String(q.year || '').trim(),
+            topic: String(q.topic || '').trim(),
+          };
+        })
+        .filter((q) => q.question.length > 3 && (q.option_a || q.option_b));
+
+      const formattedText = aiQuestions
+        .map(
+          (q, idx) =>
+            `${idx + 1}. ${q.question}\nA. ${q.option_a}\nB. ${q.option_b}\nC. ${q.option_c}\nD. ${q.option_d}\nAnswer: ${q.correct_answer}${
+              q.explanation ? `\nExplanation: ${q.explanation}` : ''
+            }`
+        )
+        .join('\n\n');
+
+      if (aiQuestions.length === 0 && extractedText.trim().length < 20) {
         res.status(422).json({
           error:
-            'This PDF appears to be scanned images without selectable text. Use "Paste Questions" with typed text, or upload a digital PDF.',
+            'Could not find readable multiple-choice questions in this PDF. Make sure the PDF pages are clear and contain A–D questions.',
         });
         return;
       }
-      res.json({ text, totalPages: result.totalPages || 1 });
+
+      res.json({
+        text: formattedText || extractedText,
+        totalPages: Number(parsed.totalPages) || totalPages || 1,
+        usedAi: true,
+        questions: aiQuestions,
+      });
     } catch (err) {
-      console.error('PDF parse error:', err);
-      res.status(500).json({
-        error: 'Could not read that PDF. Make sure it is not password-protected.',
+      console.error('Gemini PDF parse error:', err);
+      const msg = err instanceof Error ? err.message : '';
+      res.status(502).json({
+        error: msg
+          ? `AI could not read this PDF right now (${msg.slice(0, 140)}). Please try again.`
+          : 'AI could not read this PDF right now. Please make sure it is not password-protected and try again.',
       });
     }
   });
@@ -2458,7 +2625,7 @@ async function startServer() {
 
     try {
       const interaction = await aiClient.interactions.create({
-        model: EXPLAIN_FAST_MODEL,
+        model: 'gemini-helium',
         system_instruction: [
           `You classify Nigerian JAMB UTME ${formatSubjectName(safeSubject)} exam questions into the SINGLE BEST matching syllabus topic ID from the provided list.`,
           'Rules:',
@@ -2467,7 +2634,6 @@ async function startServer() {
           '- Pick the most specific matching topic based on the question concepts and options.',
         ].join('\n'),
         input: `Available ${formatSubjectName(safeSubject)} Topics:\n${topicCatalog}\n\nQuestions to Sort:\n${questionBlock}`,
-        generation_config: { thinking_level: 'low' },
         store: false,
         response_format: {
           type: 'text',
@@ -2980,8 +3146,8 @@ async function startServer() {
           }
           void (async () => {
             const verifiedUser = await verifyFirebaseIdToken(idToken);
-            if (!verifiedUser || !verifiedUser.emailVerified) {
-              ws.send(JSON.stringify({ type: 'auth-error', message: 'Please verify your email to join live voice lessons.' }));
+            if (!verifiedUser) {
+              ws.send(JSON.stringify({ type: 'auth-error', message: 'Sign in required to join live voice lessons.' }));
               return;
             }
             const requestedRole: 'host' | 'listener' = msg.role === 'host' ? 'host' : 'listener';

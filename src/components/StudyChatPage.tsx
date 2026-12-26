@@ -89,7 +89,9 @@ import {
   subscribeSupabaseGroupMembers,
   subscribeSupabaseGroupMessages,
   subscribeSupabaseLiveSessions,
+  subscribeSupabaseStudyGroups,
   supabaseAddGroupMember,
+  supabaseCreateStudyGroupRequest,
   supabaseDeleteGroupMessage,
   supabaseEndLiveSession,
   supabaseFetchUsersDirectory,
@@ -357,6 +359,7 @@ export function StudyChatPage({
 }: StudyChatPageProps) {
   const isOnline = useOnlineStatus();
   const [rawGroups, setRawGroups] = useState<StudyGroup[]>([]);
+  const [sbGroups, setSbGroups] = useState<StudyGroup[]>([]);
   const [supabaseLiveSessions, setSupabaseLiveSessions] = useState<SupabaseLiveSession[]>([]);
   const [endedLiveIds, setEndedLiveIds] = useState<string[]>([]);
   const [activeGroupId, setActiveGroupId] = useState<string | null>(initialGroupId);
@@ -412,7 +415,15 @@ export function StudyChatPage({
     const liveByGroup = new Map(supabaseLiveSessions.map((s) => [s.groupId, s]));
     const endedSet = new Set(endedLiveIds);
     const existingIds = new Set<string>();
-    const merged = rawGroups.map((g) => {
+    const combinedMap = new Map<string, StudyGroup>();
+    for (const g of rawGroups) combinedMap.set(g.id, g);
+    for (const g of sbGroups) {
+      const prev = combinedMap.get(g.id);
+      if (!prev || (g.updatedAt || 0) >= (prev.updatedAt || 0)) {
+        combinedMap.set(g.id, g);
+      }
+    }
+    const merged = Array.from(combinedMap.values()).map((g) => {
       existingIds.add(g.id);
       const live = liveByGroup.get(g.id);
       if (live) {
@@ -530,7 +541,7 @@ export function StudyChatPage({
       });
     }
     return merged.map((g) => ({ ...g, isLive: false }));
-  }, [rawGroups, supabaseLiveSessions, endedLiveIds, user?.uid]);
+  }, [rawGroups, sbGroups, supabaseLiveSessions, endedLiveIds, user?.uid]);
   const [groupCounts, setGroupCounts] = useState<Record<string, number>>({});
   const [viewersModalMsg, setViewersModalMsg] = useState<GroupMessage | null>(null);
   const lastSeenWriteRef = useRef<number>(0);
@@ -674,12 +685,22 @@ export function StudyChatPage({
   // Subscribe to approved groups + current user's own pending/rejected requests
   useEffect(() => {
     if (!isOnline) return;
-    const unsub = subscribeStudyGroups({
+    const unsubFb = subscribeStudyGroups({
       uid: user?.uid || null,
       isAdmin,
       onUpdate: setRawGroups,
     });
-    return () => unsub();
+    const unsubSb = isSupabaseConfigured
+      ? subscribeSupabaseStudyGroups({
+          uid: user?.uid || undefined,
+          isAdmin,
+          onUpdate: setSbGroups,
+        })
+      : () => {};
+    return () => {
+      unsubFb();
+      unsubSb();
+    };
   }, [isOnline, user?.uid, isAdmin]);
 
   const activeGroup = useMemo(
@@ -2144,10 +2165,6 @@ export function StudyChatPage({
       onRequireLogin();
       return;
     }
-    if (!isCloudSignedIn) {
-      showNotice('err', 'Please verify your Gmail link (check your inbox) before submitting a new group request.');
-      return;
-    }
     const planned = Number(createForm.plannedMembers);
     if (!createForm.name.trim() || createForm.name.trim().length < 3) {
       showNotice('err', 'Enter a group name (at least 3 characters).');
@@ -2162,17 +2179,65 @@ export function StudyChatPage({
       return;
     }
     setCreateBusy(true);
-    const res = await createStudyGroupRequest({
-      name: createForm.name,
-      subject: createForm.subject,
-      description: createForm.description,
-      reason: createForm.reason,
-      plannedMembers: planned,
-      creator: user,
-      autoApproveAsAdmin: isAdmin,
-    });
+    const groupId = `grp-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+    let sbOk = false;
+    let fbOk = false;
+    let lastError = '';
+
+    if (isSupabaseConfigured) {
+      const sbRes = await supabaseCreateStudyGroupRequest({
+        id: groupId,
+        name: createForm.name,
+        subject: createForm.subject,
+        description: createForm.description,
+        reason: createForm.reason,
+        plannedMembers: planned,
+        creator: user,
+        autoApproveAsAdmin: isAdmin,
+      });
+      sbOk = sbRes.ok;
+      if (!sbRes.ok && sbRes.error) lastError = sbRes.error;
+    }
+
+    if (isCloudSignedIn) {
+      const fbRes = await createStudyGroupRequest({
+        id: groupId,
+        name: createForm.name,
+        subject: createForm.subject,
+        description: createForm.description,
+        reason: createForm.reason,
+        plannedMembers: planned,
+        creator: user,
+        autoApproveAsAdmin: isAdmin,
+      });
+      fbOk = fbRes.ok;
+      if (!fbRes.ok && fbRes.error && !lastError) lastError = fbRes.error;
+    }
+
     setCreateBusy(false);
-    if (res.ok) {
+    if (sbOk || fbOk) {
+      const nowMs = Date.now();
+      const newGroup: StudyGroup = {
+        id: groupId,
+        name: createForm.name.trim().slice(0, 80),
+        subject: createForm.subject,
+        description: createForm.description.trim().slice(0, 300),
+        reason: createForm.reason.trim().slice(0, 500),
+        plannedMembers: Math.max(50, Math.min(5000, Math.round(planned || 50))),
+        creatorUid: user.uid,
+        creatorName: isAdmin ? OFFICIAL_BRAND_NAME : (user.fullName || 'Student').trim().slice(0, 80),
+        status: isAdmin ? 'approved' : 'pending',
+        isOfficial: isAdmin,
+        postMode: 'open',
+        isLive: false,
+        liveTitle: '',
+        liveHostUid: '',
+        liveHostName: '',
+        maxListeners: 200,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      };
+      setSbGroups((prev) => [newGroup, ...prev.filter((g) => g.id !== groupId)]);
       setShowCreateModal(false);
       setCreateForm({
         name: '',
@@ -2185,10 +2250,10 @@ export function StudyChatPage({
         'ok',
         isAdmin
           ? 'Verified study group created and live immediately!'
-          : 'Request sent! Once the Admin verifies your group, it will open for everyone.'
+          : 'Success! Your group request has been sent to the Admin for approval.'
       );
     } else {
-      showNotice('err', res.error || 'Could not submit request. Please try again.');
+      showNotice('err', lastError || 'Could not submit request. Please check your connection and try again.');
     }
   };
 

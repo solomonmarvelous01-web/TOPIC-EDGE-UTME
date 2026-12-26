@@ -7,6 +7,10 @@ import type {
   OptionKey,
   PaymentRecord,
   Question,
+  StudyGroup,
+  StudyGroupPostMode,
+  StudyGroupStatus,
+  StudyGroupSubject,
   SubjectId,
   UserProfile,
 } from '../types';
@@ -1854,6 +1858,74 @@ export async function supabaseUpsertPayment(
   }
 }
 
+export async function supabaseUpdatePaymentStatus(params: {
+  payment: PaymentRecord;
+  status: 'approved' | 'rejected';
+  rejectionReason?: string;
+  reviewedAt: number;
+  reviewedBy?: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  try {
+    const patch = {
+      status: params.status,
+      rejection_reason: params.status === 'rejected' ? params.rejectionReason || null : null,
+      reviewed_at: new Date(params.reviewedAt).toISOString(),
+      reviewed_by: params.reviewedBy || 'admin',
+    };
+    const { data, error } = await supabase
+      .from('payments')
+      .update(patch)
+      .eq('id', params.payment.id)
+      .select('id');
+    if (error) return { ok: false, error: error.message };
+    if (Array.isArray(data) && data.length > 0) return { ok: true };
+    // Row not yet in Supabase — upsert the complete record with the new status
+    return supabaseUpsertPayment({
+      ...params.payment,
+      status: params.status,
+      rejectionReason: params.status === 'rejected' ? params.rejectionReason : undefined,
+      reviewedAt: params.reviewedAt,
+      reviewedBy: params.reviewedBy || 'admin',
+    });
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Payment status update failed.' };
+  }
+}
+
+export async function supabaseDeletePayment(
+  paymentId: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  try {
+    const { error } = await supabase.from('payments').delete().eq('id', paymentId);
+    if (error) return { ok: false, error: error.message };
+    // Best-effort cleanup of linked payment_records ledger row if present
+    void supabase.from('payment_records').delete().eq('id', paymentId).then(() => {});
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Could not delete payment.' };
+  }
+}
+
+export async function supabaseDeleteAllPayments(
+  includeEntitlements: boolean
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  try {
+    const { error } = await supabase.from('payments').delete().neq('id', '');
+    if (error) return { ok: false, error: error.message };
+    void supabase.from('payment_records').delete().neq('id', '').then(() => {});
+    if (includeEntitlements) {
+      const entRes = await supabase.from('entitlements').delete().neq('id', '');
+      if (entRes.error) return { ok: false, error: entRes.error.message };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Could not reset payments.' };
+  }
+}
+
 export async function supabaseFetchPayments(
   studentId?: string,
   studentEmail?: string
@@ -2383,6 +2455,213 @@ export async function supabaseSaveAiHistory(msg: AiHistoryMessage): Promise<void
     // Graceful no-op before migration
   }
 }
+
+// ---------------------------------------------------------------------------
+// Study Groups (Supabase-backed so students without Firebase Gmail verification
+// can request groups, get approved by Admin, and chat across devices!)
+// ---------------------------------------------------------------------------
+
+interface SupabaseStudyGroupRow {
+  id: string;
+  name: string;
+  subject: string;
+  description: string;
+  reason: string;
+  planned_members: number;
+  creator_uid: string;
+  creator_name: string;
+  status: string;
+  is_official: boolean;
+  post_mode: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapStudyGroupRow(r: SupabaseStudyGroupRow): StudyGroup {
+  const createdMs = r.created_at ? Date.parse(r.created_at) || Date.now() : Date.now();
+  const updatedMs = r.updated_at ? Date.parse(r.updated_at) || createdMs : createdMs;
+  const statusVal: StudyGroupStatus =
+    r.status === 'approved' || r.status === 'rejected' ? r.status : 'pending';
+  const postModeVal: StudyGroupPostMode =
+    r.post_mode === 'announcements' ? 'announcements' : 'open';
+  return {
+    id: r.id,
+    name: r.name || 'Study Group',
+    subject: (r.subject || 'all') as StudyGroupSubject,
+    description: r.description || '',
+    reason: r.reason || '',
+    plannedMembers: Number(r.planned_members) || 50,
+    creatorUid: r.creator_uid || 'owner',
+    creatorName: r.creator_name || 'Student',
+    status: statusVal,
+    isOfficial: Boolean(r.is_official || (OFFICIAL_GROUP_IDS as readonly string[]).includes(r.id)),
+    postMode: postModeVal,
+    isLive: false,
+    liveTitle: '',
+    liveHostUid: '',
+    liveHostName: '',
+    maxListeners: 200,
+    createdAt: createdMs,
+    updatedAt: updatedMs,
+  };
+}
+
+export async function supabaseCreateStudyGroupRequest(params: {
+  id?: string;
+  name: string;
+  subject: StudyGroupSubject;
+  description: string;
+  reason: string;
+  plannedMembers: number;
+  creator: UserProfile;
+  autoApproveAsAdmin?: boolean;
+}): Promise<{ ok: boolean; id?: string; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  const id = params.id || `grp-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+  const status: StudyGroupStatus = params.autoApproveAsAdmin ? 'approved' : 'pending';
+  const nowIso = new Date().toISOString();
+  try {
+    const { error } = await supabase.from('study_groups').upsert(
+      {
+        id,
+        name: params.name.trim().slice(0, 80),
+        subject: params.subject,
+        description: params.description.trim().slice(0, 300),
+        reason: params.reason.trim().slice(0, 500),
+        planned_members: Math.max(50, Math.min(5000, Math.round(params.plannedMembers || 50))),
+        creator_uid: params.creator.uid,
+        creator_name: params.autoApproveAsAdmin
+          ? OFFICIAL_BRAND_NAME
+          : (params.creator.fullName || 'Student').trim().slice(0, 80),
+        status,
+        is_official: Boolean(params.autoApproveAsAdmin),
+        post_mode: 'open',
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+      { onConflict: 'id' }
+    );
+    if (error) return { ok: false, error: error.message };
+    return { ok: true, id };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not submit group request.',
+    };
+  }
+}
+
+export async function supabaseFetchStudyGroups(params?: {
+  uid?: string;
+  isAdmin?: boolean;
+}): Promise<StudyGroup[]> {
+  if (!supabase) return [];
+  try {
+    const { data, error } = await supabase
+      .from('study_groups')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(200);
+    if (error || !Array.isArray(data)) return [];
+    const mapped = (data as SupabaseStudyGroupRow[]).map(mapStudyGroupRow);
+    if (params?.isAdmin) return mapped;
+    return mapped.filter(
+      (g) => g.status === 'approved' || (params?.uid && g.creatorUid === params.uid)
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function subscribeSupabaseStudyGroups(params: {
+  uid?: string;
+  isAdmin?: boolean;
+  onUpdate: (groups: StudyGroup[]) => void;
+}): () => void {
+  if (!supabase) return () => {};
+  const client = supabase;
+  let cancelled = false;
+  const pull = () => {
+    if (cancelled || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+    void supabaseFetchStudyGroups({ uid: params.uid, isAdmin: params.isAdmin }).then((rows) => {
+      if (!cancelled) params.onUpdate(rows);
+    });
+  };
+  pull();
+  const channel = client
+    .channel(`topicedge-study-groups-${params.isAdmin ? 'admin' : params.uid || 'public'}`)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'study_groups' },
+      () => pull()
+    )
+    .subscribe();
+  const pollId = window.setInterval(() => {
+    if (document.visibilityState === 'visible') pull();
+  }, 5_000);
+  return () => {
+    cancelled = true;
+    window.clearInterval(pollId);
+    void client.removeChannel(channel);
+  };
+}
+
+export async function supabaseReviewStudyGroup(params: {
+  groupId: string;
+  status: 'approved' | 'rejected';
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  try {
+    const { error } = await supabase
+      .from('study_groups')
+      .update({ status: params.status, updated_at: new Date().toISOString() })
+      .eq('id', params.groupId);
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not update study group status.',
+    };
+  }
+}
+
+export async function supabaseDeleteStudyGroup(
+  groupId: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  try {
+    const { error } = await supabase.from('study_groups').delete().eq('id', groupId);
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not delete study group.',
+    };
+  }
+}
+
+export async function supabaseSetStudyGroupPostMode(params: {
+  groupId: string;
+  postMode: StudyGroupPostMode;
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  try {
+    const { error } = await supabase
+      .from('study_groups')
+      .update({ post_mode: params.postMode, updated_at: new Date().toISOString() })
+      .eq('id', params.groupId);
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not update group post mode.',
+    };
+  }
+}
+
 
 
 

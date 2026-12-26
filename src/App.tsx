@@ -94,22 +94,29 @@ import {
   subscribeSupabaseLiveSessions,
   subscribeSupabasePayments,
   subscribeSupabaseQuestions,
+  subscribeSupabaseStudyGroups,
   subscribeSupabaseUsersRealtime,
   supabase,
   supabaseAddGroupMember,
   supabaseAutoJoinOfficialGroups,
   supabaseDeleteAccount,
+  supabaseDeleteAllPayments,
+  supabaseDeletePayment,
   supabaseDeleteQuestion,
   supabaseDeleteQuestionsBatch,
+  supabaseDeleteStudyGroup,
   supabaseFetchAllQuestions,
   supabaseFetchEntitlements,
   supabaseFetchPayments,
   supabaseLoginUser,
   supabaseRegisterUser,
+  supabaseReviewStudyGroup,
   supabaseSaveStudentAttempt,
+  supabaseSetStudyGroupPostMode,
   supabaseSignInWithGoogleAdmin,
   supabaseSignOutOAuth,
   supabaseUpdateGroupMemberStatus,
+  supabaseUpdatePaymentStatus,
   supabaseUpdateUserProfile,
   supabaseUpsertEntitlementsBatch,
   supabaseUpsertPayment,
@@ -296,7 +303,58 @@ export default function App() {
   const [sbAdminUsers, setSbAdminUsers] = useState<UserProfile[]>([]);
   const [referrals, setReferrals] = useState<ReferralRecord[]>([]);
   const [studyGroups, setStudyGroups] = useState<StudyGroup[]>([]);
+  const [sbAdminGroups, setSbAdminGroups] = useState<StudyGroup[]>([]);
   const [pendingJoinRequests, setPendingJoinRequests] = useState<PendingJoinRequest[]>([]);
+  const deletedPaymentIdsRef = useRef<Set<string>>(
+    (() => {
+      try {
+        const raw = localStorage.getItem('topicedge_deleted_payments_v1');
+        const arr = raw ? JSON.parse(raw) : [];
+        return new Set(Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string') : []);
+      } catch {
+        return new Set<string>();
+      }
+    })()
+  );
+  const persistDeletedPaymentId = useCallback((id: string) => {
+    deletedPaymentIdsRef.current.add(id);
+    try {
+      const keep = Array.from(deletedPaymentIdsRef.current).slice(-200);
+      localStorage.setItem('topicedge_deleted_payments_v1', JSON.stringify(keep));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+  const mergePaymentLists = useCallback((prev: PaymentRecord[], incoming: PaymentRecord[]): PaymentRecord[] => {
+    const deleted = deletedPaymentIdsRef.current;
+    const isFinalStatus = (s: PaymentRecord['status']) => s === 'approved' || s === 'rejected';
+    const tsOf = (p: PaymentRecord) =>
+      Math.max(p.reviewedAt || 0, p.submittedAt || 0, p.createdAt || 0);
+    const byId = new Map<string, PaymentRecord>();
+    for (const p of prev) {
+      if (!deleted.has(p.id)) byId.set(p.id, p);
+    }
+    for (const p of incoming) {
+      if (deleted.has(p.id)) continue;
+      const existing = byId.get(p.id);
+      if (!existing) {
+        byId.set(p.id, p);
+        continue;
+      }
+      const existingTs = tsOf(existing);
+      const nextTs = tsOf(p);
+      if (nextTs > existingTs) {
+        byId.set(p.id, p);
+      } else if (nextTs === existingTs) {
+        if (isFinalStatus(p.status) && !isFinalStatus(existing.status)) {
+          byId.set(p.id, p);
+        } else if (isFinalStatus(p.status) === isFinalStatus(existing.status)) {
+          byId.set(p.id, p);
+        }
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  }, []);
   const [showDeleteAccountModal, setShowDeleteAccountModal] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [deleteAccountBusy, setDeleteAccountBusy] = useState(false);
@@ -528,7 +586,7 @@ export default function App() {
 
     if (isAdmin) {
       const unsubAdminPay = subscribeAdminPayments((livePayments) => {
-        setPayments(livePayments);
+        setPayments((prev) => mergePaymentLists(prev, livePayments));
       });
       return () => unsubAdminPay();
     }
@@ -572,14 +630,14 @@ export default function App() {
     });
 
     const unsubPay = subscribeStudentPayments(user.uid, (livePayments) => {
-      setPayments(livePayments);
+      setPayments((prev) => mergePaymentLists(prev, livePayments));
     });
 
     return () => {
       unsubEnts();
       unsubPay();
     };
-  }, [isCloudSignedIn, user?.uid, isAdmin, showSyncToast]);
+  }, [isCloudSignedIn, user?.uid, isAdmin, showSyncToast, mergePaymentLists]);
 
   // Real-time Supabase payments & entitlements sync (instant proof visibility + instant 4-subject unlock across devices!)
   const prevSbUnlockedRef = useRef<number | null>(null);
@@ -588,17 +646,7 @@ export default function App() {
     if (isAdmin) {
       const unsubSbAdminPay = subscribeSupabasePayments((sbPayments) => {
         if (sbPayments.length === 0) return;
-        setPayments((prev) => {
-          const byId = new Map<string, PaymentRecord>();
-          for (const p of prev) byId.set(p.id, p);
-          for (const p of sbPayments) {
-            const existing = byId.get(p.id);
-            const existingTs = existing ? Math.max(existing.reviewedAt || 0, existing.submittedAt || 0, existing.createdAt || 0) : -1;
-            const nextTs = Math.max(p.reviewedAt || 0, p.submittedAt || 0, p.createdAt || 0);
-            if (!existing || nextTs >= existingTs) byId.set(p.id, p);
-          }
-          return Array.from(byId.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-        });
+        setPayments((prev) => mergePaymentLists(prev, sbPayments));
       });
       return () => unsubSbAdminPay();
     }
@@ -606,17 +654,7 @@ export default function App() {
     prevSbUnlockedRef.current = null;
     const unsubSbPay = subscribeSupabasePayments((sbPayments) => {
       if (sbPayments.length === 0) return;
-      setPayments((prev) => {
-        const byId = new Map<string, PaymentRecord>();
-        for (const p of prev) byId.set(p.id, p);
-        for (const p of sbPayments) {
-          const existing = byId.get(p.id);
-          const existingTs = existing ? Math.max(existing.reviewedAt || 0, existing.submittedAt || 0, existing.createdAt || 0) : -1;
-          const nextTs = Math.max(p.reviewedAt || 0, p.submittedAt || 0, p.createdAt || 0);
-          if (!existing || nextTs >= existingTs) byId.set(p.id, p);
-        }
-        return Array.from(byId.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-      });
+      setPayments((prev) => mergePaymentLists(prev, sbPayments));
     }, user.uid, user.email);
 
     const unsubSbEnts = subscribeSupabaseEntitlements((sbEnts) => {
@@ -776,16 +814,34 @@ export default function App() {
   useEffect(() => {
     if (!isSupabaseConfigured || !isAdmin) {
       setSupabaseLiveSessions([]);
+      setSbAdminGroups([]);
       return;
     }
-    return subscribeSupabaseLiveSessions(setSupabaseLiveSessions);
+    const unsubLive = subscribeSupabaseLiveSessions(setSupabaseLiveSessions);
+    const unsubGroups = subscribeSupabaseStudyGroups({
+      isAdmin: true,
+      onUpdate: setSbAdminGroups,
+    });
+    return () => {
+      unsubLive();
+      unsubGroups();
+    };
   }, [isAdmin]);
 
   const adminStudyGroups = useMemo<StudyGroup[]>(() => {
-    if (supabaseLiveSessions.length === 0) return studyGroups;
+    const combinedById = new Map<string, StudyGroup>();
+    for (const g of studyGroups) combinedById.set(g.id, g);
+    for (const g of sbAdminGroups) {
+      const prev = combinedById.get(g.id);
+      if (!prev || (g.updatedAt || 0) >= (prev.updatedAt || 0)) {
+        combinedById.set(g.id, g);
+      }
+    }
+    const combinedList = Array.from(combinedById.values());
+    if (supabaseLiveSessions.length === 0) return combinedList;
     const liveByGroup = new Map(supabaseLiveSessions.map((s) => [s.groupId, s]));
     const existingIds = new Set<string>();
-    const merged = studyGroups.map((g) => {
+    const merged = combinedList.map((g) => {
       existingIds.add(g.id);
       const live = liveByGroup.get(g.id);
       if (!live) return g;
@@ -1598,7 +1654,13 @@ export default function App() {
     let supabaseOk = false;
     let supabaseError = '';
     if (isSupabaseConfigured) {
-      const payRes = await supabaseUpsertPayment(updatedPaymentRecord);
+      const payRes = await supabaseUpdatePaymentStatus({
+        payment: updatedPaymentRecord,
+        status,
+        rejectionReason: reason,
+        reviewedAt: now,
+        reviewedBy: user?.email || 'admin',
+      });
       supabaseOk = payRes.ok;
       if (!payRes.ok) supabaseError = payRes.error || '';
       if (status === 'approved') {
@@ -2223,28 +2285,55 @@ export default function App() {
               settings={settings}
               onUpdatePayment={handleAdminUpdatePayment}
               onReviewStudyGroup={async (groupId, status, rejectionReason) => {
-                const res = await adminReviewStudyGroup({ groupId, status, rejectionReason });
-                if (res.ok) {
-                  setStudyGroups((prev) =>
-                    prev.map((g) =>
-                      g.id === groupId
-                        ? {
-                            ...g,
-                            status,
-                            rejectionReason: status === 'rejected' ? rejectionReason : undefined,
-                          }
-                        : g
-                    )
-                  );
+                let sbOk = false;
+                let fbOk = false;
+                let lastErr = '';
+                if (isSupabaseConfigured) {
+                  const sbRes = await supabaseReviewStudyGroup({ groupId, status });
+                  sbOk = sbRes.ok;
+                  if (!sbRes.ok && sbRes.error) lastErr = sbRes.error;
                 }
-                return res;
+                if (isCloudSignedIn) {
+                  const fbRes = await adminReviewStudyGroup({ groupId, status, rejectionReason });
+                  fbOk = fbRes.ok;
+                  if (!fbRes.ok && fbRes.error && !lastErr) lastErr = fbRes.error;
+                }
+                if (sbOk || fbOk) {
+                  const patch = (g: StudyGroup) =>
+                    g.id === groupId
+                      ? {
+                          ...g,
+                          status,
+                          updatedAt: Date.now(),
+                          rejectionReason: status === 'rejected' ? rejectionReason : undefined,
+                        }
+                      : g;
+                  setStudyGroups((prev) => prev.map(patch));
+                  setSbAdminGroups((prev) => prev.map(patch));
+                  return { ok: true };
+                }
+                return { ok: false, error: lastErr || 'Could not update study group status.' };
               }}
               onDeleteStudyGroup={async (groupId) => {
-                const res = await adminDeleteStudyGroup(groupId);
-                if (res.ok) {
-                  setStudyGroups((prev) => prev.filter((g) => g.id !== groupId));
+                let sbOk = false;
+                let fbOk = false;
+                let lastErr = '';
+                if (isSupabaseConfigured) {
+                  const sbRes = await supabaseDeleteStudyGroup(groupId);
+                  sbOk = sbRes.ok;
+                  if (!sbRes.ok && sbRes.error) lastErr = sbRes.error;
                 }
-                return res;
+                if (isCloudSignedIn) {
+                  const fbRes = await adminDeleteStudyGroup(groupId);
+                  fbOk = fbRes.ok;
+                  if (!fbRes.ok && fbRes.error && !lastErr) lastErr = fbRes.error;
+                }
+                if (sbOk || fbOk) {
+                  setStudyGroups((prev) => prev.filter((g) => g.id !== groupId));
+                  setSbAdminGroups((prev) => prev.filter((g) => g.id !== groupId));
+                  return { ok: true };
+                }
+                return { ok: false, error: lastErr || 'Could not delete study group.' };
               }}
               onCreateOfficialGroup={async () => {
                 if (!user) return { ok: false, error: 'Please sign in as admin first.' };
@@ -2271,13 +2360,26 @@ export default function App() {
                 return res;
               }}
               onToggleGroupPostMode={async (groupId, postMode) => {
-                const res = await setStudyGroupPostMode({ groupId, postMode });
-                if (res.ok) {
-                  setStudyGroups((prev) =>
-                    prev.map((g) => (g.id === groupId ? { ...g, postMode } : g))
-                  );
+                let sbOk = false;
+                let fbOk = false;
+                let lastErr = '';
+                if (isSupabaseConfigured) {
+                  const sbRes = await supabaseSetStudyGroupPostMode({ groupId, postMode });
+                  sbOk = sbRes.ok;
+                  if (!sbRes.ok && sbRes.error) lastErr = sbRes.error;
                 }
-                return res;
+                if (isCloudSignedIn) {
+                  const fbRes = await setStudyGroupPostMode({ groupId, postMode });
+                  fbOk = fbRes.ok;
+                  if (!fbRes.ok && fbRes.error && !lastErr) lastErr = fbRes.error;
+                }
+                if (sbOk || fbOk) {
+                  const patch = (g: StudyGroup) => (g.id === groupId ? { ...g, postMode } : g);
+                  setStudyGroups((prev) => prev.map(patch));
+                  setSbAdminGroups((prev) => prev.map(patch));
+                  return { ok: true };
+                }
+                return { ok: false, error: lastErr || 'Could not update group post mode.' };
               }}
               onOpenStudyGroup={(groupId) => {
                 setInitialChatGroupId(groupId);
@@ -2319,6 +2421,30 @@ export default function App() {
                 return { ok: true, message: msg };
               }}
               onDeletePayment={async (payment) => {
+                let sbOk = !isSupabaseConfigured;
+                let sbErr = '';
+                if (isSupabaseConfigured) {
+                  const sbRes = await supabaseDeletePayment(payment.id);
+                  sbOk = sbRes.ok;
+                  if (!sbRes.ok) sbErr = sbRes.error || 'Could not delete payment in Supabase.';
+                }
+                let fbOk = !(isCloudSignedIn && isAdmin);
+                let fbErr = '';
+                if (isCloudSignedIn && isAdmin) {
+                  const res = await adminDeleteCloudPayment({
+                    paymentId: payment.id,
+                    actorEmail: user?.email || 'admin',
+                    note: `Deleted payment record (${payment.studentName} · ${payment.status})`,
+                  });
+                  fbOk = res.ok;
+                  if (!res.ok) fbErr = res.error || 'Could not delete payment in cloud.';
+                }
+                if (!sbOk && !fbOk) {
+                  const msg = sbErr || fbErr || 'Could not delete payment record online.';
+                  showSyncToast(msg);
+                  return { ok: false, message: msg };
+                }
+                persistDeletedPaymentId(payment.id);
                 setPayments((prev) => prev.filter((p) => p.id !== payment.id));
                 const now = Date.now();
                 setAuditLogs((prev) => [
@@ -2332,22 +2458,19 @@ export default function App() {
                   },
                   ...prev,
                 ]);
-                if (isCloudSignedIn && isAdmin) {
-                  const res = await adminDeleteCloudPayment({
-                    paymentId: payment.id,
-                    actorEmail: user?.email || 'admin',
-                    note: `Deleted payment record (${payment.studentName} · ${payment.status})`,
-                  });
-                  if (!res.ok) {
-                    showSyncToast(res.error || 'Could not delete payment online.');
-                    return { ok: false, message: res.error };
-                  }
-                }
-                showSyncToast('Payment record deleted.');
+                showSyncToast('Payment record deleted permanently.');
                 return { ok: true };
               }}
               onResetAllPayments={async (includeEntitlements) => {
                 let cloudMsg = '';
+                if (isSupabaseConfigured) {
+                  const sbRes = await supabaseDeleteAllPayments(includeEntitlements);
+                  if (!sbRes.ok) {
+                    const msg = sbRes.error || 'Could not clear payments in Supabase.';
+                    showSyncToast(msg);
+                    return { ok: false, message: msg };
+                  }
+                }
                 if (isCloudSignedIn && isAdmin) {
                   const res = await adminResetAllPaymentsAndUnlocks({
                     actorEmail: user?.email || 'admin',
@@ -2363,6 +2486,7 @@ export default function App() {
                       : ''
                   } from cloud.`;
                 }
+                payments.forEach((p) => persistDeletedPaymentId(p.id));
                 setPayments([]);
                 if (includeEntitlements) {
                   setEntitlements([]);
