@@ -68,7 +68,7 @@ service cloud.firestore {
         && data.senderAccountName is string && data.senderAccountName.size() <= 100
         && (!('transactionRef' in data) || (data.transactionRef is string && data.transactionRef.size() <= 80))
         && data.narration is string && data.narration.size() <= 120
-        && (!('proofUrl' in data) || (data.proofUrl is string && data.proofUrl.size() <= 260 && (data.proofUrl == '' || data.proofUrl.matches('^/api/payments/proof/[a-zA-Z0-9_\\-]+\\.(jpg|png)$'))))
+        && (!('proofUrl' in data) || (data.proofUrl is string && data.proofUrl.size() <= 500 && (data.proofUrl == '' || data.proofUrl.matches('^/api/payments/proof/[a-zA-Z0-9_\\-]+\\.(jpg|jpeg|png|webp)$') || data.proofUrl.matches('^https://[a-zA-Z0-9._~:/?#\\[\\]@!$&\'()*+,;=%-]+$'))))
         && (!('proofFileName' in data) || (data.proofFileName is string && data.proofFileName.size() <= 160))
         && (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() <= 300))
         && (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 200))
@@ -142,13 +142,13 @@ service cloud.firestore {
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
       allow list: if isAdmin();
-      allow create: if isVerified() && isValidId(userId)
+      allow create: if isSignedIn() && isValidId(userId)
         && request.auth.uid == userId
         && isValidUser(incoming(), userId)
         && incoming().role == 'student'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isVerified() && isValidId(userId)
+      allow update: if isSignedIn() && isValidId(userId)
         && isValidUser(incoming(), userId)
         && (
           isAdmin() ||
@@ -196,13 +196,13 @@ service cloud.firestore {
     match /payments/{paymentId} {
       allow get: if isSignedIn() && isValidId(paymentId) && (existing().studentId == request.auth.uid || isAdmin());
       allow list: if isAdmin() || (isSignedIn() && resource.data.studentId == request.auth.uid);
-      allow create: if isVerified() && isValidId(paymentId)
+      allow create: if isSignedIn() && isValidId(paymentId)
         && isValidPayment(incoming())
         && incoming().studentId == request.auth.uid
         && incoming().status in ['awaiting_payment', 'proof_submitted']
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isVerified() && isValidId(paymentId)
+      allow update: if isSignedIn() && isValidId(paymentId)
         && isValidPayment(incoming())
         && (
           isAdmin() ||
@@ -233,7 +233,7 @@ service cloud.firestore {
     match /attempts/{attemptId} {
       allow get: if isSignedIn() && isValidId(attemptId) && (existing().studentId == request.auth.uid || isAdmin());
       allow list: if isAdmin() || (isSignedIn() && resource.data.studentId == request.auth.uid);
-      allow create: if isVerified() && isValidId(attemptId)
+      allow create: if isSignedIn() && isValidId(attemptId)
         && isValidAttempt(incoming())
         && incoming().createdAt == request.time;
       allow update, delete: if isAdmin();
@@ -250,7 +250,7 @@ service cloud.firestore {
     match /referrals/{referralId} {
       allow get: if isSignedIn() && isValidId(referralId) && (isAdmin() || existing().referredUid == request.auth.uid || existing().referrerUid == request.auth.uid);
       allow list: if isAdmin() || (isSignedIn() && (resource.data.referrerUid == request.auth.uid || resource.data.referredUid == request.auth.uid));
-      allow create: if isVerified() && isValidId(referralId)
+      allow create: if isSignedIn() && isValidId(referralId)
         && isValidReferral(incoming())
         && incoming().referredUid == request.auth.uid
         && incoming().referrerUid == ''
@@ -389,7 +389,7 @@ service cloud.firestore {
       allow list: if isAdmin()
         || resource.data.status == 'approved'
         || (isSignedIn() && resource.data.creatorUid == request.auth.uid);
-      allow create: if isVerified() && isValidId(groupId)
+      allow create: if isSignedIn() && isValidId(groupId)
         && isValidStudyGroup(incoming(), groupId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
@@ -403,7 +403,7 @@ service cloud.firestore {
             && incoming().maxListeners == 200
           )
         );
-      allow update: if isVerified() && isValidId(groupId)
+      allow update: if isSignedIn() && isValidId(groupId)
         && isValidStudyGroup(incoming(), groupId)
         && incoming().updatedAt == request.time
         && (
@@ -433,7 +433,7 @@ service cloud.firestore {
         // Group Admin (creator) or Platform Admin can add/approve members directly.
         // Regular verified students requesting to join (or invited by an approved member)
         // ALWAYS start as status == 'pending' until the Group Admin accepts them.
-        allow create: if isVerified() && isValidId(groupId) && isValidId(memberId)
+        allow create: if isSignedIn() && isValidId(groupId) && isValidId(memberId)
           && isValidGroupMember(incoming(), memberId)
           && incoming().joinedAt == request.time
           && isGroupApproved(groupId)
@@ -464,7 +464,7 @@ service cloud.firestore {
           );
         // Only Group Admin (creator) or Platform Admin can approve pending requests,
         // remove misbehaving members (status: 'removed'), or restore removed members.
-        allow update: if isVerified() && isValidId(groupId) && isValidId(memberId)
+        allow update: if isSignedIn() && isValidId(groupId) && isValidId(memberId)
           && isValidGroupMember(incoming(), memberId)
           && (isAdmin() || isGroupCreator(groupId))
           && incoming().uid == existing().uid
@@ -484,7 +484,7 @@ service cloud.firestore {
         allow list: if isSignedIn() && (
           isAdmin() || isGroupApproved(groupId)
         );
-        allow create: if isVerified() && isValidId(groupId) && isValidId(messageId)
+        allow create: if isSignedIn() && isValidId(groupId) && isValidId(messageId)
           && isValidGroupMessage(incoming(), groupId, messageId)
           && incoming().createdAt == request.time
           && isGroupApproved(groupId)
@@ -507,7 +507,7 @@ service cloud.firestore {
         allow list: if isSignedIn() && (
           isAdmin() || isGroupApproved(groupId)
         );
-        allow create, update: if isVerified() && isValidId(groupId) && isValidId(participantId)
+        allow create, update: if isSignedIn() && isValidId(groupId) && isValidId(participantId)
           && isValidVoiceParticipant(incoming(), participantId)
           && participantId == request.auth.uid
           && incoming().joinedAt == request.time
@@ -528,7 +528,7 @@ service cloud.firestore {
         allow list: if isSignedIn() && (
           isAdmin() || isGroupApproved(groupId)
         );
-        allow create, update: if isVerified() && isValidId(groupId) && isValidId(userId)
+        allow create, update: if isSignedIn() && isValidId(groupId) && isValidId(userId)
           && userId == request.auth.uid
           && isValidReadState(incoming(), userId)
           && incoming().lastSeenAt == request.time
@@ -571,7 +571,7 @@ service cloud.firestore {
 
       match /entries/{userId} {
         allow get, list: if isSignedIn();
-        allow create: if isVerified() && isValidId(roundId) && isValidId(userId)
+        allow create: if isSignedIn() && isValidId(roundId) && isValidId(userId)
           && request.auth.uid == userId
           && !exists(/databases/$(database)/documents/weekly_competitions/$(roundId)/entries/$(userId))
           && isValidCompetitionEntry(incoming(), userId)

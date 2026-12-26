@@ -495,25 +495,31 @@ export async function adminMarkReferralPaid(params: {
 
 export async function saveCloudPayment(payment: PaymentRecord): Promise<void> {
   const path = `payments/${payment.id}`;
+  const rawProof = payment.proofUrl || '';
+  const safeProofUrl =
+    rawProof.startsWith('https://') || rawProof.startsWith('/api/payments/proof/')
+      ? rawProof.slice(0, 500)
+      : '';
+  const safeStudentName = (payment.studentName || 'Student').trim().slice(0, 80);
   try {
     await setDoc(
       doc(db, 'payments', payment.id),
       {
         studentId: payment.studentId,
-        studentCode: payment.studentCode,
-        studentName: payment.studentName.slice(0, 80),
-        studentEmail: payment.studentEmail.slice(0, 200),
-        studentWhatsapp: payment.studentWhatsapp.slice(0, 24),
+        studentCode: (payment.studentCode || 'TE-STUDENT').slice(0, 24),
+        studentName: safeStudentName.length >= 2 ? safeStudentName : 'Student',
+        studentEmail: (payment.studentEmail || '').slice(0, 200),
+        studentWhatsapp: (payment.studentWhatsapp || '').slice(0, 24),
         subjectId: payment.subjectId,
         subjectIds: payment.subjectIds?.length ? payment.subjectIds.slice(0, 5) : [payment.subjectId],
         amount: payment.amount,
-        senderAccountName: payment.senderAccountName.slice(0, 100),
-        transactionRef: payment.transactionRef.slice(0, 80),
-        narration: payment.narration.slice(0, 120),
-        proofUrl: payment.proofUrl || '',
-        proofFileName: payment.proofFileName || '',
+        senderAccountName: (payment.senderAccountName || '').slice(0, 100),
+        transactionRef: (payment.transactionRef || '').slice(0, 80),
+        narration: (payment.narration || '').slice(0, 120),
+        proofUrl: safeProofUrl,
+        proofFileName: (payment.proofFileName || '').slice(0, 160),
         status: payment.status,
-        rejectionReason: payment.rejectionReason || '',
+        rejectionReason: (payment.rejectionReason || '').slice(0, 300),
         createdAt: serverTimestamp(),
         expiresAt: Timestamp.fromMillis(payment.expiresAt),
         updatedAt: serverTimestamp(),
@@ -539,6 +545,12 @@ export async function updateCloudPaymentProof(params: {
   const path = `payments/${params.paymentId}`;
   const payRef = doc(db, 'payments', params.paymentId);
   const safeEmail = params.studentEmail.trim().toLowerCase().slice(0, 200);
+  const rawProof = params.proofUrl || '';
+  const safeProofUrl =
+    rawProof.startsWith('https://') || rawProof.startsWith('/api/payments/proof/')
+      ? rawProof.slice(0, 500)
+      : '';
+  const safeProofFileName = (params.proofFileName || '').slice(0, 160);
   try {
     await updateDoc(payRef, {
       senderAccountName: params.senderAccountName.slice(0, 100),
@@ -546,8 +558,8 @@ export async function updateCloudPaymentProof(params: {
       studentWhatsapp: params.studentWhatsapp.slice(0, 24),
       transactionRef: params.transactionRef.slice(0, 80),
       narration: params.narration.slice(0, 120),
-      proofUrl: params.proofUrl,
-      proofFileName: params.proofFileName,
+      proofUrl: safeProofUrl,
+      proofFileName: safeProofFileName,
       status: 'proof_submitted',
       submittedAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -557,11 +569,12 @@ export async function updateCloudPaymentProof(params: {
     // create the complete proof_submitted document immediately so Admin sees it!
     if (params.payment) {
       const p = params.payment;
+      const safeStudentName = (p.studentName || 'TopicEdge Student').trim().slice(0, 80);
       try {
         await setDoc(payRef, {
           studentId: p.studentId,
-          studentCode: p.studentCode || 'TE-STUDENT',
-          studentName: (p.studentName || 'TopicEdge Student').trim().slice(0, 80),
+          studentCode: (p.studentCode || 'TE-STUDENT').slice(0, 24),
+          studentName: safeStudentName.length >= 2 ? safeStudentName : 'TopicEdge Student',
           studentEmail: safeEmail,
           studentWhatsapp: params.studentWhatsapp.slice(0, 24),
           subjectId: p.subjectId,
@@ -570,8 +583,8 @@ export async function updateCloudPaymentProof(params: {
           senderAccountName: params.senderAccountName.slice(0, 100),
           transactionRef: params.transactionRef.slice(0, 80),
           narration: params.narration.slice(0, 120),
-          proofUrl: params.proofUrl,
-          proofFileName: params.proofFileName,
+          proofUrl: safeProofUrl,
+          proofFileName: safeProofFileName,
           status: 'proof_submitted',
           rejectionReason: '',
           createdAt: serverTimestamp(),

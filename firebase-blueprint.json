@@ -71,7 +71,7 @@
         "senderAccountName": { "type": "string", "maxLength": 100 },
         "transactionRef": { "type": "string", "maxLength": 80 },
         "narration": { "type": "string", "maxLength": 120 },
-        "proofUrl": { "type": "string", "maxLength": 260 },
+        "proofUrl": { "type": "string", "maxLength": 500 },
         "status": { "type": "string", "enum": ["awaiting_payment", "proof_submitted", "under_review", "approved", "rejected", "expired"] },
         "rejectionReason": { "type": "string", "maxLength": 300 },
         "createdAt": { "type": "string", "format": "date-time" },
