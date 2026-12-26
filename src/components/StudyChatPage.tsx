@@ -124,6 +124,7 @@ interface StudyChatPageProps {
   cloudUsers?: UserProfile[];
   onRequireLogin: () => void;
   onGoPractice: () => void;
+  onGoAdmin?: () => void;
 }
 
 const SUBJECT_LABELS: Record<StudyGroupSubject, string> = {
@@ -356,6 +357,7 @@ export function StudyChatPage({
   cloudUsers = [],
   onRequireLogin,
   onGoPractice,
+  onGoAdmin,
 }: StudyChatPageProps) {
   const isOnline = useOnlineStatus();
   const [rawGroups, setRawGroups] = useState<StudyGroup[]>([]);
@@ -809,36 +811,36 @@ export function StudyChatPage({
   const approvedGroups = useMemo(() => {
     const q = channelSearch.trim().toLowerCase();
     return groups
-      .filter((g) => g.status === 'approved')
+      .filter((g) => g && g.status === 'approved')
       .filter((g) => subjectFilter === 'all' || g.subject === subjectFilter || g.subject === 'all')
       .filter(
         (g) =>
           !q ||
-          g.name.toLowerCase().includes(q) ||
-          (g.description || '').toLowerCase().includes(q) ||
-          (g.reason || '').toLowerCase().includes(q)
+          String(g.name || '').toLowerCase().includes(q) ||
+          String(g.description || '').toLowerCase().includes(q) ||
+          String(g.reason || '').toLowerCase().includes(q)
       );
   }, [groups, subjectFilter, channelSearch]);
 
   const myPendingOrRejected = useMemo(
     () =>
-      user ? groups.filter((g) => g.creatorUid === user.uid && g.status !== 'approved') : [],
+      user ? groups.filter((g) => g && g.creatorUid === user.uid && g.status !== 'approved') : [],
     [groups, user]
   );
 
   const isOfficialGroup = Boolean(isOfficialStudyGroup(activeGroup));
   const ownerAdminUids = useMemo(() => {
     const ids = new Set<string>(['owner']);
-    if (user?.uid && user.email?.toLowerCase() === OWNER_ADMIN_EMAIL) {
+    if (user?.uid && String(user.email || '').toLowerCase() === OWNER_ADMIN_EMAIL) {
       ids.add(user.uid);
     }
-    for (const u of cloudUsers) {
-      if (u?.uid && u.email?.toLowerCase() === OWNER_ADMIN_EMAIL) {
+    for (const u of Array.isArray(cloudUsers) ? cloudUsers : []) {
+      if (u?.uid && String(u.email || '').toLowerCase() === OWNER_ADMIN_EMAIL) {
         ids.add(u.uid);
       }
     }
-    for (const d of directoryUsers) {
-      if (d?.id && d.email?.toLowerCase() === OWNER_ADMIN_EMAIL) {
+    for (const d of Array.isArray(directoryUsers) ? directoryUsers : []) {
+      if (d?.id && String(d.email || '').toLowerCase() === OWNER_ADMIN_EMAIL) {
         ids.add(d.id);
       }
     }
@@ -891,14 +893,17 @@ export function StudyChatPage({
   const activeStarTier = getGroupStarTier(activeApprovedCount, isOfficialGroup);
   const participantNameByUid = useMemo(() => {
     const map = new Map<string, string>();
-    for (const u of cloudUsers) {
-      if (u?.uid && u?.fullName?.trim()) map.set(u.uid, u.fullName.trim());
+    for (const u of Array.isArray(cloudUsers) ? cloudUsers : []) {
+      const n = String(u?.fullName || '').trim();
+      if (u?.uid && n) map.set(u.uid, n);
     }
-    for (const d of directoryUsers) {
-      if (d?.id && d?.fullName?.trim()) map.set(d.id, d.fullName.trim());
+    for (const d of Array.isArray(directoryUsers) ? directoryUsers : []) {
+      const n = String(d?.fullName || '').trim();
+      if (d?.id && n) map.set(d.id, n);
     }
-    for (const m of members) {
-      if (m?.uid && m?.name?.trim()) map.set(m.uid, m.name.trim());
+    for (const m of Array.isArray(members) ? members : []) {
+      const n = String(m?.name || '').trim();
+      if (m?.uid && n) map.set(m.uid, n);
     }
     return map;
   }, [cloudUsers, directoryUsers, members]);
@@ -2317,6 +2322,15 @@ export function StudyChatPage({
             >
               <ArrowLeft className="h-4 w-4" />
             </button>
+            {isAdmin && onGoAdmin && (
+              <button
+                type="button"
+                onClick={onGoAdmin}
+                className="mt-0.5 shrink-0 rounded-lg border border-[#0B1F3A]/20 bg-[#EEF2F7] px-2.5 py-2 text-[11px] font-bold text-[#0B1F3A] hover:bg-[#E2E8F0]"
+              >
+                Admin
+              </button>
+            )}
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="font-display text-lg sm:text-xl font-extrabold text-[#0B1F3A] truncate">
@@ -3915,6 +3929,16 @@ export function StudyChatPage({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {isAdmin && onGoAdmin && (
+            <button
+              type="button"
+              onClick={onGoAdmin}
+              className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[#CBD5E1] bg-white px-4 py-3 text-xs font-bold text-[#0B1F3A] hover:bg-[#F1F5F9]"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              Back to Admin
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {

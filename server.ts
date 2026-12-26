@@ -83,21 +83,36 @@ async function verifySignedInRequest(req: Request): Promise<VerifiedFirebaseUser
 function readServerSupabaseEnv() {
   const url = String(
     process.env.SUPABASEURL ||
+      process.env.VITESUPABASEURL ||
       process.env.VITE_SUPABASE_URL ||
       process.env.NEXT_PUBLIC_SUPABASE_URL ||
       process.env.SUPABASE_URL ||
       ''
   )
     .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim()
     .replace(/\/+$/, '');
   const anonKey = String(
     process.env.SUPABASEKEY ||
+      process.env.SUPABASEANONKEY ||
+      process.env.VITESUPABASEANONKEY ||
+      process.env.VITESUPABASEKEY ||
       process.env.VITE_SUPABASE_ANON_KEY ||
+      process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
       process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
       process.env.SUPABASE_ANON_KEY ||
       ''
-  ).trim();
-  return { url, anonKey };
+  )
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
+  const normalizedUrl =
+    url && !/^https?:\/\//i.test(url) && /^[a-z0-9-]+\.supabase\.co/i.test(url)
+      ? `https://${url}`
+      : url;
+  return { url: normalizedUrl, anonKey };
 }
 
 async function verifySupabaseOwnerToken(rawToken: string): Promise<string | null> {
@@ -124,7 +139,7 @@ async function verifySupabaseOwnerToken(rawToken: string): Promise<string | null
 
 async function verifyOwnerAdminRequest(req: Request): Promise<string | null> {
   const u = await verifySignedInRequest(req);
-  if (u && u.emailVerified && u.email === OWNER_ADMIN_EMAIL) {
+  if (u && u.email === OWNER_ADMIN_EMAIL) {
     return u.email;
   }
   const authHeader = String(req.headers.authorization || '');
@@ -133,9 +148,16 @@ async function verifyOwnerAdminRequest(req: Request): Promise<string | null> {
     const sbOwner = await verifySupabaseOwnerToken(match[1]);
     if (sbOwner) return sbOwner;
   }
-  // If a valid HMAC-signed Admin PIN session token was issued to the verified owner email,
-  // allow owner-scoped operations like PDF parsing while keeping PIN verification mandatory.
-  const pinToken = String(req.headers['x-admin-pin-token'] || '');
+  const sbTokenHeader = String(req.headers['x-supabase-token'] || '').trim();
+  if (sbTokenHeader) {
+    const sbOwner = await verifySupabaseOwnerToken(sbTokenHeader);
+    if (sbOwner) return sbOwner;
+  }
+  // If a valid HMAC-signed Admin session/PIN token was issued to the verified owner email,
+  // allow owner-scoped operations like PDF/image parsing and AI tools.
+  const pinToken = String(
+    req.headers['x-admin-pin-token'] || req.headers['x-admin-session-token'] || ''
+  ).trim();
   if (pinToken && verifyPinSessionToken(pinToken)) {
     return OWNER_ADMIN_EMAIL;
   }
@@ -211,8 +233,23 @@ async function verifyGroupAccessPermission(params: {
 
 // 4-Digit Admin PIN security (scrypt hash + brute-force lockout + HMAC session token)
 const ADMIN_PIN_FILE = path.resolve(ROOT_DIR, 'data', 'admin_pin.json');
-const ADMIN_SESSION_SECRET =
-  process.env.ADMIN_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const ADMIN_SESSION_SECRET_FILE = path.resolve(ROOT_DIR, 'data', 'admin_session.secret');
+function loadOrCreateAdminSessionSecret(): string {
+  if (process.env.ADMIN_SESSION_SECRET) return process.env.ADMIN_SESSION_SECRET;
+  try {
+    if (fs.existsSync(ADMIN_SESSION_SECRET_FILE)) {
+      const saved = fs.readFileSync(ADMIN_SESSION_SECRET_FILE, 'utf8').trim();
+      if (saved.length >= 32) return saved;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.mkdirSync(path.dirname(ADMIN_SESSION_SECRET_FILE), { recursive: true });
+    fs.writeFileSync(ADMIN_SESSION_SECRET_FILE, generated, { mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+const ADMIN_SESSION_SECRET = loadOrCreateAdminSessionSecret();
 const PIN_SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours (in-memory only on client)
 const PIN_MAX_ATTEMPTS = 5;
 const PIN_LOCKOUT_MS = 10 * 60 * 1000; // 10 minutes cooldown after 5 wrong tries
@@ -290,8 +327,11 @@ function getLockoutState() {
   return { lockedOut, retryAfterSeconds, remainingAttempts };
 }
 
-function issuePinSessionToken(email: string): { token: string; expiresAt: number } {
-  const expiresAt = Date.now() + PIN_SESSION_TTL_MS;
+function issuePinSessionToken(
+  email: string,
+  ttlMs = PIN_SESSION_TTL_MS
+): { token: string; expiresAt: number } {
+  const expiresAt = Date.now() + ttlMs;
   const payload = Buffer.from(
     JSON.stringify({ email: email.toLowerCase(), exp: expiresAt })
   ).toString('base64url');
@@ -300,6 +340,29 @@ function issuePinSessionToken(email: string): { token: string; expiresAt: number
     .update(payload)
     .digest('base64url');
   return { token: `${payload}.${sig}`, expiresAt };
+}
+
+const ADMIN_LONG_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
+function verifyPbkdf2HashNode(password: string, storedHash: string): boolean {
+  const parts = String(storedHash || '').split(':');
+  if (parts.length !== 3 || parts[0] !== 'pbkdf2') return false;
+  const [, saltHex, expectedHex] = parts;
+  if (!saltHex || !expectedHex) return false;
+  try {
+    const derived = crypto.pbkdf2Sync(
+      password,
+      Buffer.from(saltHex, 'hex'),
+      100_000,
+      32,
+      'sha256'
+    );
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
 }
 
 function verifyPinSessionToken(token: string | undefined): boolean {
@@ -611,237 +674,602 @@ async function startServer() {
     }
   });
 
-  // Extract readable text & structured questions from an uploaded PDF question sheet
-  // Uses fast unpdf text extraction first, then automatically falls back to Gemini AI
-  // multimodal PDF reading for scanned, image-based, or complex multi-column PDFs.
+  // Issue a signed 7-day Admin session token after verifying real owner credentials
+  // (existing Firebase/Supabase owner token, OR Supabase Auth password, OR Supabase public.users PBKDF2 password, OR Firebase Auth password).
+  app.post('/api/admin/issue-session', async (req: Request, res: Response) => {
+    const existingOwner = await verifyOwnerAdminRequest(req);
+    if (existingOwner) {
+      const session = issuePinSessionToken(existingOwner, ADMIN_LONG_SESSION_TTL_MS);
+      res.json({ ok: true, ...session });
+      return;
+    }
+
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    if (email !== OWNER_ADMIN_EMAIL || !password) {
+      res.status(403).json({ error: 'Access denied. Only the platform administrator can unlock this session.' });
+      return;
+    }
+
+    const { url: sbUrl, anonKey: sbAnonKey } = readServerSupabaseEnv();
+
+    // 1. Try Supabase Auth password sign-in (if configured)
+    if (sbUrl && sbAnonKey) {
+      try {
+        const authRes = await fetch(`${sbUrl}/auth/v1/token?grant_type=password`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: sbAnonKey,
+          },
+          body: JSON.stringify({ email, password }),
+        });
+        if (authRes.ok) {
+          const authData = (await authRes.json()) as { user?: { email?: string } };
+          if (String(authData.user?.email || '').toLowerCase() === OWNER_ADMIN_EMAIL) {
+            const session = issuePinSessionToken(OWNER_ADMIN_EMAIL, ADMIN_LONG_SESSION_TTL_MS);
+            res.json({ ok: true, ...session });
+            return;
+          }
+        }
+      } catch {
+        // continue to PBKDF2 table check
+      }
+
+      // 2. Try Supabase public.users PBKDF2 password check
+      try {
+        const qRes = await fetch(
+          `${sbUrl}/rest/v1/users?select=email,password_hash&email=ilike.${encodeURIComponent(email)}&limit=1`,
+          {
+            headers: {
+              apikey: sbAnonKey,
+              Authorization: `Bearer ${sbAnonKey}`,
+            },
+          }
+        );
+        if (qRes.ok) {
+          const rows = (await qRes.json()) as Array<{ email?: string; password_hash?: string }>;
+          const row = rows?.[0];
+          if (
+            row &&
+            String(row.email || '').toLowerCase() === OWNER_ADMIN_EMAIL &&
+            row.password_hash &&
+            verifyPbkdf2HashNode(password, row.password_hash)
+          ) {
+            const session = issuePinSessionToken(OWNER_ADMIN_EMAIL, ADMIN_LONG_SESSION_TTL_MS);
+            res.json({ ok: true, ...session });
+            return;
+          }
+        }
+      } catch {
+        // continue to Firebase check
+      }
+    }
+
+    // 3. Try Firebase Auth email/password check
+    if (firebaseWebApiKey) {
+      try {
+        const fbRes = await fetch(
+          `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(firebaseWebApiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email, password, returnSecureToken: true }),
+          }
+        );
+        if (fbRes.ok) {
+          const fbData = (await fbRes.json()) as { email?: string };
+          if (String(fbData.email || '').toLowerCase() === OWNER_ADMIN_EMAIL) {
+            const session = issuePinSessionToken(OWNER_ADMIN_EMAIL, ADMIN_LONG_SESSION_TTL_MS);
+            res.json({ ok: true, ...session });
+            return;
+          }
+        }
+      } catch {
+        // fall through
+      }
+    }
+
+    res.status(401).json({
+      error: 'Incorrect administrator password. Please check your password and try again.',
+    });
+  });
+
+  // Extract readable text & structured questions from an uploaded PDF, image photo, or text sheet
+  // Uses fast unpdf text extraction for digital PDFs, then automatically uses Gemini AI
+  // multimodal reading for scanned/image-based PDFs and uploaded JPG/PNG/WebP/GIF/BMP photos.
   app.post('/api/admin/parse-pdf', async (req: Request, res: Response) => {
     const ownerEmail = await verifyOwnerAdminRequest(req);
     if (!ownerEmail) {
       res.status(403).json({ error: 'Access denied. Please sign in as the Admin first.' });
       return;
     }
-    const pinToken = String(req.headers['x-admin-pin-token'] || '');
-    if (!verifyPinSessionToken(pinToken)) {
-      res.status(401).json({
-        error: 'Admin Console is locked. Please unlock with your 4-digit PIN first.',
-      });
-      return;
-    }
-    const { dataUrl, subjectId, subjectName, forceAi, topics: reqTopics } = req.body ?? {};
+    const { dataUrl, fileName, mimeType: reqMimeType, subjectId, subjectName, forceAi, topics: reqTopics } =
+      req.body ?? {};
     if (typeof dataUrl !== 'string' || !dataUrl.includes('base64,')) {
-      res.status(400).json({ error: 'Please upload a valid PDF file.' });
+      res.status(400).json({ error: 'Please upload a valid PDF, image, or text file.' });
       return;
     }
+    const metaMatch = dataUrl.match(/^data:([^;]+);base64,/i);
+    const dataUrlMime = (metaMatch?.[1] || '').trim().toLowerCase();
+    const rawMime = String(reqMimeType || dataUrlMime || '').trim().toLowerCase();
+    const lowerName = String(fileName || '').trim().toLowerCase();
+
     const base64Part = (dataUrl.split('base64,')[1] || '').replace(/\s+/g, '');
     const buffer = Buffer.from(base64Part, 'base64');
     if (buffer.length === 0 || buffer.length > 10 * 1024 * 1024) {
-      res.status(413).json({ error: 'PDF file must be 10 MB or smaller.' });
-      return;
-    }
-    // Check %PDF- magic bytes (allow brief leading whitespace in some mobile PDF generators)
-    const headerAscii = buffer.slice(0, 1024).toString('latin1');
-    if (!headerAscii.includes('%PDF-')) {
-      res.status(400).json({ error: 'Uploaded file is not a valid PDF document.' });
+      res.status(413).json({ error: 'Uploaded file must be 10 MB or smaller.' });
       return;
     }
 
+    // Detect file kind via magic bytes + declared MIME / extension
+    const headerAscii = buffer.slice(0, 1024).toString('latin1');
+    const isPdf = headerAscii.includes('%PDF-');
+    const isJpeg = buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+    const isPng =
+      buffer.length >= 8 &&
+      buffer[0] === 0x89 &&
+      buffer[1] === 0x50 &&
+      buffer[2] === 0x4e &&
+      buffer[3] === 0x47;
+    const isGif = headerAscii.startsWith('GIF87a') || headerAscii.startsWith('GIF89a');
+    const isWebp =
+      buffer.length >= 12 &&
+      buffer.slice(0, 4).toString('latin1') === 'RIFF' &&
+      buffer.slice(8, 12).toString('latin1') === 'WEBP';
+    const isBmp = buffer.length >= 2 && buffer[0] === 0x42 && buffer[1] === 0x4d;
+
+    const detectedImageMime = isJpeg
+      ? 'image/jpeg'
+      : isPng
+      ? 'image/png'
+      : isWebp
+      ? 'image/webp'
+      : isGif
+      ? 'image/gif'
+      : isBmp
+      ? 'image/bmp'
+      : rawMime.startsWith('image/')
+      ? rawMime
+      : '';
+    const isImage = Boolean(detectedImageMime) && !isPdf;
+    const isTextFile =
+      !isPdf &&
+      !isImage &&
+      (rawMime.startsWith('text/') ||
+        lowerName.endsWith('.txt') ||
+        lowerName.endsWith('.md') ||
+        lowerName.endsWith('.csv'));
+
+    if (!isPdf && !isImage && !isTextFile) {
+      res.status(400).json({
+        error: 'Unsupported file type. Please upload a PDF, image (JPG, PNG, WebP, GIF, BMP), or TXT file.',
+      });
+      return;
+    }
+
+    const safeSubjectName = String(subjectName || subjectId || 'Science').trim().slice(0, 60);
+    const topicList: string[] = Array.isArray(reqTopics)
+      ? reqTopics
+          .slice(0, 60)
+          .map((t: unknown) => {
+            if (typeof t === 'string') return t.trim().slice(0, 120);
+            if (t && typeof t === 'object' && 'name' in t) {
+              return String((t as { name?: unknown }).name || '').trim().slice(0, 120);
+            }
+            return '';
+          })
+          .filter(Boolean)
+      : [];
+
     let extractedText = '';
     let totalPages = 1;
-    let unpdfFailed = false;
-    if (!forceAi) {
+    let rawMaxQuestionNumber = 0;
+
+    const detectHighestQuestionNumber = (text: string): number => {
+      if (!text) return 0;
+      const matches = text.matchAll(/(?:^|\n)\s*(?:Q(?:uestion)?\s*)?(\d{1,3})\s*[.):]\s+\S/gim);
+      let maxNum = 0;
+      const seen = new Set<number>();
+      for (const m of matches) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n) && n >= 1 && n <= 200) {
+          seen.add(n);
+          if (n > maxNum) maxNum = n;
+        }
+      }
+      // Require at least a small sequence so stray years/numbers don't inflate maxNum
+      if (seen.size < 3) return 0;
+      // Pick the largest plausible sequence ceiling (ignore outliers way above count)
+      const sorted = Array.from(seen).sort((a, b) => a - b);
+      let ceiling = sorted[0];
+      for (let i = 1; i < sorted.length; i++) {
+        if (sorted[i] - ceiling <= 15) {
+          ceiling = sorted[i];
+        }
+      }
+      return ceiling;
+    };
+
+    if (isTextFile) {
+      extractedText = buffer.toString('utf8');
+      rawMaxQuestionNumber = detectHighestQuestionNumber(extractedText);
+      if (!forceAi && !aiClient && extractedText.trim().length > 0) {
+        res.json({ text: extractedText, totalPages: 1, usedAi: false, fileKind: 'text' });
+        return;
+      }
+    } else if (isPdf) {
       try {
         const result = await extractText(new Uint8Array(buffer), { mergePages: true });
         extractedText = Array.isArray(result.text)
           ? result.text.join('\n')
           : String(result.text || '');
         totalPages = Number(result.totalPages) || 1;
+        rawMaxQuestionNumber = detectHighestQuestionNumber(extractedText);
       } catch (err) {
-        unpdfFailed = true;
-        console.warn('unpdf parse failed; attempting Gemini AI PDF fallback:', err);
+        console.warn('unpdf parse failed; using Gemini AI PDF reader:', err);
       }
     }
 
-    const shouldUseAiFallback =
-      Boolean(forceAi) || unpdfFailed || extractedText.trim().length < 20;
+    // For PDFs and images, ALWAYS prefer Gemini AI when configured so multi-column,
+    // scanned, or tricky layouts never silently lose half the questions.
+    const shouldUseAi = Boolean(aiClient) && (isPdf || isImage || Boolean(forceAi) || extractedText.trim().length < 20);
 
-    if (!shouldUseAiFallback) {
-      res.json({ text: extractedText, totalPages, usedAi: false });
-      return;
-    }
-
-    if (!aiClient) {
-      if (extractedText.trim().length >= 20) {
-        res.json({ text: extractedText, totalPages, usedAi: false });
+    if (!shouldUseAi) {
+      if (!isImage && extractedText.trim().length >= 20) {
+        res.json({
+          text: extractedText,
+          totalPages,
+          expectedTotal: rawMaxQuestionNumber || undefined,
+          usedAi: false,
+          fileKind: isPdf ? 'pdf' : 'text',
+        });
         return;
       }
       res.status(503).json({
         error:
-          'This PDF needs AI reading (scanned/complex layout), and GEMINI_API_KEY is not configured on the server.',
+          'This file needs AI reading (image/scanned/complex layout), and GEMINI_API_KEY is not configured on the server.',
       });
       return;
     }
 
-    try {
-      const safeSubjectName = String(subjectName || subjectId || 'Science').trim().slice(0, 60);
-      const topicList: string[] = Array.isArray(reqTopics)
-        ? reqTopics
-            .slice(0, 60)
-            .map((t: unknown) => {
-              if (typeof t === 'string') return t.trim().slice(0, 120);
-              if (t && typeof t === 'object' && 'name' in t) {
-                return String((t as { name?: unknown }).name || '').trim().slice(0, 120);
-              }
-              return '';
-            })
-            .filter(Boolean)
-        : [];
+    type RawParsedQuestion = {
+      questionNumber?: string | number;
+      question?: string;
+      question_text?: string;
+      optionA?: string;
+      optionB?: string;
+      optionC?: string;
+      optionD?: string;
+      option_a?: string;
+      option_b?: string;
+      option_c?: string;
+      option_d?: string;
+      correctAnswer?: string;
+      correct_answer?: string;
+      explanation?: string;
+      year?: string;
+      topic?: string;
+    };
 
-      const instructionLines = [
-        `Read every page of this Nigerian JAMB UTME ${safeSubjectName} PDF document carefully (including scanned pages, images, tables, and multi-column layouts).`,
-        'Extract EVERY multiple-choice question present in the PDF with complete accuracy.',
+    const parseJsonWithRecovery = (
+      raw: string
+    ): { totalPages?: number; totalQuestionsInFile?: number; questions: RawParsedQuestion[] } => {
+      const stripped = raw
+        .trim()
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+      try {
+        const direct = JSON.parse(stripped) as {
+          totalPages?: number;
+          totalQuestionsInFile?: number;
+          questions?: RawParsedQuestion[];
+        };
+        if (direct && typeof direct === 'object') {
+          return {
+            totalPages: Number(direct.totalPages) || undefined,
+            totalQuestionsInFile: Number(direct.totalQuestionsInFile) || undefined,
+            questions: Array.isArray(direct.questions) ? direct.questions : [],
+          };
+        }
+      } catch {
+        // Recover complete question objects if output was truncated mid-stream on a large PDF
+      }
+
+      const recovered: RawParsedQuestion[] = [];
+      const arrStart = stripped.indexOf('"questions"');
+      const scanFrom = arrStart >= 0 ? stripped.indexOf('[', arrStart) : stripped.indexOf('[');
+      if (scanFrom >= 0) {
+        let depth = 0;
+        let objStart = -1;
+        let inStr = false;
+        let escaped = false;
+        for (let i = scanFrom; i < stripped.length; i++) {
+          const ch = stripped[i];
+          if (escaped) {
+            escaped = false;
+            continue;
+          }
+          if (ch === '\\' && inStr) {
+            escaped = true;
+            continue;
+          }
+          if (ch === '"') {
+            inStr = !inStr;
+            continue;
+          }
+          if (inStr) continue;
+          if (ch === '{') {
+            if (depth === 0) objStart = i;
+            depth++;
+          } else if (ch === '}' && depth > 0) {
+            depth--;
+            if (depth === 0 && objStart >= 0) {
+              const slice = stripped.slice(objStart, i + 1);
+              try {
+                const obj = JSON.parse(slice) as RawParsedQuestion;
+                if (obj && (obj.question || obj.question_text)) {
+                  recovered.push(obj);
+                }
+              } catch {
+                // Skip malformed fragment
+              }
+              objStart = -1;
+            }
+          }
+        }
+      }
+      const pagesMatch = stripped.match(/"totalPages"\s*:\s*(\d+)/i);
+      const countMatch = stripped.match(/"totalQuestionsInFile"\s*:\s*(\d+)/i);
+      return {
+        totalPages: pagesMatch ? Number(pagesMatch[1]) : undefined,
+        totalQuestionsInFile: countMatch ? Number(countMatch[1]) : undefined,
+        questions: recovered,
+      };
+    };
+
+    const normalizeQuestionItem = (q: RawParsedQuestion, fallbackIdx: number) => {
+      const stem = String(q.question || q.question_text || '').trim();
+      const optA = String(q.optionA || q.option_a || '').trim();
+      const optB = String(q.optionB || q.option_b || '').trim();
+      const optC = String(q.optionC || q.option_c || '').trim();
+      const optD = String(q.optionD || q.option_d || '').trim();
+      const ansRaw = String(q.correctAnswer || q.correct_answer || '').trim().toUpperCase();
+      const ansMatch = ansRaw.match(/[ABCD]/);
+      const ans = ansMatch ? ansMatch[0] : '';
+      const rawNum = String(q.questionNumber ?? '').replace(/[^0-9]/g, '');
+      const qNum = rawNum ? Number(rawNum) : fallbackIdx;
+      return {
+        questionNumber: Number.isFinite(qNum) && qNum > 0 ? qNum : fallbackIdx,
+        question: stem,
+        option_a: optA,
+        option_b: optB,
+        option_c: optC,
+        option_d: optD,
+        correct_answer: ans || 'A',
+        answerMissing: !ans,
+        explanation:
+          String(q.explanation || '').trim() ||
+          `Correct answer is ${ans || 'A'}. Review or edit this explanation anytime.`,
+        year: String(q.year || '').replace(/[^0-9]/g, '').slice(0, 4),
+        topic: String(q.topic || '').trim(),
+      };
+    };
+
+    const buildMediaInputParts = () =>
+      isImage
+        ? [
+            {
+              type: 'image' as const,
+              mime_type: detectedImageMime || 'image/jpeg',
+              data: base64Part,
+            },
+          ]
+        : isTextFile
+        ? [
+            {
+              type: 'text' as const,
+              text: `DOCUMENT CONTENT:\n---\n${extractedText.slice(0, 90000)}\n---`,
+            },
+          ]
+        : [
+            {
+              type: 'document' as const,
+              mime_type: 'application/pdf' as const,
+              data: base64Part,
+            },
+          ];
+
+    const responseSchema = {
+      type: 'text' as const,
+      mime_type: 'application/json' as const,
+      schema: {
+        type: 'object' as const,
+        properties: {
+          totalPages: { type: 'integer' as const },
+          totalQuestionsInFile: { type: 'integer' as const },
+          questions: {
+            type: 'array' as const,
+            items: {
+              type: 'object' as const,
+              properties: {
+                questionNumber: { type: 'integer' as const },
+                question: { type: 'string' as const },
+                optionA: { type: 'string' as const },
+                optionB: { type: 'string' as const },
+                optionC: { type: 'string' as const },
+                optionD: { type: 'string' as const },
+                correctAnswer: { type: 'string' as const },
+                explanation: { type: 'string' as const },
+                year: { type: 'string' as const },
+                topic: { type: 'string' as const },
+              },
+              required: ['question', 'optionA', 'optionB', 'optionC', 'optionD'],
+            },
+          },
+        },
+        required: ['questions'],
+      },
+    };
+
+    const activeAiClient = aiClient!;
+    try {
+      const baseInstructions = [
+        isImage
+          ? `Read this Nigerian JAMB UTME ${safeSubjectName} question sheet image carefully (even if photographed at an angle, handwritten marks, tables, or multi-column layout).`
+          : isTextFile
+          ? `Read this Nigerian JAMB UTME ${safeSubjectName} question text carefully.`
+          : `Read EVERY SINGLE PAGE of this Nigerian JAMB UTME ${safeSubjectName} PDF document from page 1 to the very last page (including scanned pages, images, tables, and multi-column layouts).`,
+        'CRITICAL: Extract ALL multiple-choice questions in the file — do NOT stop at 15, 20, or 30 questions. Count how many total questions exist in the document and put that integer in totalQuestionsInFile.',
         'For each question provide:',
-        '- question: the full question stem (preserve formulas cleanly using simple LaTeX $...$ if needed).',
+        '- questionNumber: the question number shown in the file (1, 2, 3, ...).',
+        '- question: the full question stem (preserve formulas cleanly with simple LaTeX $...$ if needed).',
         '- optionA, optionB, optionC, optionD: the four option texts (omit leading "A.", "B." letters).',
-        '- correctAnswer: "A", "B", "C", or "D" if an answer key is included anywhere in the PDF; otherwise empty string "".',
-        '- explanation: brief explanation if included in the PDF, otherwise empty string "".',
+        '- correctAnswer: "A", "B", "C", or "D" from any answer key or highlight in the file; otherwise determine the correct JAMB UTME answer.',
+        '- explanation: 1 very short, crisp sentence explaining the correct answer (keep it brief so ALL questions fit in one complete response).',
         '- year: 4-digit year string if shown (e.g. "2023"), otherwise empty string "".',
         topicList.length > 0
           ? `- topic: pick the single best matching topic from this exact list: ${topicList.join(' | ')}`
           : '- topic: empty string "".',
-        'Do NOT invent or skip real questions found in the PDF.',
+        'Do NOT invent fake questions and do NOT skip real questions found in the file.',
       ];
 
-      const interaction = await aiClient.interactions.create({
-        model: 'gemini-helium',
-        store: false,
-        system_instruction:
-          'You are a precise Nigerian JAMB UTME document extractor. Read PDFs faithfully—including scanned or image-based pages—and return clean structured JSON with every multiple-choice question.',
-        input: [
-          {
-            type: 'document',
-            mime_type: 'application/pdf',
-            data: base64Part,
+      const runExtractionPass = async (extraInstruction?: string) => {
+        const promptText = extraInstruction
+          ? `${baseInstructions.join('\n')}\n\n${extraInstruction}`
+          : baseInstructions.join('\n');
+        const interaction = await activeAiClient.interactions.create({
+          model: 'gemini-helium',
+          store: false,
+          system_instruction:
+            'You are a thorough Nigerian JAMB UTME exam document extractor. Extract EVERY question across all pages faithfully without truncating or stopping early. Return valid JSON matching the schema.',
+          generation_config: {
+            thinking_level: 'low',
           },
-          {
-            type: 'text',
-            text: instructionLines.join('\n'),
-          },
-        ],
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              totalPages: { type: 'integer' },
-              questions: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    question: { type: 'string' },
-                    optionA: { type: 'string' },
-                    optionB: { type: 'string' },
-                    optionC: { type: 'string' },
-                    optionD: { type: 'string' },
-                    correctAnswer: { type: 'string' },
-                    explanation: { type: 'string' },
-                    year: { type: 'string' },
-                    topic: { type: 'string' },
-                  },
-                  required: ['question', 'optionA', 'optionB', 'optionC', 'optionD'],
-                },
-              },
-            },
-            required: ['questions'],
-          },
-        },
-      });
-
-      const rawJson = (interaction.output_text || '{}').trim();
-      const parsed = JSON.parse(rawJson) as {
-        totalPages?: number;
-        questions?: Array<{
-          question?: string;
-          optionA?: string;
-          optionB?: string;
-          optionC?: string;
-          optionD?: string;
-          correctAnswer?: string;
-          explanation?: string;
-          year?: string;
-          topic?: string;
-        }>;
+          input: [...buildMediaInputParts(), { type: 'text' as const, text: promptText }],
+          response_format: responseSchema,
+        });
+        const rawJson = (interaction.output_text || '{}').trim();
+        return parseJsonWithRecovery(rawJson);
       };
 
-      const aiQuestions = (Array.isArray(parsed.questions) ? parsed.questions : [])
-        .map((q) => {
-          const ansRaw = String(q.correctAnswer || '').trim().toUpperCase();
-          const ans = ['A', 'B', 'C', 'D'].includes(ansRaw.charAt(0))
-            ? ansRaw.charAt(0)
-            : '';
-          return {
-            question: String(q.question || '').trim(),
-            option_a: String(q.optionA || '').trim(),
-            option_b: String(q.optionB || '').trim(),
-            option_c: String(q.optionC || '').trim(),
-            option_d: String(q.optionD || '').trim(),
-            correct_answer: ans || 'A',
-            answerMissing: !ans,
-            explanation: String(q.explanation || '').trim(),
-            year: String(q.year || '').trim(),
-            topic: String(q.topic || '').trim(),
-          };
-        })
-        .filter((q) => q.question.length > 3 && (q.option_a || q.option_b));
+      const firstPass = await runExtractionPass();
+      const seenKeys = new Set<string>();
+      const seenNums = new Set<number>();
+      const mergedQuestions: Array<ReturnType<typeof normalizeQuestionItem>> = [];
 
-      const formattedText = aiQuestions
+      const mergeRawBatch = (items: RawParsedQuestion[]) => {
+        let added = 0;
+        for (const rawItem of items) {
+          const item = normalizeQuestionItem(rawItem, mergedQuestions.length + 1);
+          if (item.question.length <= 3 || (!item.option_a && !item.option_b)) continue;
+          const normKey = item.question.toLowerCase().replace(/\s+/g, ' ').slice(0, 140);
+          if (seenKeys.has(normKey)) continue;
+          seenKeys.add(normKey);
+          seenNums.add(item.questionNumber);
+          mergedQuestions.push(item);
+          added++;
+        }
+        return added;
+      };
+
+      mergeRawBatch(firstPass.questions);
+      let reportedTotal = Number(firstPass.totalQuestionsInFile) || 0;
+      let reportedPages = Number(firstPass.totalPages) || totalPages || 1;
+      let expectedTotal = Math.max(reportedTotal, rawMaxQuestionNumber);
+
+      // Automatic continuation passes if a PDF has more questions (e.g., extracted 20 of 40)
+      for (let pass = 0; pass < 2; pass++) {
+        const shouldContinue =
+          (expectedTotal > 0 && mergedQuestions.length < expectedTotal) ||
+          (pass === 0 && !isImage && mergedQuestions.length >= 18 && reportedPages >= 2);
+        if (!shouldContinue) break;
+
+        const maxExtractedNum = mergedQuestions.reduce(
+          (mx, q) => Math.max(mx, q.questionNumber || 0),
+          0
+        );
+        const missingNums: number[] = [];
+        if (expectedTotal > 0 && expectedTotal <= 200) {
+          for (let n = 1; n <= expectedTotal; n++) {
+            if (!seenNums.has(n)) missingNums.push(n);
+          }
+        }
+        const tailStems = mergedQuestions
+          .slice(-3)
+          .map((q) => `#${q.questionNumber}: ${q.question.slice(0, 70)}`)
+          .join(' | ');
+
+        const followUpPrompt =
+          missingNums.length > 0 && missingNums.length <= 80
+            ? `CONTINUATION PASS: You already extracted ${mergedQuestions.length} questions. Now extract ONLY the remaining MISSING questions (numbers: ${missingNums.join(', ')}). Do NOT repeat already-extracted questions (last extracted: ${tailStems}). If there are no more questions in the file, return an empty questions array.`
+            : `CONTINUATION PASS: You already extracted ${mergedQuestions.length} questions (up to question #${maxExtractedNum}; last extracted: ${tailStems}). Check the remaining pages of the file and extract ONLY questions AFTER #${maxExtractedNum} or any question that was skipped earlier. If all questions in the file were already extracted, return an empty questions array.`;
+
+        try {
+          const nextPass = await runExtractionPass(followUpPrompt);
+          if (nextPass.totalPages && nextPass.totalPages > reportedPages) {
+            reportedPages = nextPass.totalPages;
+          }
+          if (nextPass.totalQuestionsInFile && nextPass.totalQuestionsInFile > reportedTotal) {
+            reportedTotal = nextPass.totalQuestionsInFile;
+            expectedTotal = Math.max(reportedTotal, rawMaxQuestionNumber);
+          }
+          const added = mergeRawBatch(nextPass.questions);
+          if (added === 0) break;
+        } catch (contErr) {
+          console.warn('Continuation PDF extraction pass stopped:', contErr);
+          break;
+        }
+      }
+
+      // Sort nicely by question number when present
+      mergedQuestions.sort((a, b) => a.questionNumber - b.questionNumber);
+
+      const formattedText = mergedQuestions
         .map(
           (q, idx) =>
-            `${idx + 1}. ${q.question}\nA. ${q.option_a}\nB. ${q.option_b}\nC. ${q.option_c}\nD. ${q.option_d}\nAnswer: ${q.correct_answer}${
+            `${q.questionNumber || idx + 1}. ${q.question}\nA. ${q.option_a}\nB. ${q.option_b}\nC. ${q.option_c}\nD. ${q.option_d}\nAnswer: ${q.correct_answer}${
               q.explanation ? `\nExplanation: ${q.explanation}` : ''
             }`
         )
         .join('\n\n');
 
-      if (aiQuestions.length === 0 && extractedText.trim().length < 20) {
+      if (mergedQuestions.length === 0 && extractedText.trim().length < 20) {
         res.status(422).json({
-          error:
-            'Could not find readable multiple-choice questions in this PDF. Make sure the PDF pages are clear and contain A–D questions.',
+          error: isImage
+            ? 'Could not find readable multiple-choice questions in this image. Make sure the photo is sharp, well-lit, and shows options A–D.'
+            : 'Could not find readable multiple-choice questions in this file. Make sure it contains clear A–D questions.',
         });
         return;
       }
 
       res.json({
         text: formattedText || extractedText,
-        totalPages: Number(parsed.totalPages) || totalPages || 1,
+        totalPages: reportedPages,
+        expectedTotal: Math.max(expectedTotal, mergedQuestions.length),
         usedAi: true,
-        questions: aiQuestions,
+        fileKind: isImage ? 'image' : isTextFile ? 'text' : 'pdf',
+        questions: mergedQuestions,
       });
     } catch (err) {
-      console.error('Gemini PDF parse error:', err);
+      console.error('Gemini file parse error:', err);
       const msg = err instanceof Error ? err.message : '';
       res.status(502).json({
         error: msg
-          ? `AI could not read this PDF right now (${msg.slice(0, 140)}). Please try again.`
-          : 'AI could not read this PDF right now. Please make sure it is not password-protected and try again.',
+          ? `AI could not read this file right now (${msg.slice(0, 140)}). Please try again.`
+          : 'AI could not read this file right now. Please make sure it is clear and not password-protected.',
       });
     }
   });
 
-  // Server-side AI generation of original Possible JAMB Questions (owner admin + PIN session!)
+  // Server-side AI generation of original Possible JAMB Questions (verified owner admin)
   app.post('/api/ai/generate-questions', async (req: Request, res: Response) => {
     const ownerEmail = await verifyOwnerAdminRequest(req);
     if (!ownerEmail) {
       res.status(403).json({
         error: 'Access denied. Only the verified owner administrator can generate questions.',
-      });
-      return;
-    }
-    const pinToken = String(req.headers['x-admin-pin-token'] || '');
-    if (!verifyPinSessionToken(pinToken)) {
-      res.status(401).json({
-        error: 'Admin Console is locked. Please unlock with your 4-digit PIN first.',
       });
       return;
     }
@@ -2493,13 +2921,6 @@ async function startServer() {
       });
       return;
     }
-    const pinToken = String(req.headers['x-admin-pin-token'] || '');
-    if (!verifyPinSessionToken(pinToken)) {
-      res.status(401).json({
-        error: 'Admin Console is locked. Please unlock with your 4-digit PIN first.',
-      });
-      return;
-    }
     if (!aiClient) {
       res.status(503).json({
         error: 'GEMINI_API_KEY is not configured on the server.',
@@ -2555,13 +2976,6 @@ async function startServer() {
     if (!ownerEmail) {
       res.status(403).json({
         error: 'Access denied. Only the verified owner administrator can use AI topic sorting.',
-      });
-      return;
-    }
-    const pinToken = String(req.headers['x-admin-pin-token'] || '');
-    if (!verifyPinSessionToken(pinToken)) {
-      res.status(401).json({
-        error: 'Admin Console is locked. Please unlock with your 4-digit PIN first.',
       });
       return;
     }
@@ -2683,13 +3097,6 @@ async function startServer() {
       });
       return;
     }
-    const pinToken = String(req.headers['x-admin-pin-token'] || '');
-    if (!verifyPinSessionToken(pinToken)) {
-      res.status(401).json({
-        error: 'Admin Console is locked. Please unlock with your 4-digit PIN first.',
-      });
-      return;
-    }
     if (!aiClient) {
       res.status(503).json({
         error: 'GEMINI_API_KEY is not configured on the server.',
@@ -2723,7 +3130,7 @@ async function startServer() {
 
     try {
       const interaction = await aiClient.interactions.create({
-        model: EXPLAIN_FAST_MODEL,
+        model: 'gemini-helium',
         system_instruction: [
           'You inspect Nigerian JAMB UTME exam questions that currently have NO attached image/diagram.',
           'Identify whether each question genuinely REQUIRES a visual diagram, figure, graph, chart, histogram, circuit, table, map, geometric drawing, or labelled illustration to be answered accurately.',
@@ -2734,7 +3141,6 @@ async function startServer() {
           '- Evaluate every input question id.',
         ].join('\n'),
         input: `Questions to inspect for missing diagrams:\n${questionBlock}`,
-        generation_config: { thinking_level: 'low' },
         store: false,
         response_format: {
           type: 'text',

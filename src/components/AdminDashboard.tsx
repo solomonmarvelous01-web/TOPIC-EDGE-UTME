@@ -24,6 +24,7 @@ import {
   Maximize2,
   Megaphone,
   MessageCircle,
+  Pencil,
   Phone,
   Plus,
   Radio,
@@ -154,6 +155,12 @@ interface AdminDashboardProps {
   onUpsertQuestion: (q: Question) => void;
   onDeleteQuestion: (id: string) => void;
   onDeleteQuestionsBatch?: (ids: string[]) => void;
+  onClearNonAiQuestions?: () => Promise<{
+    ok: boolean;
+    message: string;
+    deletedCount: number;
+    keptAiCount: number;
+  }>;
   onApproveQuestionsBatch?: (ids: string[]) => void;
   onUpdateQuestionsBatch?: (updated: Question[]) => void;
   onBulkImport: (questions: Question[]) => void;
@@ -200,6 +207,7 @@ export function AdminDashboard({
   onUpsertQuestion,
   onDeleteQuestion,
   onDeleteQuestionsBatch,
+  onClearNonAiQuestions,
   onApproveQuestionsBatch,
   onUpdateQuestionsBatch,
   onBulkImport,
@@ -342,11 +350,15 @@ export function AdminDashboard({
   const [qShowAll, setQShowAll] = useState(false);
   const [confirmDeleteDrafts, setConfirmDeleteDrafts] = useState(false);
   const [confirmApproveDrafts, setConfirmApproveDrafts] = useState(false);
+  const [confirmClearNonAi, setConfirmClearNonAi] = useState(false);
+  const [clearingNonAiBusy, setClearingNonAiBusy] = useState(false);
   const [generatingExpBusy, setGeneratingExpBusy] = useState(false);
   const [generatingExpProgress, setGeneratingExpProgress] = useState('');
   const [singleExpBusyId, setSingleExpBusyId] = useState<string | null>(null);
   const [qActionMsg, setQActionMsg] = useState('');
   const [qFormOpen, setQFormOpen] = useState(false);
+  const [exportPanelOpen, setExportPanelOpen] = useState(false);
+  const [editingQ, setEditingQ] = useState<Question | null>(null);
   const [qForm, setQForm] = useState({
     subjectId: 'biology' as SubjectId,
     topicId: 'bio-cell',
@@ -388,6 +400,11 @@ export function AdminDashboard({
   const [aiSortProgress, setAiSortProgress] = useState('');
   const [showBulkValidPreview, setShowBulkValidPreview] = useState(false);
   const [payingReferralId, setPayingReferralId] = useState<string | null>(null);
+  const [unlockModalOpen, setUnlockModalOpen] = useState(false);
+  const [unlockPassword, setUnlockPassword] = useState('');
+  const [unlockBusy, setUnlockBusy] = useState(false);
+  const [unlockError, setUnlockError] = useState('');
+  const pendingAdminRetryRef = useRef<((token: string) => Promise<void> | void) | null>(null);
 
   // Live Admin System Monitoring & Student Management state
   const [activityLogs, setActivityLogs] = useState<SupabaseActivityLog[]>([]);
@@ -656,7 +673,83 @@ export function AdminDashboard({
     setConfirmDeleteBatch(null);
   };
 
-  const handleScanMissingDiagrams = async () => {
+  const getAdminAuthHeaders = async (
+    tokenOverride?: string
+  ): Promise<Record<string, string>> => {
+    const fbToken = await getAuthIdToken();
+    const sbToken = isSupabaseConfigured ? await supabaseGetValidAccessToken() : null;
+    const effectiveSessionToken = tokenOverride || adminPinToken || '';
+    const primaryToken = fbToken || sbToken;
+    return {
+      'Content-Type': 'application/json',
+      ...(primaryToken ? { Authorization: `Bearer ${primaryToken}` } : {}),
+      ...(sbToken ? { 'x-supabase-token': sbToken } : {}),
+      ...(effectiveSessionToken
+        ? {
+            'x-admin-pin-token': effectiveSessionToken,
+            'x-admin-session-token': effectiveSessionToken,
+          }
+        : {}),
+    };
+  };
+
+  const promptAdminUnlock = (
+    retryFn: (token: string) => Promise<void> | void,
+    initialMsg?: string
+  ) => {
+    pendingAdminRetryRef.current = retryFn;
+    setUnlockPassword('');
+    setUnlockError(initialMsg || '');
+    setUnlockModalOpen(true);
+  };
+
+  const handleConfirmAdminUnlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const pwd = unlockPassword;
+    if (!pwd) {
+      setUnlockError('Enter your administrator password to continue.');
+      return;
+    }
+    setUnlockBusy(true);
+    setUnlockError('');
+    try {
+      const resp = await fetch('/api/admin/issue-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: (actorEmail || 'solomonmarvelous01@gmail.com').trim().toLowerCase(),
+          password: pwd,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as { token?: string; error?: string };
+      if (!resp.ok || !data.token) {
+        setUnlockError(
+          data.error || 'Could not confirm your administrator password. Please check and try again.'
+        );
+        return;
+      }
+      const nextToken = data.token;
+      try {
+        sessionStorage.setItem('topicedge_admin_session_token_v1', nextToken);
+      } catch {
+        // ignore storage errors
+      }
+      onPinTokenUpdated?.(nextToken);
+      setUnlockModalOpen(false);
+      setUnlockPassword('');
+      const retry = pendingAdminRetryRef.current;
+      pendingAdminRetryRef.current = null;
+      if (retry) {
+        void retry(nextToken);
+      }
+    } catch {
+      setUnlockError('Could not reach the server. Check your internet connection and try again.');
+    } finally {
+      setUnlockBusy(false);
+    }
+  };
+
+  const handleScanMissingDiagrams = async (tokenOverride?: string) => {
     const targets = baseScopedQuestions.filter((q) => !q.imageUrl?.trim());
     if (targets.length === 0) {
       setQActionMsg('All questions in this filter already have an image attached.');
@@ -668,18 +761,14 @@ export function AdminDashboard({
     let flaggedCount = 0;
 
     try {
-      const token = await getAuthIdToken();
+      const headers = await getAdminAuthHeaders(tokenOverride);
       const CHUNK = 25;
       for (let i = 0; i < targets.length; i += CHUNK) {
         const chunk = targets.slice(i, i + CHUNK);
         setScanningDiagramsProgress(`${Math.min(i + chunk.length, targets.length)} / ${targets.length}`);
         const resp = await fetch('/api/admin/scan-missing-diagrams', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-            ...(adminPinToken ? { 'x-admin-pin-token': adminPinToken } : {}),
-          },
+          headers,
           body: JSON.stringify({
             questions: chunk.map((q) => ({
               id: q.id,
@@ -691,9 +780,16 @@ export function AdminDashboard({
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
+          if (resp.status === 401 || resp.status === 403) {
+            promptAdminUnlock(
+              (tok) => handleScanMissingDiagrams(tok),
+              'Confirm your Admin password once to run AI diagram scanning.'
+            );
+            return;
+          }
           setQActionMsg(
             data.error ||
-              'Could not complete AI diagram scan. Please unlock Admin PIN and try again.'
+              'Could not complete AI diagram scan right now. Please try again.'
           );
           return;
         }
@@ -919,11 +1015,11 @@ export function AdminDashboard({
   const runAiAutoSortTopics = async (
     targetQuestions: Question[],
     subjectId: SubjectId
-  ) => {
+  ): Promise<Question[]> => {
     const subjTopics = topics
       .filter((t) => t.subjectId === subjectId)
       .sort((a, b) => a.order - b.order);
-    if (subjTopics.length === 0 || targetQuestions.length === 0) return;
+    if (subjTopics.length === 0 || targetQuestions.length === 0) return targetQuestions;
 
     setAiSortingBusy(true);
     setBulkError('');
@@ -932,9 +1028,7 @@ export function AdminDashboard({
     let sortedCount = 0;
 
     try {
-      const fbToken = await getAuthIdToken();
-      const sbToken = isSupabaseConfigured ? await supabaseGetValidAccessToken() : null;
-      const token = fbToken || sbToken;
+      const headers = await getAdminAuthHeaders();
       for (let start = 0; start < targetQuestions.length; start += CHUNK) {
         const end = Math.min(start + CHUNK, targetQuestions.length);
         setAiSortProgress(
@@ -948,11 +1042,7 @@ export function AdminDashboard({
 
         const resp = await fetch('/api/admin/sort-question-topics', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-            ...(adminPinToken ? { 'x-admin-pin-token': adminPinToken } : {}),
-          },
+          headers,
           body: JSON.stringify({
             subjectId,
             topics: subjTopics.map((t) => ({
@@ -976,6 +1066,10 @@ export function AdminDashboard({
         });
       }
 
+      const sortedQuestions = targetQuestions.map((q, idx) => {
+        const newTopicId = assignedMap.get(idx);
+        return newTopicId ? { ...q, topicId: newTopicId } : q;
+      });
       setBulkResult((prev) => {
         if (!prev) return prev;
         const nextValid = prev.validQuestions.map((q, idx) => {
@@ -988,12 +1082,14 @@ export function AdminDashboard({
       setBulkMsg(
         `AI sorted ${sortedCount} of ${targetQuestions.length} question(s) into matching ${getSubjectName(subjectId)} topics. Review or adjust any topic below before confirming upload.`
       );
+      return sortedQuestions;
     } catch (err) {
       setBulkError(
         err instanceof Error
           ? err.message
           : 'AI topic sorting failed. You can still pick topics manually below.'
       );
+      return targetQuestions;
     } finally {
       setAiSortingBusy(false);
       setAiSortProgress('');
@@ -1054,6 +1150,20 @@ export function AdminDashboard({
     }
   };
 
+  const isSupportedUploadFile = (file: File): boolean => {
+    const n = file.name.toLowerCase();
+    const t = (file.type || '').toLowerCase();
+    return (
+      n.endsWith('.pdf') ||
+      t === 'application/pdf' ||
+      t.startsWith('image/') ||
+      /\.(jpe?g|png|webp|gif|bmp)$/.test(n) ||
+      t.startsWith('text/') ||
+      n.endsWith('.txt') ||
+      n.endsWith('.md')
+    );
+  };
+
   const handleSelectPdfFile = (file: File | null) => {
     setBulkMsg('');
     setBulkError('');
@@ -1064,14 +1174,16 @@ export function AdminDashboard({
       setBulkFileName('');
       return;
     }
-    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
-      setBulkError('Please select a valid .PDF file, or switch to the CSV / Excel tab.');
+    if (!isSupportedUploadFile(file)) {
+      setBulkError(
+        'Please select a PDF, image (JPG, PNG, WebP, GIF, BMP), or TXT file — or switch to CSV / Excel.'
+      );
       setSelectedPdfFile(null);
       setBulkFileName('');
       return;
     }
-    if (file.size > 8 * 1024 * 1024) {
-      setBulkError('That PDF is larger than 8 MB. Split it into smaller parts or paste the text directly.');
+    if (file.size > 10 * 1024 * 1024) {
+      setBulkError('That file is larger than 10 MB. Please split or compress it and try again.');
       setSelectedPdfFile(null);
       setBulkFileName('');
       return;
@@ -1080,7 +1192,7 @@ export function AdminDashboard({
     setBulkFileName(file.name);
   };
 
-  const handleBulkPdfFile = async (file: File | null) => {
+  const handleBulkPdfFile = async (file: File | null, tokenOverride?: string) => {
     setBulkMsg('');
     setBulkError('');
     setPdfStorageNotice('');
@@ -1088,61 +1200,48 @@ export function AdminDashboard({
     setBulkFileName(file?.name || '');
     if (!file) return;
     if (bulkMode === 'topic' && selectedBulkTopics.length === 0) {
-      setBulkError('Please select at least 1 topic in Step 1 before extracting your PDF.');
+      setBulkError('Please select at least 1 topic in Step 1 before reading your file.');
       return;
     }
-    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
-      setBulkError('Please select a valid .PDF file, or switch to the CSV / Excel tab.');
+    if (!isSupportedUploadFile(file)) {
+      setBulkError(
+        'Please select a PDF, image (JPG, PNG, WebP, GIF, BMP), or TXT file — or switch to CSV / Excel.'
+      );
       return;
     }
-    if (file.size > 8 * 1024 * 1024) {
-      setBulkError('That PDF is larger than 8 MB. Split it into smaller parts or paste the text directly.');
+    if (file.size > 10 * 1024 * 1024) {
+      setBulkError('That file is larger than 10 MB. Please split or compress it and try again.');
       return;
     }
+    const isImageFile =
+      (file.type || '').toLowerCase().startsWith('image/') ||
+      /\.(jpe?g|png|webp|gif|bmp)$/i.test(file.name);
+    const isPdfFile =
+      (file.type || '').toLowerCase() === 'application/pdf' || /\.pdf$/i.test(file.name);
     setBulkPdfBusy(true);
     try {
-      // 1. Upload original PDF permanently to Supabase Storage when connected
-      let storedPathMsg = '';
-      if (isSupabaseConfigured) {
-        const up = await supabaseUploadStorageFile({
-          bucket: 'question-uploads',
-          file,
-          fileName: file.name,
-          folder: `pdfs/${bulkSubj}`,
-          contentType: 'application/pdf',
-        });
-        if (up.ok && up.path) {
-          storedPathMsg = `Archived to Supabase Storage (${up.path}).`;
-          setPdfStorageNotice(storedPathMsg);
-        }
-      }
-
-      // 2. Read file as base64 data URL and send to server parser (with automatic Gemini AI fallback)
+      // Read file as base64 data URL and send straight to server parser (handles PDFs, images & TXT with Gemini AI)
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Could not read the selected PDF file.'));
+        reader.onerror = () => reject(new Error('Could not read the selected file.'));
         reader.readAsDataURL(file);
       });
-      const fbToken = await getAuthIdToken();
-      const sbToken = isSupabaseConfigured ? await supabaseGetValidAccessToken() : null;
-      const token = fbToken || sbToken;
+      const headers = await getAdminAuthHeaders(tokenOverride);
       const subjName = getSubjectName(bulkSubj);
       const topicNamesPayload =
         bulkMode === 'topic' && selectedBulkTopics.length > 0
           ? selectedBulkTopics.map((t) => t.name)
           : bulkSubjectTopics.map((t) => t.name);
 
-      const requestPdfParse = async (forceAi: boolean) => {
+      const requestFileParse = async (forceAi: boolean) => {
         const resp = await fetch('/api/admin/parse-pdf', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-            ...(adminPinToken ? { 'x-admin-pin-token': adminPinToken } : {}),
-          },
+          headers,
           body: JSON.stringify({
             dataUrl,
+            fileName: file.name,
+            mimeType: file.type || undefined,
             subjectId: bulkSubj,
             subjectName: subjName,
             topics: topicNamesPayload,
@@ -1153,10 +1252,18 @@ export function AdminDashboard({
         return { resp, payload };
       };
 
-      let { resp, payload: data } = await requestPdfParse(false);
+      // Always send PDFs and images straight to AI reader so multi-column/40+ question PDFs are never half-parsed
+      let { resp, payload: data } = await requestFileParse(isImageFile || isPdfFile);
       if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          promptAdminUnlock(
+            (tok) => handleBulkPdfFile(file, tok),
+            'Confirm your Admin password once so Bulk Upload can read your file right away.'
+          );
+          return;
+        }
         const errMsg =
-          data.error || 'Could not read this PDF right now. Please try again.';
+          data.error || 'Could not read this file right now. Please try again.';
         setBulkError(errMsg);
         if (isSupabaseConfigured) {
           void supabaseLogActivity({
@@ -1180,20 +1287,41 @@ export function AdminDashboard({
       const buildRowsFromAiQuestions = (
         aiQs: Array<Record<string, unknown>>
       ): Array<Record<string, unknown>> =>
-        aiQs.map((q, idx) => ({
-          id: `${bulkSubj.slice(0, 3)}-pdf-${Date.now()}-${idx + 1}`,
-          subject: subjName,
-          topic: String(q.topic || '').trim() || defaultTopicName,
-          question: String(q.question || '').trim(),
-          option_a: String(q.option_a || '').trim(),
-          option_b: String(q.option_b || '').trim(),
-          option_c: String(q.option_c || '').trim(),
-          option_d: String(q.option_d || '').trim(),
-          correct_answer: String(q.correct_answer || 'A').trim().toUpperCase(),
-          explanation: String(q.explanation || '').trim(),
-          year: String(q.year || '').trim(),
-          source_type: bulkSourceType,
-        }));
+        aiQs.map((q, idx) => {
+          const ansRaw = String(q.correct_answer || q.correctAnswer || 'A')
+            .trim()
+            .toUpperCase();
+          const ans = ['A', 'B', 'C', 'D'].includes(ansRaw.charAt(0)) ? ansRaw.charAt(0) : 'A';
+          const topicName = String(q.topic || '').trim() || defaultTopicName;
+          const qYear = String(q.year || q.examination_year || '')
+            .replace(/[^0-9]/g, '')
+            .slice(0, 4);
+          const qNumRaw = String(q.questionNumber ?? q.question_number ?? '')
+            .replace(/[^0-9]/g, '');
+          const refParts: string[] = [];
+          if (qYear) refParts.push(qYear);
+          refParts.push(`No. ${qNumRaw || idx + 1}`);
+          return {
+            question_id: `${bulkSubj.slice(0, 3)}-up-${Date.now()}-${idx + 1}`,
+            subject: subjName,
+            topic: topicName,
+            subtopic: topicName,
+            question_text: String(q.question || q.question_text || '').trim(),
+            option_A: String(q.option_a || q.optionA || '').trim(),
+            option_B: String(q.option_b || q.optionB || '').trim(),
+            option_C: String(q.option_c || q.optionC || '').trim(),
+            option_D: String(q.option_d || q.optionD || '').trim(),
+            correct_answer: ans,
+            explanation:
+              String(q.explanation || '').trim() ||
+              `Correct answer is ${ans}. Review or edit this explanation anytime.`,
+            examination_year: qYear,
+            source_type: bulkSourceType,
+            source_reference: refParts.join(' · '),
+            difficulty: 'medium',
+            status: bulkImportAsDraft ? 'draft' : 'approved',
+          };
+        });
 
       let finalRows: Array<Record<string, unknown>> = [];
       let usedAiExtraction = Boolean(data.usedAi);
@@ -1213,8 +1341,8 @@ export function AdminDashboard({
         if (parsed.length > 0) {
           finalRows = parsed as unknown as Array<Record<string, unknown>>;
         } else {
-          // Plain text didn't match standard numbering — automatically ask Gemini AI to read the PDF directly
-          const retry = await requestPdfParse(true);
+          // Plain text didn't match standard numbering — automatically ask Gemini AI to read the file directly
+          const retry = await requestFileParse(true);
           if (retry.resp.ok) {
             data = retry.payload;
             usedAiExtraction = true;
@@ -1235,7 +1363,7 @@ export function AdminDashboard({
           } else {
             const errMsg =
               retry.payload?.error ||
-              'Could not extract questions from this PDF right now. Please try again.';
+              'Could not read questions from this file right now. Please try again.';
             setBulkError(errMsg);
             return;
           }
@@ -1244,35 +1372,148 @@ export function AdminDashboard({
 
       if (finalRows.length === 0) {
         setBulkError(
-          `Read ${totalPages} page(s) from "${file.name}", but could not find multiple-choice questions with options A–D.`
+          `Read "${file.name}", but could not find multiple-choice questions with options A–D.`
         );
         return;
       }
 
-      runParsedRowsValidation(
-        finalRows,
-        `${file.name} (${totalPages} pg PDF${usedAiExtraction ? ' · AI Extracted' : ''})`
+      // Validate rows synchronously so we can save extracted questions straight into Question Drafts
+      const existingKeys = new Set(
+        questions.map((q) => `${q.subjectId}::${q.text.trim().toLowerCase()}`)
       );
-      if (usedAiExtraction) {
-        setBulkMsg(
-          `AI read "${file.name}" (${totalPages} page${totalPages === 1 ? '' : 's'}) and extracted ${finalRows.length} question(s). Review below and click Save Valid Questions.`
+      const allowedPool =
+        bulkMode === 'topic' && selectedBulkTopics.length > 0
+          ? selectedBulkTopics
+          : bulkSubjectTopics;
+      const fallbackTopicName = allowedPool[0]?.name || bulkSubjectTopics[0]?.name || '';
+      const normalizedRows =
+        bulkMode === 'ai-sort' || (bulkMode === 'topic' && selectedBulkTopics.length > 0)
+          ? finalRows.map((r) => {
+              const rawTopic = String(r.topic || '').trim();
+              const rawLower = rawTopic.toLowerCase();
+              const exactTopic = rawTopic
+                ? allowedPool.find((t) => t.name.trim().toLowerCase() === rawLower)
+                : undefined;
+              const partialTopic =
+                !exactTopic && rawTopic
+                  ? allowedPool.find((t) => {
+                      const tn = t.name.trim().toLowerCase();
+                      return tn.includes(rawLower) || rawLower.includes(tn);
+                    })
+                  : undefined;
+              const safeTopic = exactTopic?.name || partialTopic?.name || fallbackTopicName;
+              return {
+                ...r,
+                subject: subjName,
+                topic: safeTopic,
+                subtopic: String(r.subtopic || '').trim() || safeTopic,
+                source_type: String(r.source_type || '').trim() || bulkSourceType,
+              };
+            })
+          : finalRows;
+      const override =
+        bulkMode === 'topic' && selectedBulkTopics.length > 0
+          ? {
+              subjectId: bulkSubj,
+              allowedTopics: selectedBulkTopics.map((t) => ({
+                id: t.id,
+                name: t.name,
+                subtopics: t.subtopics,
+              })),
+              sourceType: bulkSourceType,
+            }
+          : bulkMode === 'ai-sort' && bulkSubjectTopics.length > 0
+          ? {
+              subjectId: bulkSubj,
+              allowedTopics: bulkSubjectTopics.map((t) => ({
+                id: t.id,
+                name: t.name,
+                subtopics: t.subtopics,
+              })),
+              sourceType: bulkSourceType,
+            }
+          : undefined;
+
+      const validationRes = validateBulkRows(normalizedRows, existingKeys, topics, override);
+      if (validationRes.validQuestions.length === 0) {
+        setBulkResult(validationRes);
+        setShowBulkValidPreview(true);
+        setBulkError(
+          validationRes.duplicateCount > 0 &&
+          validationRes.failedRows.length === validationRes.duplicateCount
+            ? `All ${validationRes.duplicateCount} question(s) in "${file.name}" are already in your Question Bank.`
+            : `Found ${finalRows.length} row(s) in "${file.name}", but none passed validation yet. Check the details below.`
         );
+        return;
       }
+
+      let readyQuestions = validationRes.validQuestions;
+      if (bulkMode === 'ai-sort' && bulkSubjectTopics.length > 0) {
+        readyQuestions = await runAiAutoSortTopics(readyQuestions, bulkSubj);
+      }
+
+      const importTime = Date.now();
+      const targetStatus: QuestionStatus = bulkImportAsDraft ? 'draft' : 'approved';
+      const questionsToSave: Question[] = readyQuestions.map((q, idx) => ({
+        ...q,
+        status: targetStatus,
+        createdAt: importTime + idx,
+      }));
+
+      onBulkImport(questionsToSave);
+      setSelectedPdfFile(null);
+      setBulkFileName('');
+      setBulkResult(null);
+      setShowBulkValidPreview(false);
+      const expectedTotal = Number(data.expectedTotal) || 0;
+      const skippedCount = validationRes.failedRows.length;
+      const destLabel = bulkImportAsDraft
+        ? 'Question Drafts (review & click Approve All to publish live)'
+        : 'Approved Questions (live immediately & counted in Verified Past)';
+      const notes: string[] = [];
+      if (usedAiExtraction) notes.push('Read with AI');
+      if (expectedTotal > questionsToSave.length) {
+        notes.push(`file appears to have ~${expectedTotal} questions`);
+      }
+      if (validationRes.duplicateCount > 0) {
+        notes.push(`${validationRes.duplicateCount} duplicate(s) skipped`);
+      }
+      if (skippedCount - validationRes.duplicateCount > 0) {
+        notes.push(`${skippedCount - validationRes.duplicateCount} incomplete row(s) skipped`);
+      }
+      const noteSuffix = notes.length > 0 ? ` (${notes.join(' · ')})` : '';
+      setBulkMsg(
+        `Added ${questionsToSave.length} question(s) from "${file.name}" to ${destLabel}.${noteSuffix}`
+      );
+      setQFilterSubj(bulkSubj);
+      setQFilterTopic('all');
+      setQFilterDate('all');
+      setQFilterDiagram('all');
+      setQFilterStatus(targetStatus);
+      setSelectedQIds([]);
+      setQShowAll(questionsToSave.length > 40);
+      setQActionMsg(
+        `Added ${questionsToSave.length} question(s) from "${file.name}" to ${
+          targetStatus === 'draft' ? 'Question Drafts' : 'Approved (Live)'
+        }.${noteSuffix}`
+      );
+      setTab('questions');
+
       if (isSupabaseConfigured) {
         void supabaseLogActivity({
           actorEmail,
           action: 'pdf_questions_extracted',
           targetId: file.name,
-          note: `Extracted ${finalRows.length} questions from ${file.name} (${totalPages} pages${
-            usedAiExtraction ? ', AI mode' : ''
-          }). ${storedPathMsg}`,
+          note: `Extracted & saved ${questionsToSave.length} ${targetStatus} questions from ${file.name} (${totalPages} page${
+            totalPages === 1 ? '' : 's'
+          }${usedAiExtraction ? ', AI mode' : ''}).`,
         });
       }
     } catch (err) {
       setBulkError(
         err instanceof Error
           ? err.message
-          : 'Could not process the PDF right now. Please try again.'
+          : 'Could not process this file right now. Please try again.'
       );
       setBulkFileName('');
     } finally {
@@ -1445,18 +1686,14 @@ export function AdminDashboard({
     setShowBulkValidPreview(false);
   };
 
-  const handleGenerateAi = async () => {
+  const handleGenerateAi = async (tokenOverride?: string) => {
     setAiBusy(true);
     setAiMsg('');
     try {
-      const token = await getAuthIdToken();
+      const headers = await getAdminAuthHeaders(tokenOverride);
       const res = await fetch('/api/ai/generate-questions', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          ...(adminPinToken ? { 'x-admin-pin-token': adminPinToken } : {}),
-        },
+        headers,
         body: JSON.stringify({
           subjectId: aiSubj,
           topicName: aiTopic,
@@ -1466,7 +1703,16 @@ export function AdminDashboard({
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'AI generation failed.');
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) {
+          promptAdminUnlock(
+            (tok) => handleGenerateAi(tok),
+            'Confirm your Admin password once to generate AI questions.'
+          );
+          return;
+        }
+        throw new Error(data.error || 'AI generation failed.');
+      }
       const incoming = (data.questions || []).map((q: Record<string, unknown>) => {
         const matchedTopic = topics.find(
           (t) =>
@@ -1964,7 +2210,13 @@ export function AdminDashboard({
             <button
               type="button"
               onClick={() => {
+                setQFilterSubj('all');
+                setQFilterTopic('all');
+                setQFilterDate('all');
+                setQFilterDiagram('all');
                 setQFilterStatus('draft');
+                setSelectedQIds([]);
+                setQShowAll(true);
                 setTab('questions');
               }}
               className="text-left rounded-xl border border-sky-200 bg-sky-50/70 p-4 transition hover:border-sky-400"
@@ -2290,7 +2542,7 @@ export function AdminDashboard({
                     : p.status === 'proof_submitted' || p.status === 'under_review'
                     ? { label: 'Awaiting Verification', cls: 'bg-amber-100 text-amber-900 border-amber-300' }
                     : p.status === 'awaiting_payment'
-                    ? { label: 'Started (Not Paid Yet)', cls: 'bg-slate-100 text-slate-700 border-slate-200' }
+                    ? { label: 'SEEN', cls: 'bg-amber-300 text-[#0B1F3A] border-amber-400 font-extrabold' }
                     : p.status === 'rejected'
                     ? { label: 'Rejected', cls: 'bg-red-100 text-red-800 border-red-200' }
                     : { label: 'Expired', cls: 'bg-slate-200 text-slate-700 border-slate-300' };
@@ -2518,6 +2770,10 @@ export function AdminDashboard({
                               {approvingPaymentId === p.id ? 'Unlocking...' : 'Approve Instead'}
                             </button>
                           </>
+                        ) : p.status === 'awaiting_payment' ? (
+                          <span className="inline-flex items-center gap-1 rounded-lg border border-amber-400 bg-amber-300 px-3.5 py-1.5 text-xs font-extrabold uppercase tracking-wide text-[#0B1F3A]">
+                            SEEN
+                          </span>
                         ) : (
                           <>
                             <button
@@ -2780,9 +3036,25 @@ export function AdminDashboard({
                       </tr>
                     ) : (
                       filteredStudents.map((st) => {
+                        const stEmail = (st.email || '').trim().toLowerCase();
                         const unlocked = entitlements.filter(
-                          (e) => e.studentId === st.uid && isEntitlementActive(e, Date.now())
+                          (e) =>
+                            isEntitlementActive(e, Date.now()) &&
+                            (e.studentId === st.uid ||
+                              (Boolean(stEmail) &&
+                                studentAccounts.some(
+                                  (acc) =>
+                                    acc.uid === e.studentId &&
+                                    (acc.email || '').trim().toLowerCase() === stEmail
+                                )))
                         );
+                        const hasApprovedPayment = approvedPayments.some(
+                          (p) =>
+                            p.studentId === st.uid ||
+                            (Boolean(stEmail) &&
+                              (p.studentEmail || '').trim().toLowerCase() === stEmail)
+                        );
+                        const isApprovedOrPaid = unlocked.length > 0 || hasApprovedPayment;
                         const stAttempts = allAttempts.filter((a) => a.studentId === st.uid);
                         const stComps = allCompScores.filter((c) => c.uid === st.uid);
                         return (
@@ -2815,13 +3087,15 @@ export function AdminDashboard({
                             <td className="px-4 py-3">
                               <span
                                 className={`inline-block rounded-md px-2 py-0.5 text-[10px] font-bold ${
-                                  unlocked.length > 0
+                                  isApprovedOrPaid
                                     ? 'bg-emerald-100 text-emerald-900'
                                     : 'bg-amber-100 text-amber-900'
                                 }`}
                               >
-                                {unlocked.length > 0
-                                  ? `${unlocked.length} Subject${unlocked.length === 1 ? '' : 's'} Open`
+                                {isApprovedOrPaid
+                                  ? unlocked.length > 0
+                                    ? `Approved · ${unlocked.length} Subject${unlocked.length === 1 ? '' : 's'}`
+                                    : 'Approved'
                                   : 'Unpaid'}
                               </span>
                             </td>
@@ -2851,8 +3125,70 @@ export function AdminDashboard({
 
       {/* QUESTIONS */}
       {tab === 'questions' && (
-        <div className="mt-6 space-y-5">
-          {/* Admin Question Bank Export & Backup */}
+        <div className="mt-6 space-y-4">
+          {/* Quick Status Tabs (one click between Drafts, Approved, Rejected & All) */}
+          {(() => {
+            const scopedBySubj = questions.filter(
+              (q) => qFilterSubj === 'all' || q.subjectId === qFilterSubj
+            );
+            const allCnt = scopedBySubj.length;
+            const draftCnt = scopedBySubj.filter((q) => q.status === 'draft').length;
+            const approvedCnt = scopedBySubj.filter((q) => q.status === 'approved').length;
+            const rejectedCnt = scopedBySubj.filter((q) => q.status === 'rejected').length;
+            const tabsList: Array<{ key: QuestionStatus | 'all'; label: string; count: number; cls: string }> = [
+              { key: 'all', label: 'All Questions', count: allCnt, cls: 'bg-[#0B1F3A] text-[#FDE047]' },
+              { key: 'draft', label: 'Question Drafts', count: draftCnt, cls: 'bg-amber-500 text-[#0B1F3A]' },
+              { key: 'approved', label: 'Approved (Live)', count: approvedCnt, cls: 'bg-emerald-600 text-white' },
+              { key: 'rejected', label: 'Rejected', count: rejectedCnt, cls: 'bg-red-600 text-white' },
+            ];
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#CBD5E1] bg-white p-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {tabsList.map((st) => {
+                    const active = qFilterStatus === st.key;
+                    return (
+                      <button
+                        key={st.key}
+                        type="button"
+                        onClick={() => {
+                          setQFilterStatus(st.key);
+                          setSelectedQIds([]);
+                          setConfirmDeleteBatch(null);
+                          setConfirmDeleteDrafts(false);
+                          setConfirmApproveDrafts(false);
+                        }}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                          active
+                            ? st.cls
+                            : 'bg-[#F1F5F9] text-[#334155] hover:bg-[#E2E8F0]'
+                        }`}
+                      >
+                        <span>{st.label}</span>
+                        <span
+                          className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
+                            active ? 'bg-black/15 text-current' : 'bg-white text-[#0B1F3A]'
+                          }`}
+                        >
+                          {st.count.toLocaleString()}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setExportPanelOpen((v) => !v)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-3 py-1.5 text-xs font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
+                >
+                  <Database className="h-3.5 w-3.5 text-[#D4A017]" />
+                  {exportPanelOpen ? 'Hide Export' : 'Export / Back Up'}
+                </button>
+              </div>
+            );
+          })()}
+
+          {/* Admin Question Bank Export & Backup (Collapsible so questions stay right at the top) */}
+          {exportPanelOpen && (
           <div className="rounded-2xl border border-[#CBD5E1] bg-white p-4 sm:p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -3030,6 +3366,7 @@ export function AdminDashboard({
               <div className="text-xs font-semibold text-emerald-800">{exportNotice}</div>
             )}
           </div>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap gap-2">
               <select
@@ -3219,6 +3556,24 @@ export function AdminDashboard({
                   </button>
                 </>
               )}
+              {onClearNonAiQuestions &&
+                questions.some((q) => q.sourceType !== 'ai_possible') && (
+                  <button
+                    type="button"
+                    disabled={clearingNonAiBusy}
+                    onClick={() => {
+                      setConfirmDeleteBatch(null);
+                      setConfirmApproveDrafts(false);
+                      setConfirmDeleteDrafts(false);
+                      setConfirmClearNonAi(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-100 disabled:opacity-60"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete All Non-AI (
+                    {questions.filter((q) => q.sourceType !== 'ai_possible').length.toLocaleString()})
+                  </button>
+                )}
               <button
                 type="button"
                 onClick={() => setQFormOpen((v) => !v)}
@@ -3228,6 +3583,51 @@ export function AdminDashboard({
               </button>
             </div>
           </div>
+
+          {confirmClearNonAi && onClearNonAiQuestions && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-950">
+              <span>
+                Start fresh? This permanently deletes all{' '}
+                <strong>
+                  {questions.filter((q) => q.sourceType !== 'ai_possible').length.toLocaleString()}
+                </strong>{' '}
+                uploaded/past/sample questions from this browser and cloud database. All{' '}
+                <strong className="text-emerald-800">
+                  {questions.filter((q) => q.sourceType === 'ai_possible').length.toLocaleString()} AI
+                  Possible Practice
+                </strong>{' '}
+                questions will be <strong>kept safe</strong>.
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={clearingNonAiBusy}
+                  onClick={() => setConfirmClearNonAi(false)}
+                  className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-1.5 font-bold text-[#0B1F3A]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={clearingNonAiBusy}
+                  onClick={async () => {
+                    setClearingNonAiBusy(true);
+                    try {
+                      const res = await onClearNonAiQuestions();
+                      setQActionMsg(res.message);
+                      setConfirmClearNonAi(false);
+                    } finally {
+                      setClearingNonAiBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 font-bold text-white hover:bg-red-700 disabled:opacity-60"
+                >
+                  {clearingNonAiBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                  {clearingNonAiBusy ? 'Deleting...' : 'Yes, Delete & Keep AI'}
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Selection & Delete Bar (works even AFTER questions are Approved!) */}
           {filteredQuestions.length > 0 && (
@@ -3365,8 +3765,10 @@ export function AdminDashboard({
                         .forEach((q) => onUpsertQuestion({ ...q, status: 'approved' }));
                     }
                     setConfirmApproveDrafts(false);
+                    setQFilterStatus('approved');
+                    setQShowAll(ids.length > 40);
                     setQActionMsg(
-                      `Approved ${ids.length} draft question(s). They are now live for students!`
+                      `Approved ${ids.length} draft question(s)! Now showing your Approved (Live) questions below.`
                     );
                   }}
                   className="rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700"
@@ -3422,18 +3824,18 @@ export function AdminDashboard({
             <span>
               Showing{' '}
               <strong>
-                {qShowAll ? filteredQuestions.length : Math.min(40, filteredQuestions.length)}
+                {qShowAll ? filteredQuestions.length : Math.min(100, filteredQuestions.length)}
               </strong>{' '}
               of <strong>{filteredQuestions.length}</strong> question
               {filteredQuestions.length === 1 ? '' : 's'}
             </span>
-            {filteredQuestions.length > 40 && (
+            {filteredQuestions.length > 100 && (
               <button
                 type="button"
                 onClick={() => setQShowAll((v) => !v)}
                 className="font-bold text-[#0B1F3A] underline"
               >
-                {qShowAll ? 'Show first 40 only' : `Show all ${filteredQuestions.length}`}
+                {qShowAll ? 'Show first 100 only' : `Show all ${filteredQuestions.length}`}
               </button>
             )}
           </div>
@@ -3633,7 +4035,7 @@ export function AdminDashboard({
           )}
 
           <div className="space-y-2.5">
-            {(qShowAll ? filteredQuestions : filteredQuestions.slice(0, 40)).map((q, idx) => {
+            {(qShowAll ? filteredQuestions : filteredQuestions.slice(0, 100)).map((q, idx) => {
               const topicLabel = topics.find((t) => t.id === q.topicId)?.name || q.topicId;
               const uploadInfo = formatUploadDateInfo(q.createdAt, nowForDates);
               const needsDiagram = isDiagramMissing(q);
@@ -3749,8 +4151,35 @@ export function AdminDashboard({
                           </button>
                         </div>
                       )}
-                      <div className="mt-1.5 text-sm font-medium text-[#0B1F3A]">
+                      <div className="mt-2 text-sm font-semibold leading-snug text-[#0B1F3A]">
                         <MathText text={q.text} />
+                      </div>
+                      <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
+                        {(['A', 'B', 'C', 'D'] as OptionKey[]).map((optKey) => {
+                          const isCorrect = q.correctAnswer === optKey;
+                          const optText = q.options?.[optKey] || '';
+                          return (
+                            <div
+                              key={optKey}
+                              className={`flex items-start gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs ${
+                                isCorrect
+                                  ? 'border-emerald-300 bg-emerald-50 font-semibold text-emerald-950'
+                                  : 'border-[#E2E8F0] bg-[#F8FAFC] text-[#334155]'
+                              }`}
+                            >
+                              <span
+                                className={`shrink-0 font-mono font-bold ${
+                                  isCorrect ? 'text-emerald-700' : 'text-[#64748B]'
+                                }`}
+                              >
+                                {optKey}.
+                              </span>
+                              <span className="min-w-0 break-words">
+                                {optText ? <MathText text={optText} /> : <em className="text-[#94A3B8]">Empty</em>}
+                              </span>
+                            </div>
+                          );
+                        })}
                       </div>
                       {q.imageUrl && (
                         <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -3820,7 +4249,7 @@ export function AdminDashboard({
                           )}
                         </div>
                       )}
-                      <div className="mt-1.5 text-xs leading-relaxed text-[#475569]">
+                      <div className="mt-2 text-xs leading-relaxed text-[#475569]">
                         <span className="font-bold text-[#0B1F3A]">Answer {q.correctAnswer}: </span>
                         {isPlaceholderExplanation(q.explanation) ? (
                           <span className="italic text-amber-700">
@@ -3875,11 +4304,28 @@ export function AdminDashboard({
                         {singleExpBusyId === q.id ? 'Writing…' : 'Add Reason'}
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => setEditingQ(q)}
+                      className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
+                    >
+                      <Pencil className="h-3.5 w-3.5" /> Edit
+                    </button>
                     {q.status !== 'approved' && (
                       <button
                         type="button"
-                        onClick={() => onUpsertQuestion({ ...q, status: 'approved' })}
-                        className="rounded bg-emerald-600 px-2.5 py-1.5 text-xs font-bold text-white"
+                        onClick={() => {
+                          onUpsertQuestion({ ...q, status: 'approved' });
+                          if (qFilterStatus === 'draft' && filteredDraftIds.length <= 1) {
+                            setQFilterStatus('approved');
+                            setQActionMsg(
+                              'Approved! Now showing your Approved (Live) questions.'
+                            );
+                          } else {
+                            setQActionMsg('Question approved and live for students!');
+                          }
+                        }}
+                        className="rounded bg-emerald-600 px-2.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-700"
                       >
                         Approve
                       </button>
@@ -3901,8 +4347,42 @@ export function AdminDashboard({
               );
             })}
             {filteredQuestions.length === 0 && (
-              <div className="rounded-xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-8 text-center text-xs text-[#64748B]">
-                No questions match the selected filters.
+              <div className="rounded-xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-8 text-center space-y-3">
+                <div className="text-xs font-semibold text-[#475569]">
+                  {qFilterStatus === 'draft'
+                    ? 'No draft questions match this filter right now.'
+                    : 'No questions match the selected filters.'}
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  {qFilterStatus !== 'approved' &&
+                    questions.some((q) => q.status === 'approved') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQFilterTopic('all');
+                          setQFilterDate('all');
+                          setQFilterDiagram('all');
+                          setQFilterStatus('approved');
+                        }}
+                        className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-700"
+                      >
+                        View Approved Questions
+                      </button>
+                    )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQFilterSubj('all');
+                      setQFilterTopic('all');
+                      setQFilterDate('all');
+                      setQFilterDiagram('all');
+                      setQFilterStatus('all');
+                    }}
+                    className="rounded-lg border border-[#CBD5E1] bg-white px-3.5 py-1.5 text-xs font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
+                  >
+                    Show All Questions ({questions.length.toLocaleString()})
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -4253,7 +4733,7 @@ export function AdminDashboard({
                       : 'text-[#475569] hover:text-[#0B1F3A]'
                   }`}
                 >
-                  <FileText className="h-3.5 w-3.5" /> Upload PDF File
+                  <FileText className="h-3.5 w-3.5" /> Upload PDF / Image
                 </button>
                 <button
                   type="button"
@@ -4313,7 +4793,7 @@ export function AdminDashboard({
                   <input
                     ref={pdfInputRef}
                     type="file"
-                    accept="application/pdf,.pdf"
+                    accept=".pdf,.jpg,.jpeg,.png,.webp,.gif,.bmp,.txt,application/pdf,image/*,text/plain"
                     disabled={bulkPdfBusy}
                     onChange={(e) => {
                       const picked = e.target.files?.[0] || null;
@@ -4335,10 +4815,10 @@ export function AdminDashboard({
                       className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-[#0B1F3A] bg-white px-4 py-3 text-xs font-bold text-[#0B1F3A] shadow-sm hover:bg-[#EEF2F7] disabled:opacity-60"
                     >
                       <Upload className="h-4 w-4 text-[#D4A017]" />
-                      {selectedPdfFile ? 'Change PDF File' : 'Select PDF Question Sheet'}
+                      {selectedPdfFile ? 'Change File' : 'Select PDF or Image Sheet'}
                     </button>
                     <span className="text-[11px] font-medium text-[#64748B]">
-                      or drag and drop your .PDF file here (up to 8 MB — selects &amp; imports without opening a PDF viewer)
+                      or drag &amp; drop a PDF, phone photo (JPG/PNG/WebP), or TXT file here (up to 10 MB)
                     </span>
                   </div>
 
@@ -4351,7 +4831,7 @@ export function AdminDashboard({
                             {selectedPdfFile.name}
                           </div>
                           <div className="text-[11px] font-semibold text-emerald-800">
-                            Selected &amp; ready to extract · {(selectedPdfFile.size / 1024).toFixed(1)} KB
+                            Ready to read &amp; add to Question Drafts · {(selectedPdfFile.size / 1024).toFixed(1)} KB
                           </div>
                         </div>
                       </div>
@@ -4375,20 +4855,14 @@ export function AdminDashboard({
                           ) : (
                             <Upload className="h-3.5 w-3.5" />
                           )}
-                          {bulkPdfBusy ? 'Processing PDF...' : 'Upload & Extract Questions'}
+                          {bulkPdfBusy ? 'Reading File...' : 'Upload & Read Questions'}
                         </button>
                       </div>
                     </div>
                   )}
 
-                  {pdfStorageNotice && (
-                    <div className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-[11px] font-semibold text-sky-900">
-                      {pdfStorageNotice}
-                    </div>
-                  )}
-
                   <p className="text-[11px] text-[#64748B]">
-                    Works with typed or exported digital PDFs on mobile phones, tablets, and desktop browsers. Use <strong>Topic: Topic Name</strong> headings to sort questions automatically. For questions with diagrams, click <strong>Add Image</strong> inside the <strong>Questions</strong> tab after importing.
+                    Reads typed PDFs, scanned PDFs, question sheet photos (JPG, PNG, WebP, GIF, BMP), and TXT files using AI. Extracted questions are automatically numbered and placed inside <strong>Question Drafts</strong> for your quick review before publishing.
                   </p>
                 </div>
               )}
@@ -4762,7 +5236,7 @@ export function AdminDashboard({
           <button
             type="button"
             disabled={aiBusy}
-            onClick={handleGenerateAi}
+            onClick={() => void handleGenerateAi()}
             className="rounded-lg bg-[#0B1F3A] px-5 py-2.5 text-sm font-bold text-[#FDE047] disabled:opacity-50"
           >
             {aiBusy ? 'Generating...' : 'Generate into Draft Queue'}
@@ -5404,11 +5878,6 @@ export function AdminDashboard({
                               <span className="rounded-full bg-[#EEF2F7] px-2.5 py-0.5 text-[10px] font-bold text-[#0B1F3A]">
                                 {subjectLabel(g.subject)}
                               </span>
-                              {g.isLive && (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-red-600 px-2.5 py-0.5 text-[10px] font-bold text-white">
-                                  <Radio className="h-3 w-3" /> Live Voice Now
-                                </span>
-                              )}
                             </div>
 
                             <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs text-[#334155] space-y-1">
@@ -6043,6 +6512,10 @@ export function AdminDashboard({
                     {approvingPaymentId === proofModal.id ? 'Unlocking...' : 'Approve Instead'}
                   </button>
                 </>
+              ) : proofModal.status === 'awaiting_payment' ? (
+                <span className="inline-flex items-center gap-1 rounded-lg border border-amber-400 bg-amber-300 px-4 py-2 text-xs font-extrabold uppercase tracking-wide text-[#0B1F3A]">
+                  SEEN
+                </span>
               ) : (
                 <>
                   <button
@@ -6198,36 +6671,44 @@ export function AdminDashboard({
               <strong className="text-white">{fullReceiptView.studentEmail || '—'}</strong> · Tap the image to toggle 2× zoom · Press Esc to close
             </div>
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  const target = fullReceiptView;
-                  setFullReceiptView(null);
-                  setProofModal(null);
-                  setRejectTarget(target);
-                  setRejectReason('');
-                }}
-                className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-red-700"
-              >
-                {fullReceiptView.status === 'rejected' ? 'Rejected' : 'Reject'}
-              </button>
-              <button
-                type="button"
-                disabled={approvingPaymentId === fullReceiptView.id}
-                onClick={() => {
-                  const target = fullReceiptView;
-                  setFullReceiptView(null);
-                  setProofModal(null);
-                  void triggerApprovePayment(target);
-                }}
-                className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-60"
-              >
-                {approvingPaymentId === fullReceiptView.id
-                  ? 'Unlocking...'
-                  : fullReceiptView.status === 'approved'
-                  ? 'Approved · Re-sync'
-                  : 'Approve & Unlock'}
-              </button>
+              {fullReceiptView.status === 'awaiting_payment' ? (
+                <span className="inline-flex items-center gap-1 rounded-lg border border-amber-400 bg-amber-300 px-3.5 py-1.5 text-xs font-extrabold uppercase tracking-wide text-[#0B1F3A]">
+                  SEEN
+                </span>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = fullReceiptView;
+                      setFullReceiptView(null);
+                      setProofModal(null);
+                      setRejectTarget(target);
+                      setRejectReason('');
+                    }}
+                    className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-red-700"
+                  >
+                    {fullReceiptView.status === 'rejected' ? 'Rejected' : 'Reject'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={approvingPaymentId === fullReceiptView.id}
+                    onClick={() => {
+                      const target = fullReceiptView;
+                      setFullReceiptView(null);
+                      setProofModal(null);
+                      void triggerApprovePayment(target);
+                    }}
+                    className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-60"
+                  >
+                    {approvingPaymentId === fullReceiptView.id
+                      ? 'Unlocking...'
+                      : fullReceiptView.status === 'approved'
+                      ? 'Approved · Re-sync'
+                      : 'Approve & Unlock'}
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -6405,6 +6886,193 @@ export function AdminDashboard({
       )}
 
       {/* Diagram View / Replace / Delete / Missing Upload Modal */}
+      {editingQ && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          onClick={() => setEditingQ(null)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl bg-white p-5 sm:p-6 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-[#E2E8F0] pb-3">
+              <h3 className="font-display text-base font-bold text-[#0B1F3A]">
+                Edit Question Details
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingQ(null)}
+                className="rounded-lg border border-[#CBD5E1] p-1.5 text-[#475569] hover:bg-[#F1F5F9]"
+                aria-label="Close edit modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <select
+                value={editingQ.subjectId}
+                onChange={(e) => {
+                  const sid = e.target.value as SubjectId;
+                  const firstTopic = topics.find((t) => t.subjectId === sid);
+                  setEditingQ((prev) =>
+                    prev
+                      ? { ...prev, subjectId: sid, topicId: firstTopic?.id || prev.topicId }
+                      : prev
+                  );
+                }}
+                className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs font-semibold"
+              >
+                {subjects.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={editingQ.topicId}
+                onChange={(e) =>
+                  setEditingQ((prev) => (prev ? { ...prev, topicId: e.target.value } : prev))
+                }
+                className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs font-semibold"
+              >
+                {topics
+                  .filter((t) => t.subjectId === editingQ.subjectId)
+                  .sort((a, b) => a.order - b.order)
+                  .map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.order}. {t.name}
+                    </option>
+                  ))}
+              </select>
+              <select
+                value={editingQ.status}
+                onChange={(e) =>
+                  setEditingQ((prev) =>
+                    prev ? { ...prev, status: e.target.value as QuestionStatus } : prev
+                  )
+                }
+                className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs font-semibold"
+              >
+                <option value="draft">Draft (Awaiting Review)</option>
+                <option value="approved">Approved (Live)</option>
+                <option value="rejected">Rejected</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold uppercase text-[#475569] mb-1">
+                Question Text
+              </label>
+              <textarea
+                rows={3}
+                value={editingQ.text}
+                onChange={(e) =>
+                  setEditingQ((prev) => (prev ? { ...prev, text: e.target.value } : prev))
+                }
+                className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              {(['A', 'B', 'C', 'D'] as OptionKey[]).map((k) => (
+                <div key={k}>
+                  <label className="block text-[11px] font-bold text-[#475569] mb-1">
+                    Option {k}
+                  </label>
+                  <input
+                    value={editingQ.options?.[k] || ''}
+                    onChange={(e) =>
+                      setEditingQ((prev) =>
+                        prev
+                          ? { ...prev, options: { ...prev.options, [k]: e.target.value } }
+                          : prev
+                      )
+                    }
+                    className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs"
+                  />
+                </div>
+              ))}
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block text-[11px] font-bold text-[#475569] mb-1">
+                  Correct Answer
+                </label>
+                <select
+                  value={editingQ.correctAnswer}
+                  onChange={(e) =>
+                    setEditingQ((prev) =>
+                      prev ? { ...prev, correctAnswer: e.target.value as OptionKey } : prev
+                    )
+                  }
+                  className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs font-semibold"
+                >
+                  {(['A', 'B', 'C', 'D'] as OptionKey[]).map((k) => (
+                    <option key={k} value={k}>
+                      Option {k}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-[#475569] mb-1">
+                  Exam Year (Optional)
+                </label>
+                <input
+                  value={editingQ.examYear ?? ''}
+                  onChange={(e) => {
+                    const digits = e.target.value.replace(/[^0-9]/g, '').slice(0, 4);
+                    setEditingQ((prev) =>
+                      prev ? { ...prev, examYear: digits ? Number(digits) : null } : prev
+                    );
+                  }}
+                  placeholder="e.g. 2023"
+                  className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-[#475569] mb-1">
+                Explanation
+              </label>
+              <textarea
+                rows={2}
+                value={editingQ.explanation}
+                onChange={(e) =>
+                  setEditingQ((prev) => (prev ? { ...prev, explanation: e.target.value } : prev))
+                }
+                className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-[#E2E8F0] pt-3">
+              <button
+                type="button"
+                onClick={() => setEditingQ(null)}
+                className="rounded-lg border border-[#CBD5E1] bg-white px-4 py-2 text-xs font-bold text-[#0B1F3A]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!editingQ.text.trim()) return;
+                  onUpsertQuestion({
+                    ...editingQ,
+                    text: editingQ.text.trim(),
+                    explanation:
+                      editingQ.explanation.trim() ||
+                      `Correct answer is ${editingQ.correctAnswer}.`,
+                  });
+                  setEditingQ(null);
+                  setQActionMsg('Saved question updates!');
+                }}
+                className="rounded-lg bg-[#0B1F3A] px-4 py-2 text-xs font-bold text-[#FDE047] hover:bg-[#132E54]"
+              >
+                Save Changes
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {diagramModalQ && (() => {
         const hasExistingDiagram = Boolean(diagramModalQ.imageUrl?.trim());
         const modalTopic = topics.find((t) => t.id === diagramModalQ.topicId)?.name || diagramModalQ.topicId;
@@ -6825,6 +7493,61 @@ export function AdminDashboard({
           </div>
         );
       })()}
+
+      {unlockModalOpen && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4">
+          <form
+            onSubmit={handleConfirmAdminUnlock}
+            className="w-full max-w-sm rounded-2xl bg-white p-5 space-y-4 shadow-2xl"
+          >
+            <div className="space-y-1">
+              <div className="inline-flex items-center gap-1.5 rounded bg-[#0B1F3A] px-2 py-0.5 text-[10px] font-bold text-[#FDE047]">
+                <Lock className="h-3 w-3" /> Quick Admin Verification
+              </div>
+              <h3 className="font-display text-lg font-extrabold text-[#0B1F3A]">
+                Confirm Admin Password
+              </h3>
+              <p className="text-xs text-[#475569]">
+                Confirm once for <strong>{actorEmail}</strong> to unlock Bulk Upload and AI tools for 7 days.
+              </p>
+            </div>
+            <input
+              type="password"
+              autoFocus
+              value={unlockPassword}
+              onChange={(e) => setUnlockPassword(e.target.value)}
+              placeholder="Enter administrator password"
+              className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2.5 text-sm text-[#0F172A] focus:border-[#0B1F3A] focus:outline-none"
+            />
+            {unlockError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+                {unlockError}
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={unlockBusy}
+                onClick={() => {
+                  setUnlockModalOpen(false);
+                  pendingAdminRetryRef.current = null;
+                }}
+                className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs font-semibold text-[#475569]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={unlockBusy}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-4 py-2 text-xs font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-60"
+              >
+                {unlockBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                {unlockBusy ? 'Verifying...' : 'Confirm & Continue'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

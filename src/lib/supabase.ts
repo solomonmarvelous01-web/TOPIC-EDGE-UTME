@@ -697,13 +697,40 @@ export async function supabaseDeleteQuestion(id: string): Promise<{ ok: boolean 
   }
 }
 
-export async function supabaseDeleteQuestionsBatch(ids: string[]): Promise<{ ok: boolean }> {
+export async function supabaseDeleteQuestionsBatch(
+  ids: string[]
+): Promise<{ ok: boolean; error?: string }> {
   if (!supabase || ids.length === 0) return { ok: false };
   try {
-    const { error } = await supabase.from('questions').delete().in('id', ids);
-    return { ok: !error };
-  } catch {
-    return { ok: false };
+    const chunkSize = 100;
+    for (let i = 0; i < ids.length; i += chunkSize) {
+      const chunk = ids.slice(i, i + chunkSize);
+      const { error } = await supabase.from('questions').delete().in('id', chunk);
+      if (error) return { ok: false, error: error.message };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Batch delete failed.' };
+  }
+}
+
+export async function supabaseDeleteNonAiQuestions(): Promise<{
+  ok: boolean;
+  error?: string;
+}> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  try {
+    const { error } = await supabase
+      .from('questions')
+      .delete()
+      .neq('source_type', 'ai_possible');
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not clear non-AI questions.',
+    };
   }
 }
 

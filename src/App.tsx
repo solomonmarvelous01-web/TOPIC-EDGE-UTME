@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Component, ErrorInfo, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { deleteUser, onAuthStateChanged } from 'firebase/auth';
 import {
   AppNotification,
@@ -101,6 +101,7 @@ import {
   supabaseAutoJoinOfficialGroups,
   supabaseDeleteAccount,
   supabaseDeleteAllPayments,
+  supabaseDeleteNonAiQuestions,
   supabaseDeletePayment,
   supabaseDeleteQuestion,
   supabaseDeleteQuestionsBatch,
@@ -147,6 +148,53 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 const STORAGE_KEY = 'topicedge_utme_state_v1';
 const PENDING_REF_KEY = 'topicedge_pending_ref';
 const PENDING_INVITE_KEY = 'topicedge_pending_invite';
+const ADMIN_SESSION_STORAGE_KEY = 'topicedge_admin_session_token_v1';
+
+function readSavedAdminSessionToken(): string | null {
+  try {
+    const val = sessionStorage.getItem(ADMIN_SESSION_STORAGE_KEY);
+    return val && val.includes('.') ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveAdminSessionToken(token: string | null): void {
+  try {
+    if (token) {
+      sessionStorage.setItem(ADMIN_SESSION_STORAGE_KEY, token);
+    } else {
+      sessionStorage.removeItem(ADMIN_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+async function requestServerAdminSession(payload: {
+  email?: string;
+  password?: string;
+  bearerToken?: string;
+}): Promise<string | null> {
+  try {
+    const resp = await fetch('/api/admin/issue-session', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(payload.bearerToken ? { Authorization: `Bearer ${payload.bearerToken}` } : {}),
+      },
+      body: JSON.stringify({
+        ...(payload.email ? { email: payload.email } : {}),
+        ...(payload.password ? { password: payload.password } : {}),
+      }),
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json().catch(() => ({}))) as { token?: string };
+    return typeof data.token === 'string' && data.token.includes('.') ? data.token : null;
+  } catch {
+    return null;
+  }
+}
 
 interface PendingInvite {
   groupId: string;
@@ -227,10 +275,25 @@ function loadLocalState(): PersistedState {
         })(),
         questions: (() => {
           const seed = [...INITIAL_QUESTIONS, ...INITIAL_POSSIBLE_QUESTIONS];
-          if (!parsed.questions?.length) return seed;
-          const existingIds = new Set(parsed.questions.map((q) => q.id));
+          const RESET_FLAG = 'topicedge_cleared_non_ai_v1';
+          let shouldRunOneTimeClear = false;
+          try {
+            if (!localStorage.getItem(RESET_FLAG)) {
+              shouldRunOneTimeClear = true;
+              localStorage.setItem(RESET_FLAG, '1');
+            }
+          } catch {
+            // ignore storage errors
+          }
+          const sourceList = parsed.questions?.length
+            ? shouldRunOneTimeClear
+              ? parsed.questions.filter((q) => q.sourceType === 'ai_possible')
+              : parsed.questions
+            : [];
+          if (!sourceList.length) return seed;
+          const existingIds = new Set(sourceList.map((q) => q.id));
           const missing = seed.filter((q) => !existingIds.has(q.id));
-          return [...parsed.questions, ...missing];
+          return [...sourceList, ...missing];
         })(),
         payments: parsed.payments || [],
         entitlements: parsed.entitlements || [],
@@ -264,6 +327,76 @@ function loadLocalState(): PersistedState {
     },
     localUser: null,
   };
+}
+
+class StudyChatErrorBoundary extends Component<
+  {
+    children: ReactNode;
+    onBackToAdmin?: () => void;
+    onGoHome: () => void;
+  },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: ReactNode; onBackToAdmin?: () => void; onGoHome: () => void }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || 'Unexpected error opening Study Chat.' };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('StudyChatErrorBoundary caught error:', error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="mx-auto max-w-xl px-4 py-16">
+          <div className="rounded-2xl border border-amber-300 bg-white p-6 text-center shadow-sm space-y-4">
+            <h2 className="font-display text-xl font-extrabold text-[#0B1F3A]">
+              Study Chat Needed a Refresh
+            </h2>
+            <p className="text-sm text-[#475569]">
+              Something interrupted Study Chat while loading. Tap below to reload it cleanly.
+            </p>
+            {this.state.message && (
+              <p className="rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] px-3 py-2 font-mono text-[11px] text-[#64748B] break-words">
+                {this.state.message}
+              </p>
+            )}
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => this.setState({ hasError: false, message: '' })}
+                className="rounded-xl bg-[#0B1F3A] px-4 py-2.5 text-xs font-bold text-[#FDE047] hover:bg-[#132E54]"
+              >
+                Reload Study Chat
+              </button>
+              {this.props.onBackToAdmin && (
+                <button
+                  type="button"
+                  onClick={this.props.onBackToAdmin}
+                  className="rounded-xl border border-[#CBD5E1] bg-white px-4 py-2.5 text-xs font-bold text-[#0B1F3A] hover:bg-[#F1F5F9]"
+                >
+                  Back to Admin Console
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={this.props.onGoHome}
+                className="rounded-xl border border-[#CBD5E1] bg-white px-4 py-2.5 text-xs font-bold text-[#475569] hover:bg-[#F8FAFC]"
+              >
+                Go Home
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 export default function App() {
@@ -362,7 +495,13 @@ export default function App() {
   const [supabaseLiveSessions, setSupabaseLiveSessions] = useState<SupabaseLiveSession[]>([]);
   const [pendingRefCode, setPendingRefCode] = useState<string>(() => readInitialPendingRef());
   const [isAdmin, setIsAdmin] = useState(false);
-  const [adminPinToken, setAdminPinToken] = useState<string | null>(null);
+  const [adminPinToken, setAdminPinTokenState] = useState<string | null>(() =>
+    readSavedAdminSessionToken()
+  );
+  const setAdminPinToken = useCallback((next: string | null) => {
+    saveAdminSessionToken(next);
+    setAdminPinTokenState(next);
+  }, []);
   const [adminPinSource, setAdminPinSource] = useState<'env' | 'saved'>('saved');
   const [isCloudSignedIn, setIsCloudSignedIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -522,10 +661,17 @@ export default function App() {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         setIsCloudSignedIn(false);
-        setIsAdmin(false);
-        setAdminPinToken(null);
-        setCloudUsers([]);
-        setAuditLogs([]);
+        const activeUser = userRef.current;
+        const hasActiveSupabaseOwner =
+          isSupabaseConfigured &&
+          Boolean(activeUser?.email) &&
+          activeUser!.email.toLowerCase() === ADMIN_EMAIL.toLowerCase();
+        if (!hasActiveSupabaseOwner) {
+          setIsAdmin(false);
+          setAdminPinToken(null);
+          setCloudUsers([]);
+          setAuditLogs([]);
+        }
         // Keep a previously cached non-admin student snapshot intact when offline
         // so students keep their purchased unlocks & synced CBT questions while data is off.
         if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -1174,6 +1320,13 @@ export default function App() {
       setUser(isOwner ? { ...sbRes.user, role: 'admin' } : { ...sbRes.user, role: 'student' });
       setIsAdmin(isOwner);
       setIsCloudSignedIn(false);
+      if (isOwner) {
+        const tok = await requestServerAdminSession({
+          email: sbRes.user.email.toLowerCase(),
+          password: data.password,
+        });
+        if (tok) setAdminPinToken(tok);
+      }
       showSyncToast(`Welcome back, ${sbRes.user.fullName}!`);
       navigate('dashboard');
       return;
@@ -1260,7 +1413,11 @@ export default function App() {
     setUser({ ...sbRes.user, role: 'admin' });
     setIsAdmin(true);
     setIsCloudSignedIn(false);
-    setAdminPinToken(null);
+    const issued = await requestServerAdminSession({
+      email: cleanedEmail,
+      password: data.password,
+    });
+    setAdminPinToken(issued);
     showSyncToast('Signed in as Platform Administrator.');
     navigate('admin');
   };
@@ -2170,16 +2327,22 @@ export default function App() {
         )}
 
         {page === 'chat' && (
-          <StudyChatPage
-            user={user}
-            isAdmin={isAdmin}
-            isCloudSignedIn={isCloudSignedIn}
-            initialGroupId={initialChatGroupId}
-            allQuestions={questions}
-            cloudUsers={allStudents}
-            onRequireLogin={() => navigate('login')}
-            onGoPractice={() => navigate('subjects')}
-          />
+          <StudyChatErrorBoundary
+            onBackToAdmin={isAdmin ? () => navigate('admin') : undefined}
+            onGoHome={() => navigate('home')}
+          >
+            <StudyChatPage
+              user={user}
+              isAdmin={isAdmin}
+              isCloudSignedIn={isCloudSignedIn}
+              initialGroupId={initialChatGroupId}
+              allQuestions={questions}
+              cloudUsers={allStudents}
+              onRequireLogin={() => navigate('login')}
+              onGoPractice={() => navigate('subjects')}
+              onGoAdmin={isAdmin ? () => navigate('admin') : undefined}
+            />
+          </StudyChatErrorBoundary>
         )}
 
         {(page === 'register' || page === 'login' || page === 'admin-login') && (
@@ -2570,6 +2733,40 @@ export default function App() {
                     });
                 }
               }}
+              onClearNonAiQuestions={async () => {
+                const nonAiIds = questions
+                  .filter((q) => q.sourceType !== 'ai_possible')
+                  .map((q) => q.id);
+                const keptAiCount = questions.filter((q) => q.sourceType === 'ai_possible').length;
+                setQuestions((prev) => prev.filter((q) => q.sourceType === 'ai_possible'));
+
+                const errors: string[] = [];
+                if (isSupabaseConfigured) {
+                  const sbRes = await supabaseDeleteNonAiQuestions();
+                  if (!sbRes.ok) {
+                    errors.push(sbRes.error || 'Could not clear Supabase questions table.');
+                  }
+                }
+                if (isCloudSignedIn && isAdmin && nonAiIds.length > 0) {
+                  try {
+                    await batchDeleteCloudQuestions(nonAiIds);
+                  } catch {
+                    errors.push('Could not finish deleting all old questions from Firestore.');
+                  }
+                }
+                if (errors.length > 0) {
+                  const msg = `Cleared locally (kept ${keptAiCount} AI questions), but cloud warning: ${errors.join(' ')}`;
+                  showSyncToast(msg);
+                  return { ok: false, message: msg, deletedCount: nonAiIds.length, keptAiCount };
+                }
+                const msg = `Deleted ${nonAiIds.length.toLocaleString()} non-AI question${
+                  nonAiIds.length === 1 ? '' : 's'
+                }. Kept all ${keptAiCount} AI Possible Practice question${
+                  keptAiCount === 1 ? '' : 's'
+                } safe — you are ready to start fresh!`;
+                showSyncToast(msg);
+                return { ok: true, message: msg, deletedCount: nonAiIds.length, keptAiCount };
+              }}
               onApproveQuestionsBatch={(ids) => {
                 const idSet = new Set(ids);
                 const approvedList: Question[] = [];
@@ -2641,7 +2838,7 @@ export default function App() {
                   void supabaseUpsertQuestionsBatch(stamped).then((res) => {
                     if (res.ok) {
                       showSyncToast(
-                        `Saved ${res.count} uploaded question${res.count === 1 ? '' : 's'} live for all students!`
+                        `Saved ${res.count} uploaded question${res.count === 1 ? '' : 's'} live for all students & website!`
                       );
                     } else {
                       showSyncToast(
@@ -2666,6 +2863,11 @@ export default function App() {
                         );
                       }
                     });
+                }
+                if (!isSupabaseConfigured && !(isCloudSignedIn && isAdmin) && stamped.length > 0) {
+                  showSyncToast(
+                    `Saved ${stamped.length} question${stamped.length === 1 ? '' : 's'} in this browser. Connect Supabase or sign in with Google to sync live to the website.`
+                  );
                 }
               }}
               onSyncAllQuestions={async () => {
