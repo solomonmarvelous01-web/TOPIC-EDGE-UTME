@@ -1161,9 +1161,15 @@ export default function App() {
         );
         if (!adminOk) {
           await signOutUser().catch(() => {});
-          setAuthError('Access Denied: Reserved for platform administrator only.');
+          setAuthError(
+            cred.user.emailVerified
+              ? 'Access Denied: Reserved for platform administrator only.'
+              : 'This Firebase administrator account email is not verified yet. Sign in using "Continue with Google" below with solomonmarvelous01@gmail.com to open the Admin Dashboard.'
+          );
           return;
         }
+        setIsCloudSignedIn(true);
+        await syncCloudSession(cred.user, false);
         showSyncToast('Signed in as Platform Administrator.');
         navigate('admin');
       } catch (err) {
@@ -1224,7 +1230,17 @@ export default function App() {
       } catch {
         // ignore
       }
-      setAuthError(res.error || 'Could not start Google sign-in via Supabase.');
+      const raw = String(res.error || '');
+      if (/provider|unsupported|not enabled|oauth/i.test(raw)) {
+        setAuthError(
+          `Google sign-in is not enabled in Supabase yet. Please sign in directly using your administrator email (${ADMIN_EMAIL}) and password above.`
+        );
+      } else {
+        setAuthError(
+          raw ||
+            `Could not start Google sign-in. Please use your administrator email (${ADMIN_EMAIL}) and password above.`
+        );
+      }
     }
   };
 
@@ -1258,6 +1274,12 @@ export default function App() {
         typeof window !== 'undefined' &&
         (window.location.hash.includes('access_token=') ||
           window.location.search.includes('code='));
+
+      const isGoogleProvider = session.user.app_metadata?.provider === 'google';
+      // Do NOT hijack normal email/password student Supabase Auth sessions as admin OAuth callbacks
+      if (!isGoogleProvider && !pendingAdmin && !hasOAuthHash) {
+        return;
+      }
 
       // Clean OAuth fragment/query from URL after Supabase reads it
       if (hasOAuthHash && typeof window !== 'undefined') {

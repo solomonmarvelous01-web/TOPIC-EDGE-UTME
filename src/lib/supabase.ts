@@ -107,6 +107,10 @@ export async function supabaseSignInWithGoogleAdmin(): Promise<{
       provider: 'google',
       options: {
         redirectTo: window.location.origin,
+        queryParams: {
+          prompt: 'select_account',
+          login_hint: 'solomonmarvelous01@gmail.com',
+        },
       },
     });
     if (error) {
@@ -339,11 +343,11 @@ export async function supabaseRegisterUser(params: {
       });
       if (authErr) {
         const lowerMsg = String(authErr.message || '').toLowerCase();
-        if (lowerMsg.includes('already registered') || lowerMsg.includes('already exists')) {
-          return {
-            ok: false,
-            error: 'An account with this email address already exists. Please log in.',
-          };
+        // If auth.users already has this email from an earlier Google OAuth attempt
+        // but public.users did not have a row yet (already checked above), continue
+        // creating the public.users row so email/password login works right away.
+        if (!lowerMsg.includes('already registered') && !lowerMsg.includes('already exists')) {
+          // Continue syncing profile row using PBKDF2 hash
         }
       } else if (authData?.user?.id) {
         authUserId = authData.user.id;

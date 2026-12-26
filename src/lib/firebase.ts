@@ -171,6 +171,12 @@ export function formatFirebaseAuthError(err: unknown): string {
       return 'No internet connection detected. Turn on mobile data or Wi-Fi and try again.';
     case 'auth/popup-closed-by-user':
       return 'Google sign-in popup was closed before finishing.';
+    case 'auth/popup-blocked':
+      return 'Your browser blocked the Google sign-in popup. Allow popups for this site or sign in with your email and password above.';
+    case 'auth/cancelled-popup-request':
+      return 'Google sign-in was cancelled. Please try again or use your email and password above.';
+    case 'auth/unauthorized-domain':
+      return 'This web address is not yet authorized for Google sign-in in Firebase Console. Sign in with your email and password above or add this domain under Authentication → Settings → Authorized domains.';
     default:
       return err instanceof Error ? err.message : 'Authentication failed. Please try again.';
   }
