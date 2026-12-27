@@ -176,6 +176,56 @@ interface AdminDashboardProps {
 type AdminTab = 'overview' | 'students' | 'payments' | 'referrals' | 'groups' | 'topics' | 'questions' | 'bulk' | 'ai' | 'settings';
 type PaymentFilter = 'all' | 'pending' | 'approved' | 'unpaid' | 'closed';
 
+type UploadedFileRecord = {
+  id: string;
+  fileName: string;
+  fileSizeBytes: number;
+  fileType: 'pdf' | 'image' | 'text' | 'spreadsheet' | 'other';
+  questionCount: number;
+  subjectId?: SubjectId;
+  status?: 'draft' | 'approved';
+  uploadedAt: number;
+  note?: string;
+  source: 'local' | 'cloud';
+};
+
+const UPLOADED_FILES_STORAGE_KEY = 'topicedge_uploaded_files_v1';
+
+const formatFileSize = (bytes: number): string => {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '—';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  return `${(kb / 1024).toFixed(2)} MB`;
+};
+
+const inferFileType = (name: string): UploadedFileRecord['fileType'] => {
+  const lower = (name || '').toLowerCase();
+  if (lower.endsWith('.pdf')) return 'pdf';
+  if (/\.(png|jpe?g|webp|gif|bmp)$/.test(lower)) return 'image';
+  if (/\.(csv|xlsx?|tsv)$/.test(lower)) return 'spreadsheet';
+  if (lower.endsWith('.txt')) return 'text';
+  return 'other';
+};
+
+const parseSizeFromNote = (note: string): number => {
+  const m = note.match(/Size:\s*([\d.]+)\s*(B|KB|MB|GB)/i);
+  if (!m) return 0;
+  const val = Number(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return 0;
+  const unit = m[2].toUpperCase();
+  if (unit === 'B') return Math.round(val);
+  if (unit === 'KB') return Math.round(val * 1024);
+  if (unit === 'MB') return Math.round(val * 1024 * 1024);
+  if (unit === 'GB') return Math.round(val * 1024 * 1024 * 1024);
+  return 0;
+};
+
+const parseQuestionCountFromNote = (note: string): number => {
+  const m = note.match(/(?:saved|imported)\s+(\d+)\s+/i);
+  return m ? Number(m[1]) || 0 : 0;
+};
+
 export function AdminDashboard({
   actorEmail,
   adminPinToken,
@@ -350,6 +400,7 @@ export function AdminDashboard({
   const [confirmDeleteDiagramId, setConfirmDeleteDiagramId] = useState<string | null>(null);
   const [scanningDiagramsBusy, setScanningDiagramsBusy] = useState(false);
   const [scanningDiagramsProgress, setScanningDiagramsProgress] = useState('');
+  const [scanningDiagramsElapsedSec, setScanningDiagramsElapsedSec] = useState(0);
   const [qShowAll, setQShowAll] = useState(false);
   const [confirmDeleteDrafts, setConfirmDeleteDrafts] = useState(false);
   const [confirmApproveDrafts, setConfirmApproveDrafts] = useState(false);
@@ -419,6 +470,87 @@ export function AdminDashboard({
   const [allCompScores, setAllCompScores] = useState<Array<SupabaseCompetitionEntry & { roundId: string }>>([]);
   const [studentSearch, setStudentSearch] = useState('');
   const [selectedStudentProfile, setSelectedStudentProfile] = useState<UserProfile | null>(null);
+
+  // Uploaded files history (name + exact byte size), persisted locally and merged with Supabase activity logs
+  const bulkFileMetaRef = useRef<{ name: string; size: number } | null>(null);
+  const [uploadedFiles, setUploadedFiles] = useState<UploadedFileRecord[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(UPLOADED_FILES_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as UploadedFileRecord[]).slice(0, 150) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const recordUploadedFile = (entry: Omit<UploadedFileRecord, 'id' | 'source'>) => {
+    const rec: UploadedFileRecord = {
+      ...entry,
+      id: `uf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      source: 'local',
+    };
+    setUploadedFiles((prev) => {
+      const next = [rec, ...prev].slice(0, 150);
+      try {
+        window.localStorage.setItem(UPLOADED_FILES_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const removeUploadedFile = (id: string) => {
+    setUploadedFiles((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      try {
+        window.localStorage.setItem(UPLOADED_FILES_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const allUploadedFiles = useMemo<UploadedFileRecord[]>(() => {
+    const localKeys = new Set(
+      uploadedFiles.map(
+        (f) => `${f.fileName.toLowerCase()}::${Math.floor(f.uploadedAt / 120_000)}`
+      )
+    );
+    const cloudEntries: UploadedFileRecord[] = activityLogs
+      .filter(
+        (l) =>
+          l.action === 'pdf_questions_extracted' ||
+          l.action === 'bulk_file_uploaded'
+      )
+      .filter((l) => {
+        const name = (l.targetId || '').trim();
+        if (!name) return false;
+        const key = `${name.toLowerCase()}::${Math.floor(l.createdAt / 120_000)}`;
+        return !localKeys.has(key);
+      })
+      .map((l) => {
+        const fileName = (l.targetId || 'Uploaded file').trim();
+        return {
+          id: `cloud-${l.id}`,
+          fileName,
+          fileSizeBytes: parseSizeFromNote(l.note || ''),
+          fileType: inferFileType(fileName),
+          questionCount: parseQuestionCountFromNote(l.note || ''),
+          uploadedAt: l.createdAt,
+          note: l.note,
+          source: 'cloud' as const,
+        };
+      });
+    return [...uploadedFiles, ...cloudEntries].sort((a, b) => b.uploadedAt - a.uploadedAt);
+  }, [uploadedFiles, activityLogs]);
+
+  const totalUploadedBytes = useMemo(
+    () => allUploadedFiles.reduce((sum, f) => sum + (f.fileSizeBytes || 0), 0),
+    [allUploadedFiles]
+  );
 
   // Export Questions Backup state
   const [exportScope, setExportScope] = useState<'all' | 'subject' | 'topic'>('all');
@@ -764,80 +896,135 @@ export function AdminDashboard({
       setQActionMsg('All questions in this filter already have an image attached.');
       return;
     }
+    const scanStartedAt = Date.now();
     setScanningDiagramsBusy(true);
+    setScanningDiagramsElapsedSec(0);
     setScanningDiagramsProgress(`0 / ${targets.length}`);
     setQActionMsg('');
+    const timerId = window.setInterval(() => {
+      setScanningDiagramsElapsedSec(Math.floor((Date.now() - scanStartedAt) / 1000));
+    }, 500);
     let flaggedCount = 0;
+    let scannedCount = 0;
+    let authRequired = false;
+    let fatalError = '';
 
     try {
       const headers = await getAdminAuthHeaders(tokenOverride);
-      const CHUNK = 25;
+      const CHUNK = 60;
+      const chunks: Question[][] = [];
       for (let i = 0; i < targets.length; i += CHUNK) {
-        const chunk = targets.slice(i, i + CHUNK);
-        setScanningDiagramsProgress(`${Math.min(i + chunk.length, targets.length)} / ${targets.length}`);
-        const resp = await fetch('/api/admin/scan-missing-diagrams', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            questions: chunk.map((q) => ({
-              id: q.id,
-              subjectId: q.subjectId,
-              text: q.text,
-              optionsText: `A: ${q.options.A} | B: ${q.options.B} | C: ${q.options.C} | D: ${q.options.D}`,
-            })),
-          }),
-        });
-        const data = await resp.json().catch(() => ({}));
-        if (!resp.ok) {
-          if (resp.status === 401 || resp.status === 403) {
-            promptAdminUnlock(
-              (tok) => handleScanMissingDiagrams(tok),
-              'Confirm your Admin password once to run AI diagram scanning.'
-            );
-            return;
-          }
-          setQActionMsg(
-            data.error ||
-              'Could not complete AI diagram scan right now. Please try again.'
-          );
-          return;
-        }
-        const results = Array.isArray(data.results)
-          ? (data.results as Array<{ id: string; diagramRequired: boolean; reason: string }>)
-          : [];
-        const byId = new Map(results.map((r) => [r.id, r]));
-        const updates: Question[] = [];
-        chunk.forEach((q) => {
-          const hit = byId.get(q.id);
-          if (!hit) return;
-          if (hit.diagramRequired) flaggedCount += 1;
-          updates.push({
-            ...q,
-            diagramRequired: hit.diagramRequired,
-            diagramNote: hit.diagramRequired ? hit.reason : undefined,
-          });
-        });
-        if (updates.length > 0) {
-          if (onUpdateQuestionsBatch) {
-            onUpdateQuestionsBatch(updates);
-          } else {
-            updates.forEach((u) => onUpsertQuestion(u));
-          }
-        }
+        chunks.push(targets.slice(i, i + CHUNK));
       }
+
+      // Run up to 4 chunks in parallel so full banks finish well under 12 seconds.
+      const CONCURRENCY = 4;
+      let cursor = 0;
+
+      const worker = async () => {
+        while (cursor < chunks.length && !authRequired && !fatalError) {
+          const chunk = chunks[cursor++];
+          const controller = new AbortController();
+          const abortTimer = window.setTimeout(() => controller.abort(), 11_500);
+          try {
+            const resp = await fetch('/api/admin/scan-missing-diagrams', {
+              method: 'POST',
+              headers,
+              signal: controller.signal,
+              body: JSON.stringify({
+                questions: chunk.map((q) => ({
+                  id: q.id,
+                  subjectId: q.subjectId,
+                  text: q.text,
+                  optionsText: `A:${q.options.A}|B:${q.options.B}|C:${q.options.C}|D:${q.options.D}`,
+                })),
+              }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) {
+              if (resp.status === 401 || resp.status === 403) {
+                authRequired = true;
+                return;
+              }
+              fatalError =
+                data.error ||
+                'Could not complete AI diagram scan right now. Please try again.';
+              return;
+            }
+            const results = Array.isArray(data.results)
+              ? (data.results as Array<{ id: string; diagramRequired: boolean; reason: string }>)
+              : [];
+            const byId = new Map(results.map((r) => [r.id, r]));
+            const updates: Question[] = [];
+            chunk.forEach((q) => {
+              const hit = byId.get(q.id);
+              if (!hit) return;
+              if (hit.diagramRequired) flaggedCount += 1;
+              const latest = questionsRef.current.find((item) => item.id === q.id) || q;
+              updates.push({
+                ...latest,
+                diagramRequired: hit.diagramRequired,
+                diagramNote: hit.diagramRequired ? hit.reason : undefined,
+              });
+            });
+            if (updates.length > 0) {
+              if (onUpdateQuestionsBatch) {
+                onUpdateQuestionsBatch(updates);
+              } else {
+                updates.forEach((u) => onUpsertQuestion(u));
+              }
+            }
+            scannedCount += chunk.length;
+            setScanningDiagramsProgress(`${Math.min(scannedCount, targets.length)} / ${targets.length}`);
+          } catch (err) {
+            if (err instanceof Error && err.name === 'AbortError') {
+              fatalError = 'Scan timed out on a batch. Please try again on a smaller subject filter.';
+            } else {
+              fatalError = 'Network error while scanning for missing diagrams. Please try again.';
+            }
+          } finally {
+            window.clearTimeout(abortTimer);
+          }
+        }
+      };
+
+      const workers = Array.from({ length: Math.min(CONCURRENCY, chunks.length) }, () => worker());
+      await Promise.all(workers);
+
+      if (authRequired) {
+        promptAdminUnlock(
+          (tok) => handleScanMissingDiagrams(tok),
+          'Confirm your Admin password once to run AI diagram scanning.'
+        );
+        return;
+      }
+      if (fatalError && scannedCount === 0) {
+        setQActionMsg(fatalError);
+        return;
+      }
+
+      const elapsedSec = ((Date.now() - scanStartedAt) / 1000).toFixed(1);
       if (flaggedCount > 0) {
         setQFilterDiagram('missing');
         setQActionMsg(
-          `AI found ${flaggedCount} question${flaggedCount === 1 ? '' : 's'} needing a missing diagram. Click any green badge to view details and upload the diagram.`
+          `AI found ${flaggedCount} question${flaggedCount === 1 ? '' : 's'} needing a missing diagram in ${elapsedSec}s${
+            fatalError ? ' (some batches skipped)' : ''
+          }. Click any green badge to upload the diagram.`
         );
       } else {
-        setQActionMsg('AI scan complete — no missing diagrams detected in this filter!');
+        setQActionMsg(
+          `AI scan complete in ${elapsedSec}s — no missing diagrams detected in ${scannedCount} question${
+            scannedCount === 1 ? '' : 's'
+          }!`
+        );
       }
     } catch {
       setQActionMsg('Network error while scanning for missing diagrams. Please try again.');
     } finally {
+      window.clearInterval(timerId);
       setScanningDiagramsBusy(false);
       setScanningDiagramsProgress('');
+      setScanningDiagramsElapsedSec(0);
     }
   };
 
@@ -1569,6 +1756,19 @@ export function AdminDashboard({
         });
       }
 
+      recordUploadedFile({
+        fileName: file.name,
+        fileSizeBytes: file.size,
+        fileType: inferFileType(file.name),
+        questionCount: questionsToSave.length,
+        subjectId: bulkSubj,
+        status: targetStatus,
+        uploadedAt: importTime,
+        note: `${totalPages} page${totalPages === 1 ? '' : 's'} · ${
+          usedAiExtraction ? 'AI read' : 'Fast parse'
+        }`,
+      });
+
       if (isSupabaseConfigured) {
         void supabaseLogActivity({
           actorEmail,
@@ -1576,7 +1776,7 @@ export function AdminDashboard({
           targetId: file.name,
           note: `Extracted & saved ${questionsToSave.length} ${targetStatus} questions from ${file.name} (${totalPages} page${
             totalPages === 1 ? '' : 's'
-          }${usedAiExtraction ? ', AI mode' : ''}).`,
+          }${usedAiExtraction ? ', AI mode' : ''}) · Size: ${formatFileSize(file.size)}.`,
         });
       }
     } catch (err) {
@@ -1682,8 +1882,10 @@ export function AdminDashboard({
       const wb = XLSX.read(buf, { type: 'array' });
       const sheet = wb.Sheets[wb.SheetNames[0]];
       const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
+      bulkFileMetaRef.current = { name: file.name, size: file.size };
       runParsedRowsValidation(rows, file.name);
     } catch {
+      bulkFileMetaRef.current = null;
       setBulkError('Could not read file. Upload a valid .csv or .xlsx spreadsheet.');
     }
   };
@@ -1732,6 +1934,7 @@ export function AdminDashboard({
   const clearBulkPreview = () => {
     setBulkResult(null);
     setBulkFileName('');
+    bulkFileMetaRef.current = null;
     setShowBulkValidPreview(false);
   };
 
@@ -1744,6 +1947,28 @@ export function AdminDashboard({
       createdAt: importTime + idx,
     }));
     onBulkImport(mapped);
+    const meta = bulkFileMetaRef.current;
+    if (meta && meta.name) {
+      recordUploadedFile({
+        fileName: meta.name,
+        fileSizeBytes: meta.size,
+        fileType: inferFileType(meta.name),
+        questionCount: mapped.length,
+        subjectId: bulkSubj,
+        status: bulkImportAsDraft ? 'draft' : 'approved',
+        uploadedAt: importTime,
+        note: 'Spreadsheet import',
+      });
+      if (isSupabaseConfigured) {
+        void supabaseLogActivity({
+          actorEmail,
+          action: 'bulk_file_uploaded',
+          targetId: meta.name,
+          note: `Imported ${mapped.length} ${bulkImportAsDraft ? 'draft' : 'approved'} questions from ${meta.name} · Size: ${formatFileSize(meta.size)}.`,
+        });
+      }
+      bulkFileMetaRef.current = null;
+    }
     const missingSummary = mapped.filter((q) => isPlaceholderExplanation(q.explanation));
     const summary =
       bulkMode === 'topic' && selectedBulkTopics.length === 1
@@ -2087,6 +2312,86 @@ export function AdminDashboard({
                                 >
                                   View
                                 </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Uploaded Files & Sizes Summary */}
+                <div className="rounded-2xl border border-[#CBD5E1] bg-white overflow-hidden">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] px-5 py-3.5 bg-[#F8FAFC]">
+                    <div>
+                      <h3 className="flex items-center gap-2 font-display text-sm font-bold text-[#0B1F3A]">
+                        <FileText className="h-4 w-4 text-[#D4A017]" />
+                        Uploaded Files &amp; Sizes ({allUploadedFiles.length})
+                      </h3>
+                      <p className="text-[11px] text-[#64748B]">
+                        {totalUploadedBytes > 0
+                          ? `Total uploaded size: ${formatFileSize(totalUploadedBytes)}`
+                          : 'Track every PDF, image, TXT, and spreadsheet file uploaded with its exact size.'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setTab('bulk')}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#CBD5E1] bg-white px-3 py-1.5 text-[11px] font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
+                    >
+                      Upload / View All <ArrowRight className="h-3 w-3" />
+                    </button>
+                  </div>
+                  {allUploadedFiles.length === 0 ? (
+                    <div className="p-5 text-xs text-[#64748B]">
+                      No files uploaded yet. Upload a PDF, photo, TXT, or CSV/XLSX sheet in Bulk Upload to see its size here.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-[10px] font-bold uppercase tracking-wider text-[#64748B]">
+                          <tr>
+                            <th className="px-4 py-2.5">File Name</th>
+                            <th className="px-4 py-2.5">Size</th>
+                            <th className="px-4 py-2.5">Questions</th>
+                            <th className="px-4 py-2.5">Subject</th>
+                            <th className="px-4 py-2.5">Uploaded</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#F1F5F9]">
+                          {allUploadedFiles.slice(0, 8).map((uf) => (
+                            <tr key={uf.id} className="hover:bg-[#F8FAFC]">
+                              <td className="px-4 py-2.5 font-semibold text-[#0B1F3A]">
+                                <div className="flex items-center gap-2 max-w-[260px]">
+                                  {uf.fileType === 'spreadsheet' ? (
+                                    <FileSpreadsheet className="h-4 w-4 shrink-0 text-emerald-700" />
+                                  ) : uf.fileType === 'image' ? (
+                                    <ImageIcon className="h-4 w-4 shrink-0 text-sky-700" />
+                                  ) : (
+                                    <FileText className="h-4 w-4 shrink-0 text-[#D4A017]" />
+                                  )}
+                                  <span className="truncate" title={uf.fileName}>
+                                    {uf.fileName}
+                                  </span>
+                                </div>
+                              </td>
+                              <td className="px-4 py-2.5 font-mono text-[11px] font-bold text-[#0B1F3A] tabular-nums">
+                                {formatFileSize(uf.fileSizeBytes)}
+                              </td>
+                              <td className="px-4 py-2.5 tabular-nums text-[#334155]">
+                                {uf.questionCount > 0 ? uf.questionCount : '—'}
+                              </td>
+                              <td className="px-4 py-2.5 capitalize text-[#475569]">
+                                {uf.subjectId ? getSubjectName(uf.subjectId) : '—'}
+                              </td>
+                              <td className="px-4 py-2.5 font-mono text-[11px] text-[#64748B] whitespace-nowrap">
+                                {new Date(uf.uploadedAt).toLocaleString([], {
+                                  month: 'short',
+                                  day: 'numeric',
+                                  hour: 'numeric',
+                                  minute: '2-digit',
+                                })}
                               </td>
                             </tr>
                           ))}
@@ -3710,7 +4015,7 @@ export function AdminDashboard({
               >
                 <Wand2 className={`h-3.5 w-3.5 ${scanningDiagramsBusy ? 'animate-pulse' : ''}`} />
                 {scanningDiagramsBusy
-                  ? `Scanning… ${scanningDiagramsProgress}`
+                  ? `Scanning… ${scanningDiagramsElapsedSec > 0 ? `${scanningDiagramsElapsedSec}s · ` : ''}${scanningDiagramsProgress}`
                   : 'AI Scan Missing Diagrams'}
               </button>
               {filteredQuestions.length > 0 && (
@@ -5132,7 +5437,7 @@ export function AdminDashboard({
                             {selectedPdfFile.name}
                           </div>
                           <div className="text-[11px] font-semibold text-emerald-800">
-                            Ready to read &amp; add to Question Drafts · {(selectedPdfFile.size / 1024).toFixed(1)} KB
+                            Ready to read &amp; add to Question Drafts · {formatFileSize(selectedPdfFile.size)}
                           </div>
                         </div>
                       </div>
@@ -5461,6 +5766,118 @@ export function AdminDashboard({
                     Discard Preview
                   </button>
                 </div>
+              </div>
+            )}
+          </div>
+
+          {/* Uploaded Files & Sizes History */}
+          <div className="rounded-2xl border border-[#CBD5E1] bg-white overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] bg-[#F8FAFC] px-5 py-3.5">
+              <div>
+                <h3 className="flex items-center gap-2 font-display text-sm font-bold text-[#0B1F3A]">
+                  <Database className="h-4 w-4 text-[#D4A017]" />
+                  Uploaded Files History ({allUploadedFiles.length})
+                </h3>
+                <p className="text-[11px] text-[#64748B]">
+                  {allUploadedFiles.length === 0
+                    ? 'Every uploaded PDF, image, TXT, CSV, or XLSX file will be listed here with its exact file size.'
+                    : `Showing ${allUploadedFiles.length} uploaded file${allUploadedFiles.length === 1 ? '' : 's'} · Total size: ${formatFileSize(totalUploadedBytes)}`}
+                </p>
+              </div>
+              {totalUploadedBytes > 0 && (
+                <span className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-1 font-mono text-xs font-bold text-[#0B1F3A] tabular-nums">
+                  {formatFileSize(totalUploadedBytes)}
+                </span>
+              )}
+            </div>
+            {allUploadedFiles.length === 0 ? (
+              <div className="p-5 text-xs text-[#64748B]">
+                No uploaded files recorded yet.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-[10px] font-bold uppercase tracking-wider text-[#64748B]">
+                    <tr>
+                      <th className="px-4 py-2.5">File Name</th>
+                      <th className="px-4 py-2.5">Type</th>
+                      <th className="px-4 py-2.5">Size</th>
+                      <th className="px-4 py-2.5">Questions</th>
+                      <th className="px-4 py-2.5">Subject / Status</th>
+                      <th className="px-4 py-2.5">Uploaded</th>
+                      <th className="px-4 py-2.5 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#F1F5F9]">
+                    {allUploadedFiles.map((uf) => (
+                      <tr key={uf.id} className="hover:bg-[#F8FAFC]">
+                        <td className="px-4 py-2.5 font-semibold text-[#0B1F3A]">
+                          <div className="flex items-center gap-2 max-w-[280px]">
+                            {uf.fileType === 'spreadsheet' ? (
+                              <FileSpreadsheet className="h-4 w-4 shrink-0 text-emerald-700" />
+                            ) : uf.fileType === 'image' ? (
+                              <ImageIcon className="h-4 w-4 shrink-0 text-sky-700" />
+                            ) : (
+                              <FileText className="h-4 w-4 shrink-0 text-[#D4A017]" />
+                            )}
+                            <span className="truncate" title={uf.fileName}>
+                              {uf.fileName}
+                            </span>
+                          </div>
+                          {uf.note && (
+                            <div className="mt-0.5 truncate max-w-[280px] text-[10px] text-[#64748B]">
+                              {uf.note}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5 uppercase text-[10px] font-bold text-[#475569]">
+                          {uf.fileType}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-[11px] font-bold text-[#0B1F3A] tabular-nums whitespace-nowrap">
+                          {formatFileSize(uf.fileSizeBytes)}
+                        </td>
+                        <td className="px-4 py-2.5 tabular-nums text-[#334155]">
+                          {uf.questionCount > 0 ? uf.questionCount : '—'}
+                        </td>
+                        <td className="px-4 py-2.5 text-[11px] text-[#475569]">
+                          <div>{uf.subjectId ? getSubjectName(uf.subjectId) : '—'}</div>
+                          {uf.status && (
+                            <div
+                              className={`text-[10px] font-bold uppercase ${
+                                uf.status === 'approved' ? 'text-emerald-700' : 'text-amber-700'
+                              }`}
+                            >
+                              {uf.status}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-[11px] text-[#64748B] whitespace-nowrap">
+                          {new Date(uf.uploadedAt).toLocaleString([], {
+                            year: 'numeric',
+                            month: 'short',
+                            day: 'numeric',
+                            hour: 'numeric',
+                            minute: '2-digit',
+                          })}
+                        </td>
+                        <td className="px-4 py-2.5 text-right">
+                          {uf.source === 'local' ? (
+                            <button
+                              type="button"
+                              onClick={() => removeUploadedFile(uf.id)}
+                              className="inline-flex items-center gap-1 rounded border border-red-200 bg-red-50 px-2 py-1 text-[10px] font-bold text-red-700 hover:bg-red-100"
+                              title="Remove from upload history (does not delete saved questions)"
+                            >
+                              <Trash2 className="h-3 w-3" /> Clear
+                            </button>
+                          ) : (
+                            <span className="text-[10px] text-[#94A3B8]">Synced</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>

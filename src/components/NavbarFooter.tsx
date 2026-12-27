@@ -1,7 +1,14 @@
-import { useState } from 'react';
-import { Menu, X, ShieldCheck, LogOut, User } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Menu, X, ShieldCheck, LogOut, User, Sun, Eye, Moon } from 'lucide-react';
 import { AppPage, UserProfile } from '../types';
 import { BANK_DETAILS } from '../utils/topicEdgeLogic';
+import {
+  THEME_META,
+  ThemeMode,
+  applyThemeMode,
+  nextThemeMode,
+  readStoredThemeMode,
+} from '../utils/themeMode';
 import { Logo } from './Logo';
 import { PWAInstallButton } from './PWAInstallButton';
 import { WhatsAppButton } from './WhatsAppButton';
@@ -22,6 +29,21 @@ export function Navbar({
   onSignOut,
 }: NavbarProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStoredThemeMode());
+
+  useEffect(() => {
+    applyThemeMode(themeMode);
+  }, [themeMode]);
+
+  const cycleTheme = () => {
+    setThemeMode((prev) => nextThemeMode(prev));
+  };
+
+  const renderThemeIcon = (mode: ThemeMode, className = 'h-4 w-4') => {
+    if (mode === 'eye') return <Eye className={className} />;
+    if (mode === 'dark') return <Moon className={className} />;
+    return <Sun className={className} />;
+  };
 
   const navItems: Array<{ label: string; page: AppPage }> = [
     { label: 'Subject Learning', page: 'learning' },
@@ -93,7 +115,23 @@ export function Navbar({
         </nav>
 
         {/* Right Actions */}
-        <div className="hidden md:flex items-center gap-2.5">
+        <div className="hidden md:flex items-center gap-2">
+          <button
+            type="button"
+            onClick={cycleTheme}
+            aria-label={`Switch display mode (current: ${THEME_META[themeMode].label})`}
+            title={`${THEME_META[themeMode].label} — click to switch (Day / Night Eye / Dark)`}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-semibold transition whitespace-nowrap ${
+              themeMode === 'eye'
+                ? 'border-amber-400 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                : themeMode === 'dark'
+                ? 'border-[#334C70] bg-[#182640] text-[#FDE047] hover:bg-[#1E2F4D]'
+                : 'border-[#CBD5E1] bg-white text-[#0B1F3A] hover:bg-[#F6F8FB]'
+            }`}
+          >
+            {renderThemeIcon(themeMode, 'h-3.5 w-3.5')}
+            <span className="hidden lg:inline">{THEME_META[themeMode].shortLabel}</span>
+          </button>
           <PWAInstallButton compact />
           {user ? (
             <>
@@ -135,15 +173,33 @@ export function Navbar({
           )}
         </div>
 
-        {/* Mobile Toggle */}
-        <button
-          type="button"
-          onClick={() => setMobileOpen((v) => !v)}
-          className="md:hidden rounded-lg p-2 text-[#0B1F3A] hover:bg-[#F6F8FB]"
-          aria-label="Toggle menu"
-        >
-          {mobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
-        </button>
+        {/* Mobile Actions */}
+        <div className="flex md:hidden items-center gap-1.5">
+          <button
+            type="button"
+            onClick={cycleTheme}
+            aria-label={`Switch display mode (current: ${THEME_META[themeMode].label})`}
+            title={`${THEME_META[themeMode].label} — tap to switch`}
+            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-2 text-[11px] font-bold transition ${
+              themeMode === 'eye'
+                ? 'border-amber-400 bg-amber-50 text-amber-900'
+                : themeMode === 'dark'
+                ? 'border-[#334C70] bg-[#182640] text-[#FDE047]'
+                : 'border-[#CBD5E1] bg-white text-[#0B1F3A]'
+            }`}
+          >
+            {renderThemeIcon(themeMode, 'h-4 w-4')}
+            <span>{THEME_META[themeMode].shortLabel}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobileOpen((v) => !v)}
+            className="rounded-lg p-2 text-[#0B1F3A] hover:bg-[#F6F8FB]"
+            aria-label="Toggle menu"
+          >
+            {mobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+          </button>
+        </div>
       </div>
 
       {/* Mobile Drawer */}
@@ -181,7 +237,34 @@ export function Navbar({
               Administrator Dashboard
             </button>
           )}
-          <div className="pt-2 mt-2 border-t border-[#E2E8F0] space-y-2">
+          <div className="pt-2 mt-2 border-t border-[#E2E8F0] space-y-2.5">
+            <div>
+              <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-[#64748B]">
+                Eye Comfort Mode
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(['light', 'eye', 'dark'] as ThemeMode[]).map((mode) => {
+                  const active = themeMode === mode;
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => setThemeMode(mode)}
+                      className={`inline-flex items-center justify-center gap-1 rounded-lg border py-2 text-xs font-bold transition ${
+                        active
+                          ? mode === 'eye'
+                            ? 'border-amber-500 bg-amber-100 text-amber-950'
+                            : 'border-[#0B1F3A] bg-[#0B1F3A] text-[#FDE047]'
+                          : 'border-[#CBD5E1] bg-white text-[#334155]'
+                      }`}
+                    >
+                      {renderThemeIcon(mode, 'h-3.5 w-3.5')}
+                      {THEME_META[mode].shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
             <div className="flex justify-start">
               <PWAInstallButton />
             </div>

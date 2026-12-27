@@ -3252,6 +3252,7 @@ async function startServer() {
   });
 
   app.post('/api/admin/scan-missing-diagrams', async (req: Request, res: Response) => {
+    const startedAt = Date.now();
     const ownerEmail = await verifyOwnerAdminRequest(req);
     if (!ownerEmail) {
       res.status(403).json({
@@ -3268,12 +3269,12 @@ async function startServer() {
 
     const rawQuestions = Array.isArray(req.body?.questions) ? req.body.questions : [];
     const items: Array<{ id: string; subjectId: string; text: string; optionsText: string }> = rawQuestions
-      .slice(0, 30)
+      .slice(0, 80)
       .map((q: Record<string, unknown>) => ({
         id: String(q?.id || '').trim().slice(0, 120),
-        subjectId: String(q?.subjectId || '').trim().slice(0, 30),
-        text: String(q?.text || '').trim().slice(0, 700),
-        optionsText: String(q?.optionsText || '').trim().slice(0, 280),
+        subjectId: String(q?.subjectId || '').trim().slice(0, 20),
+        text: String(q?.text || '').trim().slice(0, 420),
+        optionsText: String(q?.optionsText || '').trim().slice(0, 180),
       }))
       .filter((q: { id: string; text: string }) => Boolean(q.id) && q.text.length > 0);
 
@@ -3282,27 +3283,28 @@ async function startServer() {
       return;
     }
 
-    const allowedIds = new Set(items.map((q) => q.id));
     const questionBlock = items
       .map(
-        (q) =>
-          `[id="${q.id}" | ${q.subjectId}] ${q.text}${q.optionsText ? ` (Options: ${q.optionsText})` : ''}`
+        (q, idx) =>
+          `${idx}|${q.subjectId.slice(0, 3)}|${q.text}${q.optionsText ? ` [${q.optionsText}]` : ''}`
       )
       .join('\n');
 
-    try {
-      const interaction = await aiClient.interactions.create({
-        model: 'gemini-helium',
+    const runScanModel = async (modelName: string) =>
+      aiClient.interactions.create({
+        model: modelName,
         system_instruction: [
-          'You inspect Nigerian JAMB UTME exam questions that currently have NO attached image/diagram.',
-          'Identify whether each question genuinely REQUIRES a visual diagram, figure, graph, chart, histogram, circuit, table, map, geometric drawing, or labelled illustration to be answered accurately.',
-          'Rules:',
-          '- Return diagramRequired: true ONLY if a student cannot properly answer the question without seeing a missing visual diagram/figure/table/graph/circuit.',
-          '- Return diagramRequired: false for pure text/calculation questions (including "significant figures", "figure of speech", or questions that describe everything fully in words).',
-          '- When diagramRequired is true, give a very short reason (under 10 words, e.g., "Needs labelled plant cell diagram" or "Missing velocity-time graph").',
-          '- Evaluate every input question id.',
+          'Inspect Nigerian JAMB UTME questions that have NO attached diagram/image.',
+          'Return ONLY the indices of questions that genuinely REQUIRE a missing diagram, figure, graph, chart, histogram, circuit, table, map, geometric drawing, or labelled illustration to answer accurately.',
+          'Do NOT flag pure text/calculation questions (e.g. "significant figures", "figure of speech", or fully described problems).',
+          'Keep reason r under 8 words (e.g. "Needs plant cell diagram", "Missing velocity-time graph").',
+          'If none need a diagram, return {"f":[]}.',
         ].join('\n'),
-        input: `Questions to inspect for missing diagrams:\n${questionBlock}`,
+        input: questionBlock,
+        generation_config: {
+          thinking_level: 'minimal',
+          max_output_tokens: 1024,
+        },
         store: false,
         response_format: {
           type: 'text',
@@ -3310,36 +3312,70 @@ async function startServer() {
           schema: {
             type: 'object',
             properties: {
-              results: {
+              f: {
                 type: 'array',
                 items: {
                   type: 'object',
                   properties: {
-                    id: { type: 'string' },
-                    diagramRequired: { type: 'boolean' },
-                    reason: { type: 'string' },
+                    i: { type: 'integer' },
+                    r: { type: 'string' },
                   },
-                  required: ['id', 'diagramRequired', 'reason'],
+                  required: ['i', 'r'],
                 },
               },
             },
-            required: ['results'],
+            required: ['f'],
           },
         },
       });
 
-      const parsed = JSON.parse((interaction.output_text || '{}').trim()) as {
-        results?: Array<{ id?: string; diagramRequired?: boolean; reason?: string }>;
-      };
-      const results = (Array.isArray(parsed.results) ? parsed.results : [])
-        .map((r) => ({
-          id: String(r?.id || '').trim(),
-          diagramRequired: Boolean(r?.diagramRequired),
-          reason: String(r?.reason || '').trim().slice(0, 120),
-        }))
-        .filter((r) => allowedIds.has(r.id));
+    try {
+      let interaction;
+      try {
+        interaction = await runScanModel(EXPLAIN_FAST_MODEL);
+      } catch (fastErr) {
+        console.warn(
+          `scan-missing-diagrams: ${EXPLAIN_FAST_MODEL} failed, falling back to gemini-helium`,
+          fastErr instanceof Error ? fastErr.message : fastErr
+        );
+        interaction = await runScanModel('gemini-helium');
+      }
 
-      res.json({ results });
+      const rawText = String(interaction.output_text || '{}').trim();
+      const cleaned = rawText
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+      let parsed: { f?: Array<{ i?: number; r?: string }> } = {};
+      try {
+        parsed = JSON.parse(cleaned);
+      } catch {
+        const startIdx = cleaned.indexOf('{');
+        const endIdx = cleaned.lastIndexOf('}');
+        if (startIdx >= 0 && endIdx > startIdx) {
+          parsed = JSON.parse(cleaned.slice(startIdx, endIdx + 1));
+        }
+      }
+
+      const flaggedByIndex = new Map<number, string>();
+      const rawFlagged = Array.isArray(parsed.f) ? parsed.f : [];
+      for (const entry of rawFlagged) {
+        const idx = Number(entry?.i);
+        if (Number.isInteger(idx) && idx >= 0 && idx < items.length) {
+          flaggedByIndex.set(
+            idx,
+            String(entry?.r || '').trim().slice(0, 120) || 'Needs missing diagram'
+          );
+        }
+      }
+
+      const results = items.map((q, idx) => ({
+        id: q.id,
+        diagramRequired: flaggedByIndex.has(idx),
+        reason: flaggedByIndex.get(idx) || '',
+      }));
+
+      res.json({ results, elapsedMs: Date.now() - startedAt });
     } catch (err) {
       console.error('admin scan-missing-diagrams error:', err);
       res.status(500).json({ error: 'Could not scan for missing diagrams right now. Please try again.' });
