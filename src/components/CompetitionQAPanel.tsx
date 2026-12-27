@@ -408,6 +408,8 @@ export function CompetitionQAPanel({
                 <img
                   src={imageFile.dataUrl}
                   alt="Attached question"
+                  loading="lazy"
+                  decoding="async"
                   className="h-16 w-16 rounded-lg object-cover border border-slate-200"
                 />
                 <div className="min-w-0 pr-6">
@@ -587,6 +589,8 @@ export function CompetitionQAPanel({
                     <img
                       src={msg.mediaUrl}
                       alt={msg.fileName || 'Question image'}
+                      loading="lazy"
+                      decoding="async"
                       className="max-h-72 w-auto cursor-zoom-in object-contain"
                       onClick={() => onOpenImage(msg.mediaUrl!, msg.fileName || 'question.jpg')}
                     />

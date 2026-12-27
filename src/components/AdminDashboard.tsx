@@ -567,15 +567,16 @@ export function AdminDashboard({
   const [compThresholdBusy, setCompThresholdBusy] = useState(false);
 
   // Load real-time monitoring logs, CBT attempts, competition scores, and thresholds
+  // Only poll when actively viewing Overview (60s cadence instead of 10s) to save Supabase egress.
   useEffect(() => {
-    if (!isSupabaseConfigured) return;
+    if (!isSupabaseConfigured || tab !== 'overview') return;
     let cancelled = false;
     const loadMonitoring = () => {
       if (cancelled || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
       void Promise.all([
-        supabaseFetchActivityLogs(60),
-        supabaseFetchAllAttemptsForAdmin(500),
-        supabaseFetchAllCompetitionScores(500),
+        supabaseFetchActivityLogs(50),
+        supabaseFetchAllAttemptsForAdmin(300),
+        supabaseFetchAllCompetitionScores(300),
         supabaseFetchCompetitionThresholds(),
       ]).then(([logs, atts, comp, thresh]) => {
         if (cancelled) return;
@@ -589,12 +590,12 @@ export function AdminDashboard({
     loadMonitoring();
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') loadMonitoring();
-    }, 10_000);
+    }, 60_000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [tab]);
 
   // Prevent browser from accidentally opening a dropped PDF outside our dropzone when on Bulk Upload tab
   useEffect(() => {
@@ -3098,6 +3099,8 @@ export function AdminDashboard({
                                 <img
                                   src={p.proofUrl}
                                   alt={`Receipt from ${p.studentName}`}
+                                  loading="lazy"
+                                  decoding="async"
                                   className="h-full w-full object-cover transition group-hover:scale-105"
                                 />
                               </button>
@@ -4563,6 +4566,8 @@ export function AdminDashboard({
                     <img
                       src={qForm.imageUrl}
                       alt="Preview"
+                      loading="lazy"
+                      decoding="async"
                       className="h-12 w-12 rounded border border-[#CBD5E1] bg-white object-contain"
                     />
                     <button
@@ -4800,6 +4805,8 @@ export function AdminDashboard({
                             <img
                               src={q.imageUrl}
                               alt={`Diagram for question ${idx + 1}`}
+                              loading="lazy"
+                              decoding="async"
                               className="max-h-36 max-w-full object-contain"
                             />
                             <span className="mt-1 block text-center text-[10px] font-bold text-teal-800 group-hover:underline">
@@ -7201,6 +7208,7 @@ export function AdminDashboard({
                 <img
                   src={proofModal.proofUrl}
                   alt="Student bank transfer screenshot"
+                  decoding="async"
                   className="mx-auto max-h-[60vh] w-auto max-w-full rounded-lg object-contain"
                 />
                 <span className="mt-2 inline-flex items-center gap-1 rounded-full bg-[#0B1F3A] px-3 py-1 text-[11px] font-bold text-white opacity-95 group-hover:opacity-100">
@@ -7364,6 +7372,7 @@ export function AdminDashboard({
               <img
                 src={fullReceiptView.proofUrl}
                 alt={`Clear receipt screenshot from ${fullReceiptView.studentName}`}
+                decoding="async"
                 onClick={(e) => {
                   e.stopPropagation();
                   setReceiptZoom((z) => (z < 1.5 ? 2 : 1));
@@ -7902,6 +7911,7 @@ export function AdminDashboard({
                   <img
                     src={diagramModalQ.imageUrl}
                     alt="Current question diagram"
+                    decoding="async"
                     className="mx-auto max-h-64 w-auto max-w-full rounded-lg border border-[#CBD5E1] bg-white object-contain p-1.5"
                   />
                 </div>

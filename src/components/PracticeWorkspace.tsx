@@ -755,6 +755,8 @@ export function PracticeWorkspace({
                 <img
                   src={currentQ.imageUrl}
                   alt="Question diagram"
+                  loading="lazy"
+                  decoding="async"
                   className="max-h-72 w-auto max-w-full rounded-lg object-contain bg-white"
                 />
               </div>

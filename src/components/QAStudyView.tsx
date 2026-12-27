@@ -548,6 +548,8 @@ export function QAStudyView({
                       <img
                         src={q.imageUrl}
                         alt={`Diagram for question ${idx + 1}`}
+                        loading="lazy"
+                        decoding="async"
                         className="max-h-72 w-auto max-w-full rounded-lg bg-white object-contain"
                       />
                     </div>

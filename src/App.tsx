@@ -822,17 +822,15 @@ export default function App() {
         )
       );
       if (
-        activeIds.length > 0 &&
-        (prevSbUnlockedRef.current === null || activeIds.length > prevSbUnlockedRef.current)
+        prevSbUnlockedRef.current !== null &&
+        activeIds.length > prevSbUnlockedRef.current
       ) {
-        if (prevSbUnlockedRef.current !== null && activeIds.length > prevSbUnlockedRef.current) {
-          showSyncToast(
-            `Unlocked live! ${activeIds.length} subject${activeIds.length === 1 ? '' : 's'} now open on your account.`
-          );
-        }
-        // Immediately pull all approved questions for unlocked subjects (no page refresh needed!)
+        showSyncToast(
+          `Unlocked live! ${activeIds.length} subject${activeIds.length === 1 ? '' : 's'} now open on your account.`
+        );
+        // Pull only newly updated/unlocked questions (incremental delta sync)
         void Promise.all([
-          supabaseFetchAllQuestions(),
+          supabaseFetchAllQuestions({ deltaOnly: true }),
           isCloudSignedIn ? fetchCloudQuestionsForSync(activeIds, false) : Promise.resolve([] as Question[]),
         ])
           .then(([sbQs, fbQs]) => {
@@ -1049,8 +1047,11 @@ export default function App() {
         return Array.from(byId.values());
       });
     };
-    void supabaseFetchAllQuestions().then(mergeRows);
-    const unsub = subscribeSupabaseQuestions(mergeRows);
+    const removeDeletedRow = (deletedId: string) => {
+      if (cancelled || !deletedId) return;
+      setQuestions((prev) => prev.filter((q) => q.id !== deletedId));
+    };
+    const unsub = subscribeSupabaseQuestions(mergeRows, removeDeletedRow);
     return () => {
       cancelled = true;
       unsub();
@@ -1126,14 +1127,17 @@ export default function App() {
     async (force = false) => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       const nowTs = Date.now();
-      if (!force && nowTs - lastQuestionsSyncRef.current < 15_000) return;
+      // Respect 5-minute TTL cache so tab switches & page hops never re-download the whole bank
+      if (!force && nowTs - lastQuestionsSyncRef.current < 5 * 60_000) return;
       lastQuestionsSyncRef.current = nowTs;
       setRefreshingQuestions(true);
       try {
         const activeIds = Array.from(unlockedSubjectIds);
         const [fbQs, sbQs] = await Promise.all([
           fetchCloudQuestionsForSync(activeIds, isAdmin),
-          isSupabaseConfigured ? supabaseFetchAllQuestions() : Promise.resolve([] as Question[]),
+          isSupabaseConfigured
+            ? supabaseFetchAllQuestions(force ? { force: true } : { deltaOnly: true })
+            : Promise.resolve([] as Question[]),
         ]);
         const syncedQs = [...fbQs, ...sbQs];
         if (syncedQs.length > 0) {
@@ -1157,7 +1161,7 @@ export default function App() {
     [unlockedSubjectIds, isAdmin, showSyncToast]
   );
 
-  // Pull newly uploaded/approved questions whenever a student enters Q&A Study, Subject, Practice, CBT, or Full Mock
+  // Pull newly uploaded/approved questions (via cached/delta sync) when entering practice or exam views
   useEffect(() => {
     if (
       page === 'qa-study' ||
@@ -1172,24 +1176,6 @@ export default function App() {
       void refreshCloudQuestions(false);
     }
   }, [page, refreshCloudQuestions]);
-
-  // Also refresh synced questions whenever the user returns to this browser tab
-  useEffect(() => {
-    const onFocus = () => {
-      void refreshCloudQuestions(false);
-    };
-    const onVis = () => {
-      if (document.visibilityState === 'visible') {
-        void refreshCloudQuestions(false);
-      }
-    };
-    window.addEventListener('focus', onFocus);
-    document.addEventListener('visibilitychange', onVis);
-    return () => {
-      window.removeEventListener('focus', onFocus);
-      document.removeEventListener('visibilitychange', onVis);
-    };
-  }, [refreshCloudQuestions]);
 
   const studentPayments = useMemo(() => {
     if (isAdmin) return payments;

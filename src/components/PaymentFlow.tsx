@@ -946,6 +946,8 @@ export function PaymentFlow({
                 <img
                   src={proofPreview}
                   alt="Transfer receipt preview"
+                  loading="lazy"
+                  decoding="async"
                   className="mt-3 max-h-52 rounded-lg border border-[#E2E8F0] object-contain"
                 />
               )}

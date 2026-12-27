@@ -233,6 +233,7 @@ export function StudentDashboard({
                     <img
                       src={user.photoUrl}
                       alt={user.fullName}
+                      decoding="async"
                       className="h-full w-full object-cover"
                     />
                   ) : (

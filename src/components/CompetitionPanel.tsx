@@ -1077,6 +1077,8 @@ export function CompetitionPanel({
               <img
                 src={spotlightWinner.photoUrl}
                 alt={spotlightWinner.name}
+                loading="lazy"
+                decoding="async"
                 className="h-16 w-16 shrink-0 rounded-2xl border-2 border-amber-400 object-cover shadow-sm"
               />
             ) : (
@@ -1579,6 +1581,8 @@ export function CompetitionPanel({
                     <img
                       src={entry.studentPhotoUrl}
                       alt={entry.studentName}
+                      loading="lazy"
+                      decoding="async"
                       className="h-9 w-9 shrink-0 rounded-full object-cover border border-white shadow-sm"
                     />
                   ) : (

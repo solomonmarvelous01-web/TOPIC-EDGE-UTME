@@ -103,6 +103,7 @@ import {
 } from '../lib/supabase';
 import { useOnlineStatus } from '../hooks/usePWA';
 import { getInitials } from '../utils/profileImage';
+import { optimizeImageForUpload } from '../utils/imageOptimize';
 import { checkPureEnglishText } from '../utils/englishModeration';
 import {
   GroupStarTier,
@@ -246,7 +247,7 @@ function Avatar({
       className={`${dim} ${ringClass} shrink-0 overflow-hidden rounded-full bg-[#0B1F3A] flex items-center justify-center font-display font-bold text-[#FDE047] border border-white shadow-sm`}
     >
       {photoUrl ? (
-        <img src={photoUrl} alt={name} className="h-full w-full object-cover" />
+        <img src={photoUrl} alt={name} loading="lazy" decoding="async" className="h-full w-full object-cover" />
       ) : (
         getInitials(name)
       )}
@@ -1654,12 +1655,26 @@ export function StudyChatPage({
     let mediaUrl = '';
     let uploadErr = '';
 
+    let uploadBlob: Blob = att.file;
+    let uploadName = att.file.name;
+    let uploadMime = att.file.type || undefined;
+    if (att.kind === 'image') {
+      const opt = await optimizeImageForUpload(att.file, {
+        maxDimension: 1400,
+        quality: 0.82,
+        skipBelowBytes: 180_000,
+      });
+      uploadBlob = opt.blob;
+      uploadName = opt.fileName;
+      uploadMime = opt.contentType || uploadMime;
+    }
+
     if (isSupabaseConfigured) {
       const up = await supabaseUploadGroupMedia({
         groupId: activeGroup.id,
-        blob: att.file,
-        fileName: att.file.name,
-        contentType: att.file.type || undefined,
+        blob: uploadBlob,
+        fileName: uploadName,
+        contentType: uploadMime,
       });
       if (up.ok && up.url) {
         mediaUrl = up.url;
@@ -1700,9 +1715,9 @@ export function StudyChatPage({
         type: att.kind,
         text: msgText,
         mediaUrl,
-        fileName: att.file.name,
-        fileMime: att.file.type || 'application/octet-stream',
-        fileSizeBytes: att.file.size,
+        fileName: uploadName,
+        fileMime: uploadMime || 'application/octet-stream',
+        fileSizeBytes: uploadBlob.size,
       });
       if (sbRes.ok && sbRes.message) {
         setSbMessages((prev) =>
@@ -2449,6 +2464,8 @@ export function StudyChatPage({
                 <img
                   src={latestWinnerRound.winner.photoUrl}
                   alt={latestWinnerRound.winner.name}
+                  loading="lazy"
+                  decoding="async"
                   className="h-10 w-10 shrink-0 rounded-full border-2 border-[#D4A017] object-cover"
                 />
               ) : (
@@ -2646,6 +2663,8 @@ export function StudyChatPage({
                             <img
                               src={m.mediaUrl || m.audioUrl}
                               alt={m.text || m.fileName || 'Shared image'}
+                              loading="lazy"
+                              decoding="async"
                               className="max-h-72 w-auto rounded-xl object-cover transition group-hover:scale-[1.02]"
                             />
                             <span className="absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-full bg-black/60 px-2 py-0.5 text-[10px] font-bold text-white">
@@ -3068,6 +3087,7 @@ export function StudyChatPage({
                         <img
                           src={pendingAttachment.previewUrl}
                           alt="Preview"
+                          decoding="async"
                           className="h-16 w-16 shrink-0 rounded-lg border border-[#CBD5E1] object-cover"
                         />
                       ) : (
@@ -3336,6 +3356,7 @@ export function StudyChatPage({
               <img
                 src={lightboxImg.url}
                 alt={lightboxImg.fileName}
+                decoding="async"
                 style={{ transform: `scale(${lightboxZoom})`, transformOrigin: 'center center' }}
                 className="max-h-[82vh] max-w-full rounded-lg object-contain transition-transform duration-150"
                 onClick={() => setLightboxZoom((z) => (z >= 2.5 ? 1 : Number((z + 0.75).toFixed(2))))}

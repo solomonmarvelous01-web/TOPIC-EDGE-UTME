@@ -510,6 +510,8 @@ export function SubjectLearningView({
       <img
         src={BOOK_COVERS[subj.id]}
         alt={`${subj.name} learning textbook cover`}
+        loading="lazy"
+        decoding="async"
         referrerPolicy="no-referrer"
         onError={() => setImgErrors((prev) => ({ ...prev, [subj.id]: true }))}
         className={`object-cover ${className}`}

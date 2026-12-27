@@ -514,6 +514,8 @@ export function FullMockExam({
                 <img
                   src={currentQ.imageUrl}
                   alt="Question diagram"
+                  loading="lazy"
+                  decoding="async"
                   className="max-h-72 w-auto max-w-full rounded-xl border border-[#CBD5E1] bg-white object-contain p-2"
                 />
               )}
