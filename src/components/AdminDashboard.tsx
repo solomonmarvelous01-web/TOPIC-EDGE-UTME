@@ -67,6 +67,7 @@ import {
   supabaseFetchAllCompetitionScores,
   supabaseFetchAllQuestions,
   supabaseFetchCompetitionThresholds,
+  supabaseFetchPaymentProofUrl,
   supabaseGetValidAccessToken,
   supabaseLogActivity,
   supabaseSaveCompetitionThresholds,
@@ -339,12 +340,26 @@ export function AdminDashboard({
     return url;
   };
 
+  const [loadingProofId, setLoadingProofId] = useState<string | null>(null);
+
+  const ensurePaymentProof = async (p: PaymentRecord): Promise<PaymentRecord> => {
+    if (p.proofUrl || !isSupabaseConfigured) return p;
+    setLoadingProofId(p.id);
+    try {
+      const url = await supabaseFetchPaymentProofUrl(p.id);
+      return url ? { ...p, proofUrl: url } : p;
+    } finally {
+      setLoadingProofId((prev) => (prev === p.id ? null : prev));
+    }
+  };
+
   const handleSaveReceipt = async (p: PaymentRecord) => {
-    const url = p.proofUrl || '';
+    const hydrated = await ensurePaymentProof(p);
+    const url = hydrated.proofUrl || '';
     if (!url) return;
     const ext = getReceiptExtension(url);
-    const filename = `${buildReceiptBaseName(p)}.${ext}`;
-    const downloadHref = getReceiptDownloadHref(p);
+    const filename = `${buildReceiptBaseName(hydrated)}.${ext}`;
+    const downloadHref = getReceiptDownloadHref(hydrated);
 
     if (url.startsWith('/api/payments/proof/')) {
       const link = document.createElement('a');
@@ -381,6 +396,24 @@ export function AdminDashboard({
     setReceiptZoom(1);
     setReceiptRotate(0);
     setFullReceiptView(p);
+    if (!p.proofUrl && isSupabaseConfigured) {
+      void ensurePaymentProof(p).then((hydrated) => {
+        if (hydrated.proofUrl) {
+          setFullReceiptView((cur) => (cur && cur.id === p.id ? hydrated : cur));
+        }
+      });
+    }
+  };
+
+  const openProofDetails = (p: PaymentRecord) => {
+    setProofModal(p);
+    if (!p.proofUrl && isSupabaseConfigured) {
+      void ensurePaymentProof(p).then((hydrated) => {
+        if (hydrated.proofUrl) {
+          setProofModal((cur) => (cur && cur.id === p.id ? hydrated : cur));
+        }
+      });
+    }
   };
   const [actionBanner, setActionBanner] = useState('');
   const [manualStudentId, setManualStudentId] = useState('');
@@ -2734,7 +2767,7 @@ export function AdminDashboard({
                       </div>
                     </div>
                     <div className="flex shrink-0 flex-wrap items-center gap-2">
-                      {p.proofUrl && (
+                      {(p.proofUrl || p.proofFileName) && (
                         <button
                           type="button"
                           onClick={() => openFullReceipt(p)}
@@ -2743,10 +2776,10 @@ export function AdminDashboard({
                           <Eye className="h-3.5 w-3.5" /> View Receipt
                         </button>
                       )}
-                      {p.proofUrl && (
+                      {(p.proofUrl || p.proofFileName) && (
                         <button
                           type="button"
-                          onClick={() => handleSaveReceipt(p)}
+                          onClick={() => void handleSaveReceipt(p)}
                           className="inline-flex items-center gap-1 rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
                         >
                           <Download className="h-3.5 w-3.5" /> Save
@@ -3088,39 +3121,42 @@ export function AdminDashboard({
                           <span className="font-mono text-[#0B1F3A]">
                             {p.transactionRef || 'No Ref ID'}
                           </span>
-                          {p.proofUrl ? (
+                          {p.proofUrl || p.proofFileName ? (
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => openFullReceipt(p)}
-                                className="group relative h-10 w-10 shrink-0 overflow-hidden rounded-md border border-[#CBD5E1] bg-white hover:border-[#0B1F3A]"
-                                title="Click to open clear full-size receipt"
-                              >
-                                <img
-                                  src={p.proofUrl}
-                                  alt={`Receipt from ${p.studentName}`}
-                                  loading="lazy"
-                                  decoding="async"
-                                  className="h-full w-full object-cover transition group-hover:scale-105"
-                                />
-                              </button>
+                              {p.proofUrl ? (
+                                <button
+                                  type="button"
+                                  onClick={() => openFullReceipt(p)}
+                                  className="group relative h-10 w-10 shrink-0 overflow-hidden rounded-md border border-[#CBD5E1] bg-white hover:border-[#0B1F3A]"
+                                  title="Click to open clear full-size receipt"
+                                >
+                                  <img
+                                    src={p.proofUrl}
+                                    alt={`Receipt from ${p.studentName}`}
+                                    loading="lazy"
+                                    decoding="async"
+                                    className="h-full w-full object-cover transition group-hover:scale-105"
+                                  />
+                                </button>
+                              ) : null}
                               <button
                                 type="button"
                                 onClick={() => openFullReceipt(p)}
                                 className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
                               >
-                                <Maximize2 className="h-3 w-3" /> Clear View
+                                <Maximize2 className="h-3 w-3" />{' '}
+                                {loadingProofId === p.id ? 'Loading...' : 'Clear View'}
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setProofModal(p)}
+                                onClick={() => openProofDetails(p)}
                                 className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-white px-2 py-1 text-[11px] font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
                               >
                                 <Eye className="h-3 w-3" /> Details
                               </button>
                               <button
                                 type="button"
-                                onClick={() => handleSaveReceipt(p)}
+                                onClick={() => void handleSaveReceipt(p)}
                                 className="inline-flex items-center gap-1 rounded border border-emerald-300 bg-emerald-50 px-2 py-1 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100"
                               >
                                 <Download className="h-3 w-3" /> Save
@@ -7215,6 +7251,10 @@ export function AdminDashboard({
                   <ZoomIn className="h-3.5 w-3.5" /> Click receipt image to zoom &amp; view clearly
                 </span>
               </button>
+            ) : loadingProofId === proofModal.id ? (
+              <div className="rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] p-6 text-center text-xs font-semibold text-[#475569]">
+                Loading receipt screenshot...
+              </div>
             ) : (
               <div className="rounded-xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-6 text-center text-xs text-[#64748B]">
                 No receipt screenshot attached to this payment record.

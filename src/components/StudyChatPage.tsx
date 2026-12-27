@@ -2573,7 +2573,14 @@ export function StudyChatPage({
                     key={m.id}
                     className={`flex gap-2.5 ${isMine ? 'flex-row-reverse' : 'flex-row'}`}
                   >
-                    <Avatar name={msgSenderName} photoUrl={m.senderPhotoUrl} size="xs" />
+                    <Avatar
+                      name={msgSenderName}
+                      photoUrl={
+                        m.senderPhotoUrl ||
+                        members.find((mem) => mem.uid === m.senderUid)?.photoUrl
+                      }
+                      size="xs"
+                    />
                     <div
                       className={`max-w-[82%] sm:max-w-[70%] rounded-2xl px-3.5 py-2.5 shadow-sm ${
                         isMine

@@ -26,6 +26,8 @@ import {
   recordBackoffFailure,
   recordBackoffSuccess,
 } from '../utils/egressCache';
+import { idbDelete, idbGet, idbSet } from '../utils/idbCache';
+import { createTrackedPostgrestFetch } from '../utils/postgrestDiagnostics';
 
 // Shared explicit column projections (eliminates select('*') over-fetching)
 const QUESTION_COLUMNS =
@@ -37,17 +39,32 @@ const LIVE_SESSION_COLUMNS =
 const COMP_SCORE_COLUMNS =
   'round_id, user_id, student_name, student_photo_url, phone_masked, selected_subjects, score_over_400, correct, wrong, unanswered, total, time_used_sec, subject_scores, submitted_at';
 const GROUP_MSG_COLUMNS =
-  'id, group_id, sender_uid, sender_name, sender_photo_url, sender_is_host, sender_is_official, type, text, audio_url, audio_duration_sec, media_url, file_name, file_mime, file_size_bytes, created_at';
+  'id, group_id, sender_uid, sender_name, sender_is_host, sender_is_official, type, text, audio_url, audio_duration_sec, media_url, file_name, file_mime, file_size_bytes, created_at';
 const GROUP_MSG_LEGACY_COLUMNS =
-  'id, group_id, sender_uid, sender_name, sender_photo_url, sender_is_host, sender_is_official, type, text, audio_url, audio_duration_sec, created_at';
+  'id, group_id, sender_uid, sender_name, sender_is_host, sender_is_official, type, text, audio_url, audio_duration_sec, created_at';
 const GROUP_MEMBER_COLUMNS =
   'id, group_id, uid, name, email, photo_url, role, status, joined_at';
-const PAYMENT_COLUMNS =
-  'id, student_id, student_code, student_name, student_email, student_whatsapp, subject_id, subject_ids, amount, sender_account_name, transaction_ref, narration, proof_url, proof_file_name, status, rejection_reason, created_at, expires_at, submitted_at, reviewed_at, reviewed_by';
+const PAYMENT_LIST_COLUMNS =
+  'id, student_id, student_code, student_name, student_email, student_whatsapp, subject_id, subject_ids, amount, sender_account_name, transaction_ref, narration, proof_file_name, status, rejection_reason, created_at, expires_at, submitted_at, reviewed_at, reviewed_by';
 const ENTITLEMENT_COLUMNS =
   'id, student_id, subject_id, payment_id, approved_by, approved_at, expires_at, active';
 const STUDY_GROUP_COLUMNS =
   'id, name, subject, description, reason, planned_members, creator_uid, creator_name, status, is_official, post_mode, created_at, updated_at';
+const ADMIN_USERS_COLUMNS =
+  'id, student_code, full_name, email, whatsapp, role, referred_by_code, created_at';
+const ADMIN_COMP_SCORE_COLUMNS =
+  'round_id, user_id, student_name, phone_masked, selected_subjects, score_over_400, correct, wrong, unanswered, total, time_used_sec, subject_scores, submitted_at';
+
+/**
+ * Strips inline base64 data URLs before writing avatar copies into secondary tables.
+ * Only lightweight http(s) Storage URLs are replicated; legacy base64 avatars stay solely on users.
+ */
+function safePublicPhotoUrl(url?: string | null): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.startsWith('data:')) return null;
+  return trimmed;
+}
 
 // Egress TTL caches (public curriculum cache is kept strictly separate from per-user data)
 const QUESTIONS_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -66,6 +83,10 @@ const compThresholdsCache = new TtlCache<CompetitionThresholdsRow>(10 * 60 * 100
 const aiHistoryCache = new TtlCache<AiHistoryMessage[]>(2 * 60 * 1000);
 const liveSessionsCache = new TtlCache<SupabaseLiveSession[]>(15 * 1000);
 const studyGroupsCache = new TtlCache<StudyGroup[]>(45 * 1000);
+const paymentProofCache = new TtlCache<string | null>(10 * 60 * 1000);
+const questionsSubjectCache = new TtlCache<Question[]>(5 * 60 * 1000);
+const QUESTIONS_IDB_KEY = 'questions_snapshot_v1';
+let questionsIdbHydrated = false;
 
 let cachedAccessToken: { token: string | null; expiresAt: number } | null = null;
 
@@ -115,8 +136,16 @@ export function getSupabaseConfigError(): string {
   return `Supabase is not connected yet. Missing: ${missing.join(' and ')}. Add them in Vercel → Settings → Environment Variables (Production), then Redeploy with Build Cache cleared.`;
 }
 
+const trackedSupabaseFetch = createTrackedPostgrestFetch(
+  globalThis.fetch.bind(globalThis),
+  Boolean(import.meta.env.DEV)
+);
+
 export const supabase: SupabaseClient | null = isSupabaseConfigured
   ? createClient(rawUrl, cleanAnonKey, {
+      global: {
+        fetch: trackedSupabaseFetch,
+      },
       auth: {
         persistSession: true,
         autoRefreshToken: true,
@@ -691,9 +720,74 @@ function rowToQuestion(row: SupabaseQuestionRow): Question {
   };
 }
 
+interface PersistedQuestionsSnapshot {
+  fetchedAt: number;
+  lastUpdatedIso: string | null;
+  items: Question[];
+}
+
+async function hydrateQuestionsFromIdb(): Promise<void> {
+  if (questionsIdbHydrated) return;
+  questionsIdbHydrated = true;
+  try {
+    const snap = await idbGet<PersistedQuestionsSnapshot>(QUESTIONS_IDB_KEY);
+    if (!snap || !Array.isArray(snap.items) || snap.items.length === 0) return;
+    if (questionsByIdCache.size > 0) return;
+    for (const q of snap.items) {
+      if (q?.id) questionsByIdCache.set(q.id, q);
+    }
+    questionsCacheFetchedAt = snap.fetchedAt || 0;
+    questionsLastUpdatedIso = snap.lastUpdatedIso || null;
+  } catch {
+    // ignore IndexedDB errors in private/restricted browsers
+  }
+}
+
+function persistQuestionsToIdb(): void {
+  const payload: PersistedQuestionsSnapshot = {
+    fetchedAt: questionsCacheFetchedAt,
+    lastUpdatedIso: questionsLastUpdatedIso,
+    items: Array.from(questionsByIdCache.values()),
+  };
+  void idbSet(QUESTIONS_IDB_KEY, payload);
+}
+
 export function invalidateSupabaseQuestionsCache(): void {
   questionsCacheFetchedAt = 0;
   questionsLastUpdatedIso = null;
+  questionsSubjectCache.clear();
+  void idbDelete(QUESTIONS_IDB_KEY);
+}
+
+export async function supabaseFetchQuestionsBySubject(
+  subjectId: SubjectId,
+  options?: { force?: boolean; status?: Question['status'] }
+): Promise<Question[]> {
+  if (!supabase || !subjectId) return [];
+  const cacheKey = `${subjectId}:${options?.status || 'all'}`;
+  if (!options?.force) {
+    const cached = questionsSubjectCache.get(cacheKey);
+    if (cached) return cached;
+  }
+  return dedupeInFlight(`supabase:questions:subj:${cacheKey}`, async () => {
+    try {
+      let q = supabase!
+        .from('questions')
+        .select(QUESTION_COLUMNS)
+        .eq('subject_id', subjectId)
+        .order('created_at', { ascending: false })
+        .limit(500);
+      if (options?.status) q = q.eq('status', options.status);
+      const { data, error } = await q;
+      if (error || !Array.isArray(data)) return [];
+      const mapped = (data as SupabaseQuestionRow[]).map(rowToQuestion);
+      questionsSubjectCache.set(cacheKey, mapped);
+      for (const item of mapped) questionsByIdCache.set(item.id, item);
+      return mapped;
+    } catch {
+      return [];
+    }
+  });
 }
 
 export async function supabaseFetchQuestionsPage(params: {
@@ -728,6 +822,7 @@ export async function supabaseFetchAllQuestions(options?: {
   deltaOnly?: boolean;
 }): Promise<Question[]> {
   if (!supabase) return [];
+  await hydrateQuestionsFromIdb();
   const now = Date.now();
   const hasCache = questionsByIdCache.size > 0;
   const cacheFresh = hasCache && now - questionsCacheFetchedAt < QUESTIONS_CACHE_TTL_MS;
@@ -766,6 +861,7 @@ export async function supabaseFetchAllQuestions(options?: {
           }
           questionsLastUpdatedIso = maxUpdated;
           questionsCacheFetchedAt = Date.now();
+          persistQuestionsToIdb();
           recordBackoffSuccess(questionsBackoff);
           return Array.from(questionsByIdCache.values());
         }
@@ -822,6 +918,7 @@ export async function supabaseFetchAllQuestions(options?: {
       }
       if (maxUpdated) questionsLastUpdatedIso = maxUpdated;
       questionsCacheFetchedAt = Date.now();
+      persistQuestionsToIdb();
       recordBackoffSuccess(questionsBackoff);
       return Array.from(questionsByIdCache.values());
     } catch (err) {
@@ -1090,7 +1187,7 @@ export async function supabaseStartLiveSession(params: {
         group_name: params.groupName,
         host_uid: params.hostUid,
         host_name: params.hostName,
-        host_photo_url: params.hostPhotoUrl || null,
+        host_photo_url: safePublicPhotoUrl(params.hostPhotoUrl),
         title: params.title,
         is_live: true,
         max_listeners: 200,
@@ -1139,48 +1236,63 @@ export async function supabaseUpdateLiveListeners(
   }
 }
 
+const liveSessionListeners = new Set<(sessions: SupabaseLiveSession[]) => void>();
+let liveSessionTeardown: (() => void) | null = null;
+let lastLiveSessionsValue: SupabaseLiveSession[] | null = null;
+
 export function subscribeSupabaseLiveSessions(
   onUpdate: (sessions: SupabaseLiveSession[]) => void
 ): () => void {
   if (!supabase) return () => {};
-  const client = supabase;
-  let cancelled = false;
-  let isSubscribed = false;
-  const pull = (force = false) => {
-    if (cancelled || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
-    void supabaseFetchLiveSessions(force).then((rows) => {
-      if (!cancelled) onUpdate(rows);
-    });
-  };
-  const debouncedPull = createDebouncedCallback(() => pull(true), 500);
-  pull(false);
-  const channel = client
-    .channel('topicedge-live-sessions')
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: 'live_sessions' },
-      () => debouncedPull.schedule()
-    )
-    .subscribe((status) => {
-      isSubscribed = status === 'SUBSCRIBED';
-    });
-  // Only poll when Realtime is disconnected or very gently every 60s
-  const pollId = window.setInterval(() => {
-    if (document.visibilityState === 'visible' && !isSubscribed) {
-      pull(true);
-    }
-  }, 30_000);
-  const onVis = () => {
-    if (document.visibilityState === 'visible' && !isSubscribed) pull(false);
-  };
-  document.addEventListener('visibilitychange', onVis);
+  liveSessionListeners.add(onUpdate);
+  if (lastLiveSessionsValue) {
+    onUpdate(lastLiveSessionsValue);
+  }
+  if (!liveSessionTeardown) {
+    const client = supabase;
+    let isSubscribed = false;
+    const pull = (force = false) => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      void supabaseFetchLiveSessions(force).then((rows) => {
+        lastLiveSessionsValue = rows;
+        for (const fn of liveSessionListeners) fn(rows);
+      });
+    };
+    const debouncedPull = createDebouncedCallback(() => pull(true), 500);
+    pull(false);
+    const channel = client
+      .channel('topicedge-live-sessions-shared')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'live_sessions' },
+        () => debouncedPull.schedule()
+      )
+      .subscribe((status) => {
+        isSubscribed = status === 'SUBSCRIBED';
+      });
+    const pollId = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && !isSubscribed) {
+        pull(true);
+      }
+    }, 30_000);
+    const onVis = () => {
+      if (document.visibilityState === 'visible' && !isSubscribed) pull(false);
+    };
+    document.addEventListener('visibilitychange', onVis);
+    liveSessionTeardown = () => {
+      debouncedPull.cancel();
+      window.clearInterval(pollId);
+      document.removeEventListener('visibilitychange', onVis);
+      void client.removeChannel(channel);
+      liveSessionTeardown = null;
+    };
+  }
 
   return () => {
-    cancelled = true;
-    debouncedPull.cancel();
-    window.clearInterval(pollId);
-    document.removeEventListener('visibilitychange', onVis);
-    void client.removeChannel(channel);
+    liveSessionListeners.delete(onUpdate);
+    if (liveSessionListeners.size === 0 && liveSessionTeardown) {
+      liveSessionTeardown();
+    }
   };
 }
 
@@ -1244,7 +1356,7 @@ export async function supabaseSubmitCompetitionScore(params: {
         round_id: params.roundId,
         user_id: params.entry.uid,
         student_name: params.entry.studentName,
-        student_photo_url: params.entry.studentPhotoUrl || null,
+        student_photo_url: safePublicPhotoUrl(params.entry.studentPhotoUrl),
         whatsapp: cleanPhone,
         phone_masked: params.entry.phoneMasked || maskPhoneNumber(cleanPhone),
         selected_subjects: params.entry.selectedSubjects,
@@ -1348,7 +1460,7 @@ interface SupabaseGroupMessageRow {
   group_id: string;
   sender_uid: string;
   sender_name: string;
-  sender_photo_url: string | null;
+  sender_photo_url?: string | null;
   sender_is_host: boolean;
   sender_is_official: boolean;
   type: 'text' | 'voice' | 'image' | 'file';
@@ -1503,7 +1615,7 @@ export async function supabaseSendGroupMessage(params: {
     sender_name:
       params.sender.fullName?.trim() ||
       (params.senderIsOfficial ? 'TopicEdge Official' : 'Student'),
-    sender_photo_url: params.sender.photoUrl || null,
+    sender_photo_url: safePublicPhotoUrl(params.sender.photoUrl),
     sender_is_host: Boolean(params.senderIsHost),
     sender_is_official: Boolean(params.senderIsOfficial),
     type: params.type,
@@ -1766,7 +1878,7 @@ export async function supabaseAddGroupMember(params: {
     uid: cleanUid,
     name: cleanName.slice(0, 120),
     email: (params.email || '').trim().toLowerCase().slice(0, 160),
-    photo_url: params.photoUrl || null,
+    photo_url: safePublicPhotoUrl(params.photoUrl),
     role: params.role === 'host' ? 'host' : 'member',
     status: params.status || 'approved',
     joined_at: nowIso,
@@ -1807,7 +1919,7 @@ export async function supabaseAutoJoinOfficialGroups(
     uid: user.uid,
     name: displayName,
     email: (user.email || '').trim().toLowerCase().slice(0, 160),
-    photo_url: user.photoUrl || null,
+    photo_url: safePublicPhotoUrl(user.photoUrl),
     role: isAdmin ? 'host' : 'member',
     status: 'approved',
     joined_at: nowIso,
@@ -2048,7 +2160,7 @@ export async function supabaseFetchAllUsersForAdmin(force = false): Promise<User
     try {
       const { data, error } = await supabase!
         .from('users')
-        .select('id, student_code, full_name, email, whatsapp, photo_url, role, referred_by_code, created_at')
+        .select(ADMIN_USERS_COLUMNS)
         .order('created_at', { ascending: false })
         .limit(1000);
       if (error || !Array.isArray(data)) return [];
@@ -2140,7 +2252,7 @@ interface SupabasePaymentRow {
   sender_account_name: string;
   transaction_ref: string;
   narration: string;
-  proof_url: string | null;
+  proof_url?: string | null;
   proof_file_name: string | null;
   status: PaymentRecord['status'];
   rejection_reason: string | null;
@@ -2294,7 +2406,7 @@ export async function supabaseFetchPayments(
     try {
       let q = supabase!
         .from('payments')
-        .select(PAYMENT_COLUMNS)
+        .select(PAYMENT_LIST_COLUMNS)
         .order('created_at', { ascending: false })
         .limit(studentId || cleanEmail ? 50 : 200);
       if (studentId && cleanEmail) {
@@ -2309,6 +2421,31 @@ export async function supabaseFetchPayments(
       return (data as SupabasePaymentRow[]).map(mapPaymentRow);
     } catch {
       return [];
+    }
+  });
+}
+
+/**
+ * Lazily retrieves a single payment's receipt screenshot (`proof_url`) only when
+ * an admin clicks to view or download that specific receipt.
+ */
+export async function supabaseFetchPaymentProofUrl(paymentId: string): Promise<string | null> {
+  if (!supabase || !paymentId) return null;
+  const cached = paymentProofCache.get(paymentId);
+  if (cached !== undefined) return cached;
+  return dedupeInFlight(`supabase:payment_proof:${paymentId}`, async () => {
+    try {
+      const { data, error } = await supabase!
+        .from('payments')
+        .select('proof_url')
+        .eq('id', paymentId)
+        .maybeSingle();
+      if (error || !data) return null;
+      const url = (data as { proof_url?: string | null }).proof_url || null;
+      paymentProofCache.set(paymentId, url);
+      return url;
+    } catch {
+      return null;
     }
   });
 }
@@ -2714,9 +2851,7 @@ export async function supabaseFetchAllCompetitionScores(
     try {
       const { data, error } = await supabase!
         .from('competition_scores')
-        .select(
-          'round_id, user_id, student_name, student_photo_url, phone_masked, selected_subjects, score_over_400, correct, wrong, unanswered, total, time_used_sec, subject_scores, submitted_at'
-        )
+        .select(ADMIN_COMP_SCORE_COLUMNS)
         .order('submitted_at', { ascending: false })
         .limit(limit);
       if (error || !Array.isArray(data)) return [];
@@ -2997,44 +3132,72 @@ export async function supabaseFetchStudyGroups(params?: {
   });
 }
 
+interface SharedGroupSub {
+  listeners: Set<(groups: StudyGroup[]) => void>;
+  lastValue: StudyGroup[] | null;
+  teardown: () => void;
+}
+const sharedStudyGroupSubs = new Map<string, SharedGroupSub>();
+
 export function subscribeSupabaseStudyGroups(params: {
   uid?: string;
   isAdmin?: boolean;
   onUpdate: (groups: StudyGroup[]) => void;
 }): () => void {
   if (!supabase) return () => {};
-  const client = supabase;
-  let cancelled = false;
-  let isSubscribed = false;
-  const pull = (force = false) => {
-    if (cancelled || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
-    void supabaseFetchStudyGroups({ uid: params.uid, isAdmin: params.isAdmin, force }).then(
-      (rows) => {
-        if (!cancelled) params.onUpdate(rows);
-      }
-    );
-  };
-  const debouncedPull = createDebouncedCallback(() => pull(true), 800);
-  pull(false);
-  const channel = client
-    .channel(`topicedge-study-groups-${params.isAdmin ? 'admin' : params.uid || 'public'}`)
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: 'study_groups' },
-      () => debouncedPull.schedule()
-    )
-    .subscribe((status) => {
-      isSubscribed = status === 'SUBSCRIBED';
-    });
-  // Fallback poll only when Realtime is disconnected
-  const pollId = window.setInterval(() => {
-    if (document.visibilityState === 'visible' && !isSubscribed) pull(true);
-  }, 60_000);
+  const subKey = params.isAdmin ? 'admin' : params.uid || 'public';
+  let entry = sharedStudyGroupSubs.get(subKey);
+  if (!entry) {
+    const client = supabase;
+    const listeners = new Set<(groups: StudyGroup[]) => void>();
+    let isSubscribed = false;
+    const pull = (force = false) => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      void supabaseFetchStudyGroups({ uid: params.uid, isAdmin: params.isAdmin, force }).then(
+        (rows) => {
+          const cur = sharedStudyGroupSubs.get(subKey);
+          if (cur) cur.lastValue = rows;
+          for (const fn of listeners) fn(rows);
+        }
+      );
+    };
+    const debouncedPull = createDebouncedCallback(() => pull(true), 800);
+    pull(false);
+    const channel = client
+      .channel(`topicedge-study-groups-${subKey}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'study_groups' },
+        () => debouncedPull.schedule()
+      )
+      .subscribe((status) => {
+        isSubscribed = status === 'SUBSCRIBED';
+      });
+    const pollId = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && !isSubscribed) pull(true);
+    }, 60_000);
+    entry = {
+      listeners,
+      lastValue: null,
+      teardown: () => {
+        debouncedPull.cancel();
+        window.clearInterval(pollId);
+        void client.removeChannel(channel);
+      },
+    };
+    sharedStudyGroupSubs.set(subKey, entry);
+  }
+  entry.listeners.add(params.onUpdate);
+  if (entry.lastValue) params.onUpdate(entry.lastValue);
+
   return () => {
-    cancelled = true;
-    debouncedPull.cancel();
-    window.clearInterval(pollId);
-    void client.removeChannel(channel);
+    const cur = sharedStudyGroupSubs.get(subKey);
+    if (!cur) return;
+    cur.listeners.delete(params.onUpdate);
+    if (cur.listeners.size === 0) {
+      cur.teardown();
+      sharedStudyGroupSubs.delete(subKey);
+    }
   };
 }
 

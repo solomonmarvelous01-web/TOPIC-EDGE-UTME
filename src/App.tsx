@@ -123,6 +123,7 @@ import {
   supabaseUpsertPayment,
   supabaseUpsertQuestion,
   supabaseUpsertQuestionsBatch,
+  supabaseUploadStorageFile,
 } from './lib/supabase';
 import { isValidPhoneNumber } from './utils/jambReadiness';
 import { Navbar, Footer } from './components/NavbarFooter';
@@ -1034,9 +1035,28 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  // Realtime sync of questions from Supabase so Admin uploads appear instantly on every student device
+  // Defer questions sync until the user enters a learning/practice/exam/admin view
+  // so homepage/auth visitors download 0 bytes from public.questions.
+  const questionsSyncActivatedRef = useRef(false);
+  const needsQuestionsNow =
+    isAdmin ||
+    page === 'dashboard' ||
+    page === 'qa-study' ||
+    page === 'subject-detail' ||
+    page === 'practice' ||
+    page === 'cbt' ||
+    page === 'possible' ||
+    page === 'ai-practice' ||
+    page === 'full-mock' ||
+    page === 'chat' ||
+    page === 'admin';
+  if (needsQuestionsNow) {
+    questionsSyncActivatedRef.current = true;
+  }
+  const questionsSyncActive = questionsSyncActivatedRef.current;
+
   useEffect(() => {
-    if (!isSupabaseConfigured) return;
+    if (!isSupabaseConfigured || !questionsSyncActive) return;
     let cancelled = false;
     const mergeRows = (rows: Question[]) => {
       if (cancelled || rows.length === 0) return;
@@ -1056,7 +1076,7 @@ export default function App() {
       cancelled = true;
       unsub();
     };
-  }, []);
+  }, [questionsSyncActive]);
 
   const effectiveStudentEntitlements = useMemo(() => {
     const now = Date.now();
@@ -2303,11 +2323,30 @@ export default function App() {
             }
             onUpdatePhoto={async (photoUrl) => {
               if (!user) return;
-              setUser((prev) => (prev ? { ...prev, photoUrl } : prev));
-              if (isCloudSignedIn) {
-                await updateCloudUserPhoto(user.uid, photoUrl);
+              let finalUrl = photoUrl;
+              if (isSupabaseConfigured && photoUrl && photoUrl.startsWith('data:image/')) {
+                try {
+                  const res = await fetch(photoUrl);
+                  const blob = await res.blob();
+                  const up = await supabaseUploadStorageFile({
+                    bucket: 'group-media',
+                    file: blob,
+                    fileName: `avatar-${user.uid}.jpg`,
+                    folder: `avatars/${user.uid}`,
+                    contentType: blob.type || 'image/jpeg',
+                  });
+                  if (up.ok && up.url) {
+                    finalUrl = up.url;
+                  }
+                } catch {
+                  // keep compressed data URL fallback if Storage upload fails
+                }
               }
-              showSyncToast(photoUrl ? 'Profile picture updated!' : 'Profile picture removed.');
+              setUser((prev) => (prev ? { ...prev, photoUrl: finalUrl } : prev));
+              if (isCloudSignedIn) {
+                await updateCloudUserPhoto(user.uid, finalUrl);
+              }
+              showSyncToast(finalUrl ? 'Profile picture updated!' : 'Profile picture removed.');
             }}
           />
         )}
