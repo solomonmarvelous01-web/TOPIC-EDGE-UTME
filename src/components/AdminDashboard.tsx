@@ -161,7 +161,9 @@ interface AdminDashboardProps {
     deletedCount: number;
     keptAiCount: number;
   }>;
-  onApproveQuestionsBatch?: (ids: string[]) => void;
+  onApproveQuestionsBatch?: (
+    ids: string[]
+  ) => Promise<{ ok: boolean; count: number; message?: string }> | void;
   onUpdateQuestionsBatch?: (updated: Question[]) => void;
   onBulkImport: (questions: Question[]) => void;
   onSyncAllQuestions?: () => Promise<{ ok: boolean; message: string }>;
@@ -338,6 +340,7 @@ export function AdminDashboard({
   // Question filter & form
   const [qFilterSubj, setQFilterSubj] = useState<SubjectId | 'all'>('all');
   const [qFilterTopic, setQFilterTopic] = useState<string>('all');
+  const [qFilterSource, setQFilterSource] = useState<SourceType | 'all'>('all');
   const [qFilterStatus, setQFilterStatus] = useState<QuestionStatus | 'all'>('all');
   const [qFilterDate, setQFilterDate] = useState<UploadDateBucket | 'all'>('all');
   const [qFilterDiagram, setQFilterDiagram] = useState<'all' | 'missing' | 'added'>('all');
@@ -350,11 +353,14 @@ export function AdminDashboard({
   const [qShowAll, setQShowAll] = useState(false);
   const [confirmDeleteDrafts, setConfirmDeleteDrafts] = useState(false);
   const [confirmApproveDrafts, setConfirmApproveDrafts] = useState(false);
+  const [approvingDraftsBusy, setApprovingDraftsBusy] = useState(false);
   const [confirmClearNonAi, setConfirmClearNonAi] = useState(false);
   const [clearingNonAiBusy, setClearingNonAiBusy] = useState(false);
   const [generatingExpBusy, setGeneratingExpBusy] = useState(false);
   const [generatingExpProgress, setGeneratingExpProgress] = useState('');
   const [singleExpBusyId, setSingleExpBusyId] = useState<string | null>(null);
+  const questionsRef = useRef<Question[]>(questions);
+  questionsRef.current = questions;
   const [qActionMsg, setQActionMsg] = useState('');
   const [qFormOpen, setQFormOpen] = useState(false);
   const [exportPanelOpen, setExportPanelOpen] = useState(false);
@@ -392,6 +398,7 @@ export function AdminDashboard({
   const [bulkInputTab, setBulkInputTab] = useState<'pdf' | 'paste' | 'sheet'>('pdf');
   const [bulkPasteText, setBulkPasteText] = useState('');
   const [bulkPdfBusy, setBulkPdfBusy] = useState(false);
+  const [bulkPdfElapsedSec, setBulkPdfElapsedSec] = useState(0);
   const [selectedPdfFile, setSelectedPdfFile] = useState<File | null>(null);
   const [pdfDragActive, setPdfDragActive] = useState(false);
   const [pdfStorageNotice, setPdfStorageNotice] = useState('');
@@ -527,6 +534,7 @@ export function AdminDashboard({
   const leftToPayCount = Math.max(0, totalRegisteredCount - totalPaidStudents);
   const draftQuestions = questions.filter((q) => q.status === 'draft');
   const verifiedTotal = questions.filter((q) => q.sourceType === 'past_verified' && q.status === 'approved').length;
+  const aiPossibleTotal = questions.filter((q) => q.sourceType === 'ai_possible' && q.status === 'approved').length;
   const demoTotal = questions.filter((q) => q.sourceType === 'demo_sample' && q.status === 'approved').length;
 
   const filteredPayments = useMemo(() => {
@@ -632,6 +640,7 @@ export function AdminDashboard({
   const baseScopedQuestions = questions.filter((q) => {
     if (qFilterSubj !== 'all' && q.subjectId !== qFilterSubj) return false;
     if (qFilterTopic !== 'all' && q.topicId !== qFilterTopic) return false;
+    if (qFilterSource !== 'all' && q.sourceType !== qFilterSource) return false;
     if (qFilterStatus !== 'all' && q.status !== qFilterStatus) return false;
     if (qFilterDate !== 'all') {
       const info = formatUploadDateInfo(q.createdAt, nowForDates);
@@ -832,7 +841,12 @@ export function AdminDashboard({
     }
   };
 
-  const handleGenerateExplanationsForList = async (targets: Question[], singleId?: string) => {
+  const handleGenerateExplanationsForList = async (
+    targets: Question[],
+    singleId?: string,
+    tokenOverride?: string,
+    options?: { background?: boolean; onSingleResult?: (explanation: string) => void }
+  ) => {
     if (targets.length === 0) return;
     if (singleId) {
       setSingleExpBusyId(singleId);
@@ -840,22 +854,20 @@ export function AdminDashboard({
       setGeneratingExpBusy(true);
       setGeneratingExpProgress(`0 / ${targets.length}`);
     }
-    setQActionMsg('');
+    if (!options?.background) {
+      setQActionMsg('');
+    }
 
     try {
-      const token = await getAuthIdToken();
-      const batchSize = 12;
+      const headers = await getAdminAuthHeaders(tokenOverride);
+      const batchSize = 15;
       let totalUpdated = 0;
 
       for (let i = 0; i < targets.length; i += batchSize) {
         const chunk = targets.slice(i, i + batchSize);
         const resp = await fetch('/api/admin/generate-explanations', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-            ...(adminPinToken ? { 'x-admin-pin-token': adminPinToken } : {}),
-          },
+          headers,
           body: JSON.stringify({
             questions: chunk.map((q) => ({
               id: q.id,
@@ -868,9 +880,22 @@ export function AdminDashboard({
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
+          if (resp.status === 401 || resp.status === 403) {
+            if (options?.background) {
+              setQActionMsg(
+                `Questions saved! Click "Add Summary Explanations" to fill ${targets.length - totalUpdated} summary explanation(s).`
+              );
+              return;
+            }
+            promptAdminUnlock(
+              (tok) => handleGenerateExplanationsForList(targets, singleId, tok, options),
+              'Confirm your Admin password once to generate summary explanations.'
+            );
+            return;
+          }
           setQActionMsg(
             data.error ||
-              `Stopped after ${totalUpdated} explanation(s). Please unlock Admin PIN and try again.`
+              `Stopped after ${totalUpdated} summary explanation(s). Please try again.`
           );
           return;
         }
@@ -882,7 +907,12 @@ export function AdminDashboard({
         for (const q of chunk) {
           const exp = expMap.get(q.id);
           if (exp) {
-            updatedChunk.push({ ...q, explanation: exp });
+            // Merge onto the latest state so concurrent Approve/Edit actions are never reverted.
+            const latest = questionsRef.current.find((item) => item.id === q.id) || q;
+            updatedChunk.push({ ...latest, explanation: exp });
+            if (singleId && q.id === singleId) {
+              options?.onSingleResult?.(exp);
+            }
           }
         }
         if (updatedChunk.length > 0) {
@@ -899,10 +929,10 @@ export function AdminDashboard({
       }
 
       setQActionMsg(
-        `Added short explanation${totalUpdated === 1 ? '' : 's'} (with working where needed) to ${totalUpdated} question${totalUpdated === 1 ? '' : 's'}.`
+        `Added summary explanation${totalUpdated === 1 ? '' : 's'} (with working where needed) to ${totalUpdated} question${totalUpdated === 1 ? '' : 's'}.`
       );
     } catch {
-      setQActionMsg('Network error while generating explanations. Please try again.');
+      setQActionMsg('Network error while generating summary explanations. Please try again.');
     } finally {
       if (singleId) {
         setSingleExpBusyId(null);
@@ -1216,11 +1246,14 @@ export function AdminDashboard({
     const isImageFile =
       (file.type || '').toLowerCase().startsWith('image/') ||
       /\.(jpe?g|png|webp|gif|bmp)$/i.test(file.name);
-    const isPdfFile =
-      (file.type || '').toLowerCase() === 'application/pdf' || /\.pdf$/i.test(file.name);
+    const uploadStartedAt = Date.now();
+    setBulkPdfElapsedSec(0);
     setBulkPdfBusy(true);
+    const timerId = window.setInterval(() => {
+      setBulkPdfElapsedSec(Math.floor((Date.now() - uploadStartedAt) / 1000));
+    }, 500);
     try {
-      // Read file as base64 data URL and send straight to server parser (handles PDFs, images & TXT with Gemini AI)
+      // Read file as base64 data URL and send straight to fast server parser
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result || ''));
@@ -1252,8 +1285,8 @@ export function AdminDashboard({
         return { resp, payload };
       };
 
-      // Always send PDFs and images straight to AI reader so multi-column/40+ question PDFs are never half-parsed
-      let { resp, payload: data } = await requestFileParse(isImageFile || isPdfFile);
+      // Fast path: let server parse digital PDFs instantly (<1s) and automatically run minimal-thinking AI only if needed
+      let { resp, payload: data } = await requestFileParse(isImageFile);
       if (!resp.ok) {
         if (resp.status === 401 || resp.status === 403) {
           promptAdminUnlock(
@@ -1448,8 +1481,28 @@ export function AdminDashboard({
       }
 
       let readyQuestions = validationRes.validQuestions;
-      if (bulkMode === 'ai-sort' && bulkSubjectTopics.length > 0) {
-        readyQuestions = await runAiAutoSortTopics(readyQuestions, bulkSubj);
+      // Instant local keyword topic assignment when fast-path parsed without AI (0ms instead of blocking upload!)
+      if (bulkMode === 'ai-sort' && !usedAiExtraction && bulkSubjectTopics.length > 0) {
+        readyQuestions = readyQuestions.map((q) => {
+          const hay = `${q.text} ${q.options.A} ${q.options.B} ${q.options.C} ${q.options.D}`.toLowerCase();
+          let best = bulkSubjectTopics[0];
+          let bestScore = 0;
+          for (const tp of bulkSubjectTopics) {
+            const kws = `${tp.name} ${(tp.subtopics || []).join(' ')}`
+              .toLowerCase()
+              .split(/[^a-z0-9]+/)
+              .filter((w) => w.length >= 4);
+            let score = 0;
+            for (const kw of kws) {
+              if (hay.includes(kw)) score += 1;
+            }
+            if (score > bestScore) {
+              bestScore = score;
+              best = tp;
+            }
+          }
+          return { ...q, topicId: best.id, subtopic: best.name };
+        });
       }
 
       const importTime = Date.now();
@@ -1470,8 +1523,10 @@ export function AdminDashboard({
       const destLabel = bulkImportAsDraft
         ? 'Question Drafts (review & click Approve All to publish live)'
         : 'Approved Questions (live immediately & counted in Verified Past)';
-      const notes: string[] = [];
+      const elapsedSec = ((Date.now() - uploadStartedAt) / 1000).toFixed(1);
+      const notes: string[] = [`${elapsedSec}s`];
       if (usedAiExtraction) notes.push('Read with AI');
+      else notes.push('Fast Parse');
       if (expectedTotal > questionsToSave.length) {
         notes.push(`file appears to have ~${expectedTotal} questions`);
       }
@@ -1481,23 +1536,38 @@ export function AdminDashboard({
       if (skippedCount - validationRes.duplicateCount > 0) {
         notes.push(`${skippedCount - validationRes.duplicateCount} incomplete row(s) skipped`);
       }
-      const noteSuffix = notes.length > 0 ? ` (${notes.join(' · ')})` : '';
+      const noteSuffix = ` (${notes.join(' · ')})`;
       setBulkMsg(
         `Added ${questionsToSave.length} question(s) from "${file.name}" to ${destLabel}.${noteSuffix}`
       );
       setQFilterSubj(bulkSubj);
       setQFilterTopic('all');
+      setQFilterSource(bulkSourceType);
       setQFilterDate('all');
       setQFilterDiagram('all');
       setQFilterStatus(targetStatus);
       setSelectedQIds([]);
       setQShowAll(questionsToSave.length > 40);
+      const missingSummaryTargets = questionsToSave.filter((q) =>
+        isPlaceholderExplanation(q.explanation)
+      );
       setQActionMsg(
         `Added ${questionsToSave.length} question(s) from "${file.name}" to ${
           targetStatus === 'draft' ? 'Question Drafts' : 'Approved (Live)'
-        }.${noteSuffix}`
+        }.${noteSuffix}${
+          missingSummaryTargets.length > 0
+            ? ` Writing summary explanations for ${missingSummaryTargets.length} question(s) in the background…`
+            : ''
+        }`
       );
       setTab('questions');
+
+      // Non-blocking background summary generation keeps file uploads under 10s.
+      if (missingSummaryTargets.length > 0) {
+        void handleGenerateExplanationsForList(missingSummaryTargets, undefined, tokenOverride, {
+          background: true,
+        });
+      }
 
       if (isSupabaseConfigured) {
         void supabaseLogActivity({
@@ -1517,7 +1587,9 @@ export function AdminDashboard({
       );
       setBulkFileName('');
     } finally {
+      window.clearInterval(timerId);
       setBulkPdfBusy(false);
+      setBulkPdfElapsedSec(0);
     }
   };
 
@@ -1672,18 +1744,28 @@ export function AdminDashboard({
       createdAt: importTime + idx,
     }));
     onBulkImport(mapped);
+    const missingSummary = mapped.filter((q) => isPlaceholderExplanation(q.explanation));
     const summary =
       bulkMode === 'topic' && selectedBulkTopics.length === 1
         ? `${getSubjectName(bulkSubj)} → ${selectedBulkTopics[0].name}`
         : `${bulkDestinationBreakdown.length} topic group(s)`;
     setBulkError('');
     setBulkMsg(
-      `Imported ${mapped.length} questions into ${summary} (${bulkImportAsDraft ? 'saved as Draft for your review' : 'keeping row status'}).`
+      `Imported ${mapped.length} questions into ${summary} (${bulkImportAsDraft ? 'saved as Draft for your review' : 'keeping row status'}).${
+        missingSummary.length > 0
+          ? ` Writing summary explanations for ${missingSummary.length} question(s) in the background…`
+          : ''
+      }`
     );
     setBulkResult(null);
     setBulkFileName('');
     setBulkPasteText('');
     setShowBulkValidPreview(false);
+    if (missingSummary.length > 0) {
+      void handleGenerateExplanationsForList(missingSummary, undefined, undefined, {
+        background: true,
+      });
+    }
   };
 
   const handleGenerateAi = async (tokenOverride?: string) => {
@@ -2195,15 +2277,62 @@ export function AdminDashboard({
               </div>
             </button>
 
-            <div className="rounded-xl border border-[#CBD5E1] bg-white p-4">
+            <div className="rounded-xl border border-[#CBD5E1] bg-white p-4 space-y-2">
               <div className="text-[11px] font-bold uppercase text-[#64748B]">
-                Question Bank Loaded
+                Question Bank Loaded (Live)
               </div>
-              <div className="mt-1 font-display text-2xl font-extrabold text-[#0B1F3A] tabular-nums">
-                {verifiedTotal} <span className="text-xs font-semibold text-emerald-700">verified past</span>
+              <div className="font-display text-2xl font-extrabold text-[#0B1F3A] tabular-nums">
+                {verifiedTotal.toLocaleString()}{' '}
+                <span className="text-xs font-semibold text-emerald-700">verified past</span>
               </div>
-              <div className="mt-1 text-xs text-[#475569]">
-                Plus <strong>{demoTotal}</strong> sample demo questions currently live for testing.
+              <div className="flex flex-wrap gap-1.5 text-[11px] font-bold">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQFilterSubj('all');
+                    setQFilterTopic('all');
+                    setQFilterDate('all');
+                    setQFilterDiagram('all');
+                    setQFilterSource('past_verified');
+                    setQFilterStatus('approved');
+                    setTab('questions');
+                  }}
+                  className="rounded-md border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-emerald-900 hover:bg-emerald-100"
+                >
+                  Verified Past: {verifiedTotal.toLocaleString()}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQFilterSubj('all');
+                    setQFilterTopic('all');
+                    setQFilterDate('all');
+                    setQFilterDiagram('all');
+                    setQFilterSource('ai_possible');
+                    setQFilterStatus('all');
+                    setTab('questions');
+                  }}
+                  className="rounded-md border border-indigo-300 bg-indigo-50 px-2 py-0.5 text-indigo-900 hover:bg-indigo-100"
+                >
+                  AI Generated: {aiPossibleTotal.toLocaleString()}
+                </button>
+                {demoTotal > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQFilterSubj('all');
+                      setQFilterTopic('all');
+                      setQFilterDate('all');
+                      setQFilterDiagram('all');
+                      setQFilterSource('demo_sample');
+                      setQFilterStatus('all');
+                      setTab('questions');
+                    }}
+                    className="rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-amber-900 hover:bg-amber-100"
+                  >
+                    Demo: {demoTotal.toLocaleString()}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -2212,6 +2341,7 @@ export function AdminDashboard({
               onClick={() => {
                 setQFilterSubj('all');
                 setQFilterTopic('all');
+                setQFilterSource('all');
                 setQFilterDate('all');
                 setQFilterDiagram('all');
                 setQFilterStatus('draft');
@@ -3126,55 +3256,144 @@ export function AdminDashboard({
       {/* QUESTIONS */}
       {tab === 'questions' && (
         <div className="mt-6 space-y-4">
-          {/* Quick Status Tabs (one click between Drafts, Approved, Rejected & All) */}
+          {/* Separate Source Category Tabs + Status Tabs */}
           {(() => {
             const scopedBySubj = questions.filter(
               (q) => qFilterSubj === 'all' || q.subjectId === qFilterSubj
             );
-            const allCnt = scopedBySubj.length;
-            const draftCnt = scopedBySubj.filter((q) => q.status === 'draft').length;
-            const approvedCnt = scopedBySubj.filter((q) => q.status === 'approved').length;
-            const rejectedCnt = scopedBySubj.filter((q) => q.status === 'rejected').length;
+            const verifiedSrcCnt = scopedBySubj.filter((q) => q.sourceType === 'past_verified').length;
+            const aiSrcCnt = scopedBySubj.filter((q) => q.sourceType === 'ai_possible').length;
+            const demoSrcCnt = scopedBySubj.filter((q) => q.sourceType === 'demo_sample').length;
+
+            const sourceTabsList: Array<{
+              key: SourceType | 'all';
+              label: string;
+              sub: string;
+              count: number;
+              activeCls: string;
+              idleCls: string;
+            }> = [
+              {
+                key: 'all',
+                label: 'All Questions',
+                sub: 'Everything combined',
+                count: scopedBySubj.length,
+                activeCls: 'border-[#0B1F3A] bg-[#0B1F3A] text-[#FDE047] shadow-sm',
+                idleCls: 'border-[#CBD5E1] bg-white text-[#0B1F3A] hover:bg-[#F8FAFC]',
+              },
+              {
+                key: 'past_verified',
+                label: 'Verified Past Questions',
+                sub: 'Your uploaded past exams',
+                count: verifiedSrcCnt,
+                activeCls: 'border-emerald-700 bg-emerald-600 text-white shadow-sm',
+                idleCls: 'border-emerald-300 bg-emerald-50/70 text-emerald-950 hover:bg-emerald-100',
+              },
+              {
+                key: 'ai_possible',
+                label: 'AI Generated',
+                sub: 'AI possible practice set',
+                count: aiSrcCnt,
+                activeCls: 'border-indigo-700 bg-indigo-600 text-white shadow-sm',
+                idleCls: 'border-indigo-300 bg-indigo-50/70 text-indigo-950 hover:bg-indigo-100',
+              },
+              {
+                key: 'demo_sample',
+                label: 'Demo / Sample',
+                sub: 'Sample test items',
+                count: demoSrcCnt,
+                activeCls: 'border-amber-600 bg-amber-500 text-[#0B1F3A] shadow-sm',
+                idleCls: 'border-amber-300 bg-amber-50/70 text-amber-950 hover:bg-amber-100',
+              },
+            ];
+
+            const scopedBySubjAndSource = scopedBySubj.filter(
+              (q) => qFilterSource === 'all' || q.sourceType === qFilterSource
+            );
+            const allCnt = scopedBySubjAndSource.length;
+            const draftCnt = scopedBySubjAndSource.filter((q) => q.status === 'draft').length;
+            const approvedCnt = scopedBySubjAndSource.filter((q) => q.status === 'approved').length;
+            const rejectedCnt = scopedBySubjAndSource.filter((q) => q.status === 'rejected').length;
             const tabsList: Array<{ key: QuestionStatus | 'all'; label: string; count: number; cls: string }> = [
-              { key: 'all', label: 'All Questions', count: allCnt, cls: 'bg-[#0B1F3A] text-[#FDE047]' },
+              { key: 'all', label: 'All Statuses', count: allCnt, cls: 'bg-[#0B1F3A] text-[#FDE047]' },
               { key: 'draft', label: 'Question Drafts', count: draftCnt, cls: 'bg-amber-500 text-[#0B1F3A]' },
               { key: 'approved', label: 'Approved (Live)', count: approvedCnt, cls: 'bg-emerald-600 text-white' },
               { key: 'rejected', label: 'Rejected', count: rejectedCnt, cls: 'bg-red-600 text-white' },
             ];
             return (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#CBD5E1] bg-white p-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {tabsList.map((st) => {
-                    const active = qFilterStatus === st.key;
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                  {sourceTabsList.map((src) => {
+                    const active = qFilterSource === src.key;
                     return (
                       <button
-                        key={st.key}
+                        key={src.key}
                         type="button"
                         onClick={() => {
-                          setQFilterStatus(st.key);
+                          setQFilterSource(src.key);
                           setSelectedQIds([]);
                           setConfirmDeleteBatch(null);
                           setConfirmDeleteDrafts(false);
                           setConfirmApproveDrafts(false);
                         }}
-                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
-                          active
-                            ? st.cls
-                            : 'bg-[#F1F5F9] text-[#334155] hover:bg-[#E2E8F0]'
+                        className={`flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-left transition ${
+                          active ? src.activeCls : src.idleCls
                         }`}
                       >
-                        <span>{st.label}</span>
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-extrabold">{src.label}</div>
+                          <div
+                            className={`truncate text-[10px] font-medium ${
+                              active ? 'opacity-85' : 'text-[#64748B]'
+                            }`}
+                          >
+                            {src.sub}
+                          </div>
+                        </div>
                         <span
-                          className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
-                            active ? 'bg-black/15 text-current' : 'bg-white text-[#0B1F3A]'
+                          className={`shrink-0 rounded-full px-2 py-0.5 font-mono text-xs font-extrabold tabular-nums ${
+                            active ? 'bg-black/15 text-current' : 'bg-white text-[#0B1F3A] border border-black/10'
                           }`}
                         >
-                          {st.count.toLocaleString()}
+                          {src.count.toLocaleString()}
                         </span>
                       </button>
                     );
                   })}
                 </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#CBD5E1] bg-white p-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {tabsList.map((st) => {
+                      const active = qFilterStatus === st.key;
+                      return (
+                        <button
+                          key={st.key}
+                          type="button"
+                          onClick={() => {
+                            setQFilterStatus(st.key);
+                            setSelectedQIds([]);
+                            setConfirmDeleteBatch(null);
+                            setConfirmDeleteDrafts(false);
+                            setConfirmApproveDrafts(false);
+                          }}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                            active
+                              ? st.cls
+                              : 'bg-[#F1F5F9] text-[#334155] hover:bg-[#E2E8F0]'
+                          }`}
+                        >
+                          <span>{st.label}</span>
+                          <span
+                            className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
+                              active ? 'bg-black/15 text-current' : 'bg-white text-[#0B1F3A]'
+                            }`}
+                          >
+                            {st.count.toLocaleString()}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 <button
                   type="button"
                   onClick={() => setExportPanelOpen((v) => !v)}
@@ -3183,6 +3402,7 @@ export function AdminDashboard({
                   <Database className="h-3.5 w-3.5 text-[#D4A017]" />
                   {exportPanelOpen ? 'Hide Export' : 'Export / Back Up'}
                 </button>
+                </div>
               </div>
             );
           })()}
@@ -3524,8 +3744,8 @@ export function AdminDashboard({
                 >
                   <Sparkles className={`h-3.5 w-3.5 ${generatingExpBusy ? 'animate-pulse' : ''}`} />
                   {generatingExpBusy
-                    ? `Writing reasons… ${generatingExpProgress}`
-                    : `Add ${filteredMissingExpQs.length} Short Explanation${filteredMissingExpQs.length === 1 ? '' : 's'}`}
+                    ? `Writing summaries… ${generatingExpProgress}`
+                    : `Add ${filteredMissingExpQs.length} Summary Explanation${filteredMissingExpQs.length === 1 ? '' : 's'}`}
                 </button>
               )}
               {filteredDraftIds.length > 0 && (
@@ -3657,17 +3877,65 @@ export function AdminDashboard({
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {selectedVisibleIds.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfirmDeleteDrafts(false);
-                      setConfirmApproveDrafts(false);
-                      setConfirmDeleteBatch('selected');
-                    }}
-                    className="inline-flex items-center gap-1 rounded-md bg-red-600 px-3 py-1 font-bold text-white hover:bg-red-700"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" /> Delete Selected ({selectedVisibleIds.length})
-                  </button>
+                  <>
+                    {(() => {
+                      const selectedUnapprovedIds = filteredQuestions
+                        .filter((q) => selectedVisibleIds.includes(q.id) && q.status !== 'approved')
+                        .map((q) => q.id);
+                      if (selectedUnapprovedIds.length === 0) return null;
+                      return (
+                        <button
+                          type="button"
+                          disabled={approvingDraftsBusy}
+                          onClick={async () => {
+                            setApprovingDraftsBusy(true);
+                            try {
+                              if (onApproveQuestionsBatch) {
+                                const res = await onApproveQuestionsBatch(selectedUnapprovedIds);
+                                if (res && res.message) {
+                                  setQActionMsg(res.message);
+                                } else {
+                                  setQActionMsg(
+                                    `Approved ${selectedUnapprovedIds.length} question(s) live for students!`
+                                  );
+                                }
+                              } else {
+                                const idSet = new Set(selectedUnapprovedIds);
+                                questions
+                                  .filter((q) => idSet.has(q.id))
+                                  .forEach((q) => onUpsertQuestion({ ...q, status: 'approved' }));
+                                setQActionMsg(
+                                  `Approved ${selectedUnapprovedIds.length} question(s) live for students!`
+                                );
+                              }
+                              setSelectedQIds([]);
+                            } finally {
+                              setApprovingDraftsBusy(false);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-3 py-1 font-bold text-white hover:bg-emerald-700 disabled:opacity-60"
+                        >
+                          {approvingDraftsBusy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                          )}
+                          Approve Selected ({selectedUnapprovedIds.length})
+                        </button>
+                      );
+                    })()}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmDeleteDrafts(false);
+                        setConfirmApproveDrafts(false);
+                        setConfirmDeleteBatch('selected');
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md bg-red-600 px-3 py-1 font-bold text-white hover:bg-red-700"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" /> Delete Selected ({selectedVisibleIds.length})
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"
@@ -3754,26 +4022,38 @@ export function AdminDashboard({
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
+                  disabled={approvingDraftsBusy}
+                  onClick={async () => {
                     const ids = [...filteredDraftIds];
-                    if (onApproveQuestionsBatch) {
-                      onApproveQuestionsBatch(ids);
-                    } else {
-                      const idSet = new Set(ids);
-                      questions
-                        .filter((q) => idSet.has(q.id))
-                        .forEach((q) => onUpsertQuestion({ ...q, status: 'approved' }));
+                    setApprovingDraftsBusy(true);
+                    try {
+                      let msg = `Approved ${ids.length} draft question(s)! Now showing your Approved (Live) questions below.`;
+                      if (onApproveQuestionsBatch) {
+                        const res = await onApproveQuestionsBatch(ids);
+                        if (res && res.message) {
+                          msg = `${res.message} Showing your Approved (Live) questions below.`;
+                        }
+                      } else {
+                        const idSet = new Set(ids);
+                        questions
+                          .filter((q) => idSet.has(q.id))
+                          .forEach((q) => onUpsertQuestion({ ...q, status: 'approved' }));
+                      }
+                      setConfirmApproveDrafts(false);
+                      setSelectedQIds([]);
+                      setQFilterStatus('approved');
+                      setQShowAll(ids.length > 40);
+                      setQActionMsg(msg);
+                    } finally {
+                      setApprovingDraftsBusy(false);
                     }
-                    setConfirmApproveDrafts(false);
-                    setQFilterStatus('approved');
-                    setQShowAll(ids.length > 40);
-                    setQActionMsg(
-                      `Approved ${ids.length} draft question(s)! Now showing your Approved (Live) questions below.`
-                    );
                   }}
-                  className="rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700 disabled:opacity-60"
                 >
-                  Yes, Approve All {filteredDraftIds.length}
+                  {approvingDraftsBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                  {approvingDraftsBusy
+                    ? `Approving ${filteredDraftIds.length}...`
+                    : `Yes, Approve All ${filteredDraftIds.length}`}
                 </button>
               </div>
             </div>
@@ -4044,7 +4324,13 @@ export function AdminDashboard({
               return (
                 <div
                   key={q.id}
-                  className={`flex flex-col sm:flex-row sm:items-start justify-between gap-3 rounded-xl border p-4 transition ${
+                  className={`flex flex-col sm:flex-row sm:items-start justify-between gap-3 rounded-xl border border-l-4 p-4 transition ${
+                    q.sourceType === 'past_verified'
+                      ? 'border-l-emerald-500'
+                      : q.sourceType === 'ai_possible'
+                      ? 'border-l-indigo-500'
+                      : 'border-l-amber-400'
+                  } ${
                     isSelected
                       ? 'border-red-400 bg-red-50/40'
                       : needsDiagram
@@ -4093,7 +4379,21 @@ export function AdminDashboard({
                         <span className="rounded bg-[#F1F5F9] px-2 py-0.5 text-[#334155]">
                           {topicLabel}
                         </span>
-                        <span className="rounded bg-sky-50 px-2 py-0.5 text-sky-800">{q.sourceType}</span>
+                        <span
+                          className={`rounded border px-2 py-0.5 font-extrabold ${
+                            q.sourceType === 'past_verified'
+                              ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                              : q.sourceType === 'ai_possible'
+                              ? 'border-indigo-300 bg-indigo-50 text-indigo-800'
+                              : 'border-amber-300 bg-amber-50 text-amber-800'
+                          }`}
+                        >
+                          {q.sourceType === 'past_verified'
+                            ? 'Verified Past Question'
+                            : q.sourceType === 'ai_possible'
+                            ? 'AI Generated'
+                            : 'Demo / Sample'}
+                        </span>
                         <span
                           className={`rounded px-2 py-0.5 ${
                             q.status === 'approved'
@@ -4253,7 +4553,7 @@ export function AdminDashboard({
                         <span className="font-bold text-[#0B1F3A]">Answer {q.correctAnswer}: </span>
                         {isPlaceholderExplanation(q.explanation) ? (
                           <span className="italic text-amber-700">
-                            No short explanation added yet.
+                            No summary explanation added yet.
                           </span>
                         ) : (
                           <MathText text={q.explanation} />
@@ -4301,7 +4601,7 @@ export function AdminDashboard({
                         className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-[#EEF2F7] px-2.5 py-1.5 text-xs font-bold text-[#0B1F3A] hover:bg-[#E2E8F0] disabled:opacity-60"
                       >
                         <Sparkles className="h-3.5 w-3.5" />
-                        {singleExpBusyId === q.id ? 'Writing…' : 'Add Reason'}
+                        {singleExpBusyId === q.id ? 'Writing…' : 'Add Summary'}
                       </button>
                     )}
                     <button
@@ -4374,6 +4674,7 @@ export function AdminDashboard({
                     onClick={() => {
                       setQFilterSubj('all');
                       setQFilterTopic('all');
+                      setQFilterSource('all');
                       setQFilterDate('all');
                       setQFilterDiagram('all');
                       setQFilterStatus('all');
@@ -4855,7 +5156,9 @@ export function AdminDashboard({
                           ) : (
                             <Upload className="h-3.5 w-3.5" />
                           )}
-                          {bulkPdfBusy ? 'Reading File...' : 'Upload & Read Questions'}
+                          {bulkPdfBusy
+                            ? `Reading File... ${bulkPdfElapsedSec > 0 ? `${bulkPdfElapsedSec}s` : ''}`
+                            : 'Upload & Read Questions'}
                         </button>
                       </div>
                     </div>
@@ -4938,6 +5241,9 @@ export function AdminDashboard({
                     onClick={() => {
                       setQFilterSubj(bulkSubj);
                       setQFilterTopic('all');
+                      setQFilterSource(bulkSourceType);
+                      setQFilterDate('all');
+                      setQFilterDiagram('all');
                       setQFilterStatus(bulkImportAsDraft ? 'draft' : 'all');
                       setTab('questions');
                     }}
@@ -7030,12 +7336,36 @@ export function AdminDashboard({
               </div>
             </div>
             <div>
-              <label className="block text-[11px] font-bold text-[#475569] mb-1">
-                Explanation
-              </label>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label className="block text-[11px] font-bold text-[#475569]">
+                  Summary Explanation
+                </label>
+                <button
+                  type="button"
+                  disabled={singleExpBusyId === editingQ.id || !editingQ.text.trim()}
+                  onClick={() =>
+                    void handleGenerateExplanationsForList(
+                      [editingQ],
+                      editingQ.id,
+                      undefined,
+                      {
+                        onSingleResult: (exp) =>
+                          setEditingQ((prev) =>
+                            prev && prev.id === editingQ.id ? { ...prev, explanation: exp } : prev
+                          ),
+                      }
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-[#EEF2F7] px-2.5 py-1 text-[11px] font-bold text-[#0B1F3A] hover:bg-[#E2E8F0] disabled:opacity-60"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  {singleExpBusyId === editingQ.id ? 'Writing…' : 'Auto-Write Summary'}
+                </button>
+              </div>
               <textarea
-                rows={2}
+                rows={3}
                 value={editingQ.explanation}
+                placeholder="Brief 1–2 sentence summary explaining why the correct answer is right..."
                 onChange={(e) =>
                   setEditingQ((prev) => (prev ? { ...prev, explanation: e.target.value } : prev))
                 }

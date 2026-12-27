@@ -7,6 +7,8 @@ const PLACEHOLDER_PATTERNS: RegExp[] = [
   /write a short,?\s*clear/i,
   /^no explanation/i,
   /^pending\b/i,
+  /^correct (?:answer|option) is [abcd]\b.*(?:review|edit|anytime)/i,
+  /^correct (?:answer|option) is [abcd]\.?$/i,
   /^n\/?a$/i,
   /^none$/i,
   /^tbd$/i,

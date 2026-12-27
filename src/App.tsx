@@ -2767,45 +2767,53 @@ export default function App() {
                 showSyncToast(msg);
                 return { ok: true, message: msg, deletedCount: nonAiIds.length, keptAiCount };
               }}
-              onApproveQuestionsBatch={(ids) => {
+              onApproveQuestionsBatch={async (ids) => {
                 const idSet = new Set(ids);
-                const approvedList: Question[] = [];
+                const approvedList: Question[] = questions
+                  .filter((q) => idSet.has(q.id))
+                  .map((q) => ({ ...q, status: 'approved' as const }));
+                if (approvedList.length === 0) {
+                  return { ok: false, count: 0, message: 'No matching draft questions found to approve.' };
+                }
                 setQuestions((prev) =>
-                  prev.map((q) => {
-                    if (!idSet.has(q.id)) return q;
-                    const updated: Question = { ...q, status: 'approved' };
-                    approvedList.push(updated);
-                    return updated;
-                  })
+                  prev.map((q) => (idSet.has(q.id) ? { ...q, status: 'approved' } : q))
                 );
-                if (isSupabaseConfigured && approvedList.length > 0) {
-                  void supabaseUpsertQuestionsBatch(approvedList).then((res) => {
-                    if (res.ok) {
-                      showSyncToast(
-                        `Approved ${res.count} question${res.count === 1 ? '' : 's'} live for all students!`
-                      );
-                    } else {
-                      showSyncToast(
-                        `Cloud approval error: ${res.error || 'Could not sync approved questions.'}`
-                      );
+                let sbOk = false;
+                let fbOk = false;
+                const errors: string[] = [];
+                if (isSupabaseConfigured) {
+                  const res = await supabaseUpsertQuestionsBatch(approvedList);
+                  if (res.ok) {
+                    sbOk = true;
+                  } else {
+                    errors.push(res.error || 'Could not sync approved questions to Supabase.');
+                  }
+                }
+                if (isCloudSignedIn && isAdmin) {
+                  try {
+                    await batchSaveCloudQuestions(approvedList);
+                    fbOk = true;
+                  } catch {
+                    if (!isSupabaseConfigured) {
+                      errors.push('Could not sync approved questions to Firestore.');
                     }
-                  });
+                  }
                 }
-                if (isCloudSignedIn && isAdmin && approvedList.length > 0) {
-                  batchSaveCloudQuestions(approvedList)
-                    .then(() => {
-                      if (!isSupabaseConfigured) {
-                        showSyncToast(
-                          `Approved ${approvedList.length} question${approvedList.length === 1 ? '' : 's'} online — visible to paid students!`
-                        );
-                      }
-                    })
-                    .catch(() => {
-                      if (!isSupabaseConfigured) {
-                        showSyncToast('Could not sync approved questions online. Please try again.');
-                      }
-                    });
+                if (errors.length > 0 && !sbOk && !fbOk) {
+                  const errMsg = `Approved locally, but cloud sync failed: ${errors.join(' ')}`;
+                  showSyncToast(errMsg);
+                  return { ok: false, count: approvedList.length, message: errMsg };
                 }
+                const msg =
+                  sbOk || fbOk
+                    ? `Approved ${approvedList.length} question${
+                        approvedList.length === 1 ? '' : 's'
+                      } live in the database for all students!`
+                    : `Approved ${approvedList.length} question${
+                        approvedList.length === 1 ? '' : 's'
+                      } in this browser!`;
+                showSyncToast(msg);
+                return { ok: true, count: approvedList.length, message: msg };
               }}
               onUpdateQuestionsBatch={(updatedList) => {
                 if (updatedList.length === 0) return;

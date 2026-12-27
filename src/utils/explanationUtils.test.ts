@@ -10,6 +10,12 @@ test('isPlaceholderExplanation flags empty and default import placeholders', () 
   assert.equal(isPlaceholderExplanation('Review and add explanation before approving.'), true);
   assert.equal(isPlaceholderExplanation('Explanation pending'), true);
   assert.equal(isPlaceholderExplanation('See verified answer key'), true);
+  assert.equal(
+    isPlaceholderExplanation('Correct answer is B. Review or edit this explanation anytime.'),
+    true
+  );
+  assert.equal(isPlaceholderExplanation('Correct answer is C.'), true);
+  assert.equal(isPlaceholderExplanation('Correct option is A.'), true);
 });
 
 test('isPlaceholderExplanation accepts concise real explanations and math workings', () => {
