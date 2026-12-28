@@ -95,7 +95,7 @@ export default defineConfig(({mode}) => {
         },
         workbox: {
           // Ensure the bundled 70 textbook chapters, KaTeX, and assets all precache cleanly for offline use
-          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
+          maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,jpg,jpeg,svg,woff,woff2,ttf}'],
           navigateFallback: '/index.html',
           navigateFallbackDenylist: [/^\/api\//],

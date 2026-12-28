@@ -96,6 +96,38 @@ export interface StudyLesson {
   generatedAt: number;
 }
 
+export type JambNovelStatus = 'draft' | 'published';
+
+export interface JambNovelChapterMeta {
+  id: string;
+  novelId: string;
+  chapterNumber: number;
+  title: string;
+  summary: string;
+  wordCount: number;
+  sourceFileName?: string;
+  status: JambNovelStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface JambNovelChapter extends JambNovelChapterMeta {
+  content: string;
+}
+
+export interface JambNovel {
+  id: string;
+  title: string;
+  author: string;
+  examYear: string;
+  description: string;
+  coverUrl: string;
+  status: JambNovelStatus;
+  chapters: JambNovelChapterMeta[];
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface Passage {
   id: string;
   subjectId: SubjectId;

@@ -109,6 +109,7 @@ import {
 import { compressQuestionImage } from '../utils/imageCompress';
 import { MathText } from './MathText';
 import { QuestionEditModal } from './QuestionEditModal';
+import { AdminNovelsManager } from './AdminNovelsManager';
 
 interface AdminDashboardProps {
   actorEmail: string;
@@ -180,7 +181,7 @@ interface AdminDashboardProps {
   onGrantManualEntitlement: (studentId: string, subjectId: SubjectId, note?: string) => void;
 }
 
-type AdminTab = 'overview' | 'students' | 'payments' | 'referrals' | 'groups' | 'topics' | 'questions' | 'bulk' | 'ai' | 'settings';
+type AdminTab = 'overview' | 'students' | 'payments' | 'referrals' | 'groups' | 'topics' | 'questions' | 'bulk' | 'novels' | 'ai' | 'settings';
 type PaymentFilter = 'all' | 'pending' | 'approved' | 'unpaid' | 'closed';
 
 type UploadedFileRecord = {
@@ -2377,6 +2378,7 @@ export function AdminDashboard({
             { id: 'topics', label: 'Topics' },
             { id: 'questions', label: `Questions (${draftQuestions.length} draft)` },
             { id: 'bulk', label: 'Bulk Upload' },
+            { id: 'novels', label: 'JAMB Novels' },
             { id: 'ai', label: 'AI Generator' },
             { id: 'settings', label: 'Students & Settings' },
           ].map((t) => (
@@ -6237,6 +6239,15 @@ export function AdminDashboard({
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {tab === 'novels' && (
+        <div className="mt-6">
+          <AdminNovelsManager
+            getAdminAuthHeaders={getAdminAuthHeaders}
+            promptAdminUnlock={promptAdminUnlock}
+          />
         </div>
       )}
 

@@ -11,6 +11,7 @@ import {
   Lock,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   Square,
   Volume2,
@@ -22,6 +23,7 @@ import bookEnglish from '../assets/images/book_english_1797858160831.jpg';
 import bookMathematics from '../assets/images/book_mathematics_1797858162026.jpg';
 import {
   Entitlement,
+  JambNovel,
   StudyLesson,
   SubjectId,
   SubjectMeta,
@@ -35,6 +37,8 @@ import { getAuthIdToken } from '../lib/firebase';
 import { useOnlineStatus } from '../hooks/usePWA';
 import { Logo } from './Logo';
 import { MathText } from './MathText';
+import { JambNovelReader } from './JambNovelReader';
+import { AdminNovelsManager } from './AdminNovelsManager';
 
 const BOOK_COVERS: Record<SubjectId, string> = {
   biology: bookBiology,
@@ -126,7 +130,23 @@ export function SubjectLearningView({
     }
   }, [initialSubjectId]);
 
-  // Discover any admin-regenerated chapters cached on the server
+  const [jambNovels, setJambNovels] = useState<JambNovel[]>([]);
+  const [selectedNovel, setSelectedNovel] = useState<JambNovel | null>(null);
+  const [autoPlayNovel, setAutoPlayNovel] = useState(false);
+  const [novelManagerOpen, setNovelManagerOpen] = useState(false);
+
+  const loadJambNovels = useCallback(() => {
+    fetch('/api/novels')
+      .then((res) => (res.ok ? res.json() : { novels: [] }))
+      .then((data) => {
+        if (Array.isArray(data.novels)) {
+          setJambNovels(data.novels as JambNovel[]);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  // Discover any admin-regenerated chapters cached on the server + JAMB Novels shelf
   useEffect(() => {
     fetch('/api/learning/lessons')
       .then((res) => (res.ok ? res.json() : { availableTopicIds: [] }))
@@ -136,7 +156,8 @@ export function SubjectLearningView({
         }
       })
       .catch(() => {});
-  }, []);
+    loadJambNovels();
+  }, [loadJambNovels]);
 
   // Load available browser English voices (prioritising on-device voices so Voice Mode works offline!)
   useEffect(() => {
@@ -539,8 +560,21 @@ export function SubjectLearningView({
     );
   };
 
+  if (selectedNovel) {
+    return (
+      <JambNovelReader
+        novel={selectedNovel}
+        autoPlayFromStart={autoPlayNovel}
+        onBack={() => {
+          setSelectedNovel(null);
+          setAutoPlayNovel(false);
+        }}
+      />
+    );
+  }
+
   // ===========================================================================
-  // LIBRARY VIEW — TopicEdge Dark Navy & Gold Subject Textbooks Shelf
+  // LIBRARY VIEW — TopicEdge Dark Navy & Gold Subject Textbooks + JAMB Novels
   // ===========================================================================
   if (!selectedSubject) {
     return (
@@ -640,6 +674,133 @@ export function SubjectLearningView({
               );
             })}
           </div>
+
+          {/* JAMB Recommended Novels & Story Books Shelf */}
+          <section className="mt-14 border-t border-[#1E3A5F] pt-10">
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+              <div>
+                <div className="text-xs font-semibold tracking-wide text-[#FDE047]">
+                  JAMB Recommended Literature &amp; Story Books
+                </div>
+                <h2 className="mt-1.5 font-display text-2xl sm:text-3xl font-bold tracking-tight text-white">
+                  Read Released JAMB Novels Chapter by Chapter
+                </h2>
+                <p className="mt-2 max-w-2xl text-sm leading-relaxed text-[#CBD5E1]">
+                  Open any officially recommended JAMB novel to read comfortably chapter by chapter, adjust text size, or listen hands-free.
+                </p>
+              </div>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setNovelManagerOpen((v) => !v)}
+                  className="inline-flex shrink-0 items-center gap-2 rounded-lg bg-[#D4A017] px-4 py-2.5 text-sm font-bold text-[#071529] transition hover:bg-[#EAB308] whitespace-nowrap"
+                >
+                  <Plus className="h-4 w-4" />
+                  {novelManagerOpen ? 'Close Novel Manager' : 'Add / Manage Novels'}
+                </button>
+              )}
+            </div>
+
+            {isAdmin && novelManagerOpen && (
+              <div className="mt-6 rounded-2xl bg-[#F8FAFC] p-4 sm:p-6 text-[#0F172A]">
+                <AdminNovelsManager
+                  onNovelsChanged={loadJambNovels}
+                  onOpenNovel={(novel, autoPlay) => {
+                    setAutoPlayNovel(Boolean(autoPlay));
+                    setSelectedNovel(novel);
+                    setNovelManagerOpen(false);
+                  }}
+                  onClose={() => {
+                    setNovelManagerOpen(false);
+                    loadJambNovels();
+                  }}
+                />
+              </div>
+            )}
+
+            {jambNovels.length === 0 ? (
+              <div className="mt-8 rounded-2xl border border-dashed border-[#1E3A5F] bg-[#0B1F3A]/60 p-8 text-center">
+                <BookOpen className="mx-auto h-9 w-9 text-[#FDE047]" />
+                <h3 className="mt-3 font-display text-base font-bold text-white">
+                  JAMB Novels Shelf Ready
+                </h3>
+                <p className="mt-1 text-sm text-[#CBD5E1]">
+                  {isAdmin
+                    ? 'Click "Add / Manage Novels" above to upload the front cover photo and chapters of any released JAMB novel.'
+                    : 'Recommended JAMB novels and chapters will appear here as soon as they are uploaded.'}
+                </p>
+              </div>
+            ) : (
+              <div className="mt-8 grid gap-8 sm:grid-cols-2 lg:grid-cols-3">
+                {jambNovels.map((novel) => (
+                  <div
+                    key={novel.id}
+                    onClick={() => setSelectedNovel(novel)}
+                    className="group flex flex-col cursor-pointer rounded-xl border border-[#1E3A5F] bg-[#0B1F3A] p-4 transition hover:border-[#D4A017]"
+                  >
+                    <div className="relative aspect-[3/4] w-full overflow-hidden rounded-lg bg-[#071529] ring-1 ring-[#1E3A5F] flex flex-col items-center justify-center text-center">
+                      {novel.coverUrl ? (
+                        <img
+                          src={novel.coverUrl}
+                          alt={`${novel.title} front cover`}
+                          loading="lazy"
+                          decoding="async"
+                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                        />
+                      ) : (
+                        <div className="p-6">
+                          <BookOpen className="mx-auto h-10 w-10 text-[#FDE047]" />
+                          <div className="mt-3 font-display text-lg font-bold text-white">
+                            {novel.title}
+                          </div>
+                          {novel.author && (
+                            <div className="mt-1 text-xs text-[#CBD5E1]">{novel.author}</div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="mt-4 flex flex-1 flex-col">
+                      <div className="text-xs text-[#FDE047]/90 tabular-nums">
+                        {novel.chapters.length} chapter{novel.chapters.length === 1 ? '' : 's'}
+                        {novel.examYear ? (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            {novel.examYear}
+                          </>
+                        ) : null}
+                        <span aria-hidden="true"> · </span>
+                        Voice audio
+                      </div>
+                      <h3 className="mt-1.5 font-display text-xl font-bold text-white">
+                        {novel.title}
+                      </h3>
+                      {novel.author && (
+                        <p className="text-xs font-semibold text-[#FDE047]/80">by {novel.author}</p>
+                      )}
+                      {novel.description && (
+                        <p className="mt-1.5 flex-1 text-sm leading-relaxed text-[#CBD5E1] line-clamp-3">
+                          {novel.description}
+                        </p>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedNovel(novel);
+                        }}
+                        className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#D4A017] px-4 py-2.5 text-sm font-bold text-[#071529] transition hover:bg-[#EAB308] whitespace-nowrap"
+                      >
+                        <BookOpen className="h-4 w-4" />
+                        Read Novel
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
         </div>
       </div>
     );

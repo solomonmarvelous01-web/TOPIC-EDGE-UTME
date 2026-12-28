@@ -17,15 +17,26 @@ import {
   parsePlainQuestionsFastDetailed,
   splitTextIntoQuestionChunks,
 } from './src/utils/fastQuestionParser';
+import {
+  ChapterMarker,
+  countWords,
+  sliceTextByExactMarkers,
+  splitNovelIntoChaptersVerbatim,
+} from './src/utils/novelChapterSplitter';
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 const ROOT_DIR = process.cwd();
 const PROOFS_DIR = path.resolve(ROOT_DIR, 'data', 'proofs');
 const VOICE_DIR = path.resolve(ROOT_DIR, 'data', 'voice');
+const NOVEL_COVERS_DIR = path.resolve(ROOT_DIR, 'data', 'novel_covers');
+const NOVEL_CHAPTERS_DIR = path.resolve(ROOT_DIR, 'data', 'novel_chapters');
+const NOVELS_META_FILE = path.resolve(ROOT_DIR, 'data', 'jamb_novels.json');
 
 fs.mkdirSync(PROOFS_DIR, { recursive: true });
 fs.mkdirSync(VOICE_DIR, { recursive: true });
+fs.mkdirSync(NOVEL_COVERS_DIR, { recursive: true });
+fs.mkdirSync(NOVEL_CHAPTERS_DIR, { recursive: true });
 
 const OWNER_ADMIN_EMAIL = 'solomonmarvelous01@gmail.com';
 let firebaseWebApiKey = '';
@@ -3497,6 +3508,1232 @@ async function startServer() {
       console.error('admin scan-missing-diagrams error:', err);
       res.status(500).json({ error: 'Could not scan for missing diagrams right now. Please try again.' });
     }
+  });
+
+  // ---------------------------------------------------------------------------
+  // JAMB RECOMMENDED NOVELS (Chapter-by-chapter library + PDF/photo OCR upload)
+  // ---------------------------------------------------------------------------
+  type ServerNovelChapterMeta = {
+    id: string;
+    novelId: string;
+    chapterNumber: number;
+    title: string;
+    summary: string;
+    wordCount: number;
+    sourceFileName?: string;
+    status: 'draft' | 'published';
+    createdAt: number;
+    updatedAt: number;
+  };
+  type ServerNovel = {
+    id: string;
+    title: string;
+    author: string;
+    examYear: string;
+    description: string;
+    coverUrl: string;
+    status: 'draft' | 'published';
+    chapters: ServerNovelChapterMeta[];
+    createdAt: number;
+    updatedAt: number;
+  };
+
+  const sanitizeNovelId = (raw: unknown): string =>
+    String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 80);
+
+  const readNovelsStore = (): ServerNovel[] => {
+    try {
+      if (!fs.existsSync(NOVELS_META_FILE)) return [];
+      const parsed = JSON.parse(fs.readFileSync(NOVELS_META_FILE, 'utf8'));
+      return Array.isArray(parsed) ? (parsed as ServerNovel[]) : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const writeNovelsStore = (novels: ServerNovel[]) => {
+    fs.mkdirSync(path.dirname(NOVELS_META_FILE), { recursive: true });
+    fs.writeFileSync(NOVELS_META_FILE, JSON.stringify(novels, null, 2), { mode: 0o600 });
+  };
+
+  const chapterFilePath = (novelId: string, chapterId: string) =>
+    path.resolve(NOVEL_CHAPTERS_DIR, `${novelId}__${chapterId}.json`);
+
+  const saveNovelCoverDataUrl = (novelId: string, dataUrl: string): string | null => {
+    if (!dataUrl || !dataUrl.includes('base64,')) return null;
+    const base64Part = (dataUrl.split('base64,')[1] || '').replace(/\s+/g, '');
+    const buffer = Buffer.from(base64Part, 'base64');
+    if (buffer.length === 0 || buffer.length > 5 * 1024 * 1024) return null;
+
+    const isJpeg = buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+    const isPng =
+      buffer.length >= 8 &&
+      buffer[0] === 0x89 &&
+      buffer[1] === 0x50 &&
+      buffer[2] === 0x4e &&
+      buffer[3] === 0x47;
+    const isWebp =
+      buffer.length >= 12 &&
+      buffer.slice(0, 4).toString('latin1') === 'RIFF' &&
+      buffer.slice(8, 12).toString('latin1') === 'WEBP';
+    const isGif =
+      buffer.length >= 6 &&
+      (buffer.slice(0, 6).toString('latin1') === 'GIF87a' ||
+        buffer.slice(0, 6).toString('latin1') === 'GIF89a');
+
+    const ext = isJpeg ? 'jpg' : isPng ? 'png' : isWebp ? 'webp' : isGif ? 'gif' : '';
+    if (!ext) return null;
+
+    // Remove previous cover files for this novel so stale images don't accumulate
+    try {
+      for (const f of fs.readdirSync(NOVEL_COVERS_DIR)) {
+        if (f.startsWith(`${novelId}-`)) {
+          fs.unlinkSync(path.resolve(NOVEL_COVERS_DIR, f));
+        }
+      }
+    } catch {
+      // ignore cleanup issues
+    }
+
+    const fileName = `${novelId}-${Date.now().toString(36)}.${ext}`;
+    fs.writeFileSync(path.resolve(NOVEL_COVERS_DIR, fileName), buffer);
+    return `/api/novels/cover/${fileName}`;
+  };
+
+  app.get('/api/novels/cover/:filename', (req: Request, res: Response) => {
+    const safeName = path.basename(String(req.params.filename || ''));
+    if (!/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|gif)$/i.test(safeName)) {
+      res.status(400).end();
+      return;
+    }
+    const target = path.resolve(NOVEL_COVERS_DIR, safeName);
+    if (!target.startsWith(NOVEL_COVERS_DIR) || !fs.existsSync(target)) {
+      res.status(404).end();
+      return;
+    }
+    const ext = path.extname(safeName).toLowerCase();
+    const mime =
+      ext === '.png'
+        ? 'image/png'
+        : ext === '.webp'
+        ? 'image/webp'
+        : ext === '.gif'
+        ? 'image/gif'
+        : 'image/jpeg';
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    fs.createReadStream(target).pipe(res);
+  });
+
+  app.get('/api/novels', async (req: Request, res: Response) => {
+    const includeDraftsRequested = req.query.includeDrafts === '1';
+    const isOwner = includeDraftsRequested ? Boolean(await verifyOwnerAdminRequest(req)) : false;
+    const all = readNovelsStore();
+    const novels = (isOwner ? all : all.filter((n) => n.status === 'published'))
+      .map((n) => ({
+        ...n,
+        chapters: (isOwner ? n.chapters : n.chapters.filter((c) => c.status === 'published')).sort(
+          (a, b) => a.chapterNumber - b.chapterNumber
+        ),
+      }))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    res.json({ novels });
+  });
+
+  app.get('/api/novels/:novelId/chapters/:chapterId', async (req: Request, res: Response) => {
+    const novelId = sanitizeNovelId(req.params.novelId);
+    const chapterId = sanitizeNovelId(req.params.chapterId);
+    if (!novelId || !chapterId) {
+      res.status(400).json({ error: 'Invalid novel or chapter ID.' });
+      return;
+    }
+    const novel = readNovelsStore().find((n) => n.id === novelId);
+    const meta = novel?.chapters.find((c) => c.id === chapterId);
+    if (!novel || !meta) {
+      res.status(404).json({ error: 'Chapter not found.' });
+      return;
+    }
+    if (novel.status !== 'published' || meta.status !== 'published') {
+      const owner = await verifyOwnerAdminRequest(req);
+      if (!owner) {
+        res.status(403).json({ error: 'This chapter is not published yet.' });
+        return;
+      }
+    }
+    const file = chapterFilePath(novelId, chapterId);
+    if (!file.startsWith(NOVEL_CHAPTERS_DIR) || !fs.existsSync(file)) {
+      res.status(404).json({ error: 'Chapter content file not found.' });
+      return;
+    }
+    try {
+      const stored = JSON.parse(fs.readFileSync(file, 'utf8')) as { content?: string };
+      res.json({
+        chapter: {
+          ...meta,
+          content: String(stored.content || ''),
+        },
+      });
+    } catch {
+      res.status(500).json({ error: 'Could not read chapter content.' });
+    }
+  });
+
+  app.post('/api/admin/novels', async (req: Request, res: Response) => {
+    const owner = await verifyOwnerAdminRequest(req);
+    if (!owner) {
+      res.status(403).json({ error: 'Access denied. Only the Admin can manage JAMB Novels.' });
+      return;
+    }
+    const { id, title, author, examYear, description, status, coverDataUrl, clearCover } =
+      req.body ?? {};
+    const safeTitle = String(title || '').trim().slice(0, 140);
+    if (safeTitle.length < 2) {
+      res.status(400).json({ error: 'Please enter a novel title.' });
+      return;
+    }
+    const safeAuthor = String(author || '').trim().slice(0, 100);
+    const safeYear = String(examYear || '').trim().slice(0, 32);
+    const safeDesc = String(description || '').trim().slice(0, 1200);
+    const safeStatus: 'draft' | 'published' = status === 'draft' ? 'draft' : 'published';
+
+    const novels = readNovelsStore();
+    const requestedId = sanitizeNovelId(id);
+    const existingIdx = requestedId ? novels.findIndex((n) => n.id === requestedId) : -1;
+    const now = Date.now();
+    const novelId =
+      existingIdx >= 0
+        ? novels[existingIdx].id
+        : requestedId ||
+          `${safeTitle
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-|-$/g, '')
+            .slice(0, 40) || 'novel'}-${now.toString(36).slice(-4)}`;
+
+    let coverUrl = existingIdx >= 0 ? novels[existingIdx].coverUrl : '';
+    if (clearCover === true) {
+      try {
+        for (const f of fs.readdirSync(NOVEL_COVERS_DIR)) {
+          if (f.startsWith(`${novelId}-`)) fs.unlinkSync(path.resolve(NOVEL_COVERS_DIR, f));
+        }
+      } catch {
+        // ignore
+      }
+      coverUrl = '';
+    }
+    if (typeof coverDataUrl === 'string' && coverDataUrl.includes('base64,')) {
+      const savedUrl = saveNovelCoverDataUrl(novelId, coverDataUrl);
+      if (!savedUrl) {
+        res.status(400).json({ error: 'Front cover must be a valid JPG, PNG, WebP, or GIF image (5 MB or smaller).' });
+        return;
+      }
+      coverUrl = savedUrl;
+    }
+
+    const record: ServerNovel =
+      existingIdx >= 0
+        ? {
+            ...novels[existingIdx],
+            title: safeTitle,
+            author: safeAuthor,
+            examYear: safeYear,
+            description: safeDesc,
+            coverUrl,
+            status: safeStatus,
+            updatedAt: now,
+          }
+        : {
+            id: novelId,
+            title: safeTitle,
+            author: safeAuthor,
+            examYear: safeYear,
+            description: safeDesc,
+            coverUrl,
+            status: safeStatus,
+            chapters: [],
+            createdAt: now,
+            updatedAt: now,
+          };
+
+    if (existingIdx >= 0) novels[existingIdx] = record;
+    else novels.unshift(record);
+    writeNovelsStore(novels);
+    res.json({ novel: record });
+  });
+
+  app.delete('/api/admin/novels/:novelId', async (req: Request, res: Response) => {
+    const owner = await verifyOwnerAdminRequest(req);
+    if (!owner) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    const novelId = sanitizeNovelId(req.params.novelId);
+    const novels = readNovelsStore();
+    const target = novels.find((n) => n.id === novelId);
+    if (!target) {
+      res.status(404).json({ error: 'Novel not found.' });
+      return;
+    }
+    for (const ch of target.chapters) {
+      try {
+        const f = chapterFilePath(novelId, ch.id);
+        if (fs.existsSync(f)) fs.unlinkSync(f);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      for (const f of fs.readdirSync(NOVEL_COVERS_DIR)) {
+        if (f.startsWith(`${novelId}-`)) fs.unlinkSync(path.resolve(NOVEL_COVERS_DIR, f));
+      }
+    } catch {
+      // ignore
+    }
+    writeNovelsStore(novels.filter((n) => n.id !== novelId));
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/novels/:novelId/chapters', async (req: Request, res: Response) => {
+    const owner = await verifyOwnerAdminRequest(req);
+    if (!owner) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    const novelId = sanitizeNovelId(req.params.novelId);
+    const novels = readNovelsStore();
+    const novelIdx = novels.findIndex((n) => n.id === novelId);
+    if (novelIdx < 0) {
+      res.status(404).json({ error: 'Novel not found.' });
+      return;
+    }
+    const { id, chapterNumber, title, content, summary, sourceFileName, status } = req.body ?? {};
+    const safeContent = String(content || '').trim();
+    if (safeContent.length < 10) {
+      res.status(400).json({ error: 'Please upload a PDF/photo or paste chapter text before saving.' });
+      return;
+    }
+    if (safeContent.length > 600_000) {
+      res.status(413).json({ error: 'Chapter text is too long. Please split it into smaller chapters.' });
+      return;
+    }
+    const safeNum = Math.max(1, Math.min(500, Math.round(Number(chapterNumber) || 1)));
+    const safeTitle = String(title || `Chapter ${safeNum}`).trim().slice(0, 140);
+    const safeSummary = String(summary || '').trim().slice(0, 800);
+    const safeFileName = String(sourceFileName || '').trim().slice(0, 160);
+    const safeStatus: 'draft' | 'published' = status === 'draft' ? 'draft' : 'published';
+    const wordCount = safeContent.split(/\s+/).filter(Boolean).length;
+    const now = Date.now();
+
+    const novel = novels[novelIdx];
+    const requestedChId = sanitizeNovelId(id);
+    const chIdx = requestedChId ? novel.chapters.findIndex((c) => c.id === requestedChId) : -1;
+    const chId =
+      chIdx >= 0
+        ? novel.chapters[chIdx].id
+        : requestedChId || `ch-${safeNum}-${now.toString(36).slice(-4)}`;
+
+    const meta: ServerNovelChapterMeta = {
+      id: chId,
+      novelId,
+      chapterNumber: safeNum,
+      title: safeTitle,
+      summary: safeSummary,
+      wordCount,
+      sourceFileName: safeFileName || undefined,
+      status: safeStatus,
+      createdAt: chIdx >= 0 ? novel.chapters[chIdx].createdAt : now,
+      updatedAt: now,
+    };
+
+    fs.mkdirSync(NOVEL_CHAPTERS_DIR, { recursive: true });
+    fs.writeFileSync(
+      chapterFilePath(novelId, chId),
+      JSON.stringify({ id: chId, novelId, content: safeContent }),
+      { mode: 0o600 }
+    );
+
+    if (chIdx >= 0) novel.chapters[chIdx] = meta;
+    else novel.chapters.push(meta);
+    novel.chapters.sort((a, b) => a.chapterNumber - b.chapterNumber);
+    novel.updatedAt = now;
+    novels[novelIdx] = novel;
+    writeNovelsStore(novels);
+
+    res.json({ chapter: meta, novel });
+  });
+
+  app.delete('/api/admin/novels/:novelId/chapters/:chapterId', async (req: Request, res: Response) => {
+    const owner = await verifyOwnerAdminRequest(req);
+    if (!owner) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    const novelId = sanitizeNovelId(req.params.novelId);
+    const chapterId = sanitizeNovelId(req.params.chapterId);
+    const novels = readNovelsStore();
+    const novelIdx = novels.findIndex((n) => n.id === novelId);
+    if (novelIdx < 0) {
+      res.status(404).json({ error: 'Novel not found.' });
+      return;
+    }
+    const f = chapterFilePath(novelId, chapterId);
+    try {
+      if (fs.existsSync(f)) fs.unlinkSync(f);
+    } catch {
+      // ignore
+    }
+    novels[novelIdx].chapters = novels[novelIdx].chapters.filter((c) => c.id !== chapterId);
+    novels[novelIdx].updatedAt = Date.now();
+    writeNovelsStore(novels);
+    res.json({ ok: true, novel: novels[novelIdx] });
+  });
+
+  // Extracts clean readable story/chapter text from typed PDF, scanned PDF, snapped photo, or TXT
+  app.post('/api/admin/parse-chapter', async (req: Request, res: Response) => {
+    const owner = await verifyOwnerAdminRequest(req);
+    if (!owner) {
+      res.status(403).json({ error: 'Access denied. Please sign in as Admin first.' });
+      return;
+    }
+    const { dataUrl, fileName, mimeType: reqMimeType } = req.body ?? {};
+    if (typeof dataUrl !== 'string' || !dataUrl.includes('base64,')) {
+      res.status(400).json({ error: 'Please upload a valid PDF, image, or TXT file.' });
+      return;
+    }
+    const startedAt = Date.now();
+    const base64Part = (dataUrl.split('base64,')[1] || '').replace(/\s+/g, '');
+    const buffer = Buffer.from(base64Part, 'base64');
+    if (buffer.length === 0 || buffer.length > 10 * 1024 * 1024) {
+      res.status(413).json({ error: 'Uploaded file must be 10 MB or smaller.' });
+      return;
+    }
+
+    const rawMime = String(reqMimeType || '').trim().toLowerCase();
+    const lowerName = String(fileName || '').trim().toLowerCase();
+    const headerAscii = buffer.slice(0, 1024).toString('latin1');
+    const isPdf = headerAscii.includes('%PDF-');
+    const isJpeg = buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+    const isPng =
+      buffer.length >= 8 &&
+      buffer[0] === 0x89 &&
+      buffer[1] === 0x50 &&
+      buffer[2] === 0x4e &&
+      buffer[3] === 0x47;
+    const isWebp =
+      buffer.length >= 12 &&
+      buffer.slice(0, 4).toString('latin1') === 'RIFF' &&
+      buffer.slice(8, 12).toString('latin1') === 'WEBP';
+    const isGif = headerAscii.startsWith('GIF87a') || headerAscii.startsWith('GIF89a');
+    const detectedImageMime = isJpeg
+      ? 'image/jpeg'
+      : isPng
+      ? 'image/png'
+      : isWebp
+      ? 'image/webp'
+      : isGif
+      ? 'image/gif'
+      : rawMime.startsWith('image/')
+      ? rawMime
+      : '';
+    const isImage = Boolean(detectedImageMime) && !isPdf;
+    const isTextFile =
+      !isPdf &&
+      !isImage &&
+      (rawMime.startsWith('text/') || lowerName.endsWith('.txt') || lowerName.endsWith('.md'));
+
+    if (!isPdf && !isImage && !isTextFile) {
+      res.status(400).json({ error: 'Unsupported file. Please upload a PDF, photo (JPG/PNG/WebP/GIF), or TXT file.' });
+      return;
+    }
+
+    if (isTextFile) {
+      const text = buffer.toString('utf8').replace(/\r\n/g, '\n').trim();
+      res.json({
+        text,
+        usedAi: false,
+        pageCount: 1,
+        wordCount: text.split(/\s+/).filter(Boolean).length,
+        elapsedMs: Date.now() - startedAt,
+      });
+      return;
+    }
+
+    let extractedPdfText = '';
+    let pageCount = 1;
+    if (isPdf) {
+      try {
+        const result = await extractText(new Uint8Array(buffer), { mergePages: false });
+        const pages = Array.isArray(result.text)
+          ? result.text.map((p) => String(p || '').trim()).filter(Boolean)
+          : [String(result.text || '').trim()].filter(Boolean);
+        extractedPdfText = pages.join('\n\n').trim();
+        pageCount = Number(result.totalPages) || Math.max(1, pages.length);
+      } catch (err) {
+        console.warn('unpdf chapter extract failed, using AI OCR:', err);
+      }
+      if (extractedPdfText.length >= 80) {
+        res.json({
+          text: extractedPdfText,
+          usedAi: false,
+          pageCount,
+          wordCount: extractedPdfText.split(/\s+/).filter(Boolean).length,
+          elapsedMs: Date.now() - startedAt,
+        });
+        return;
+      }
+    }
+
+    if (!aiClient) {
+      res.status(503).json({
+        error: 'Reading a photo or scanned PDF requires GEMINI_API_KEY on the server.',
+      });
+      return;
+    }
+
+    try {
+      const mediaPart = isImage
+        ? { type: 'image' as const, mime_type: detectedImageMime || 'image/jpeg', data: base64Part }
+        : { type: 'document' as const, mime_type: 'application/pdf' as const, data: base64Part };
+      const interaction = await aiClient.interactions.create({
+        model: 'gemini-3.5-flash-lite',
+        store: false,
+        system_instruction:
+          'Accurate book page OCR transcriber. Output ONLY the clean readable prose text from the page/document, preserving paragraph breaks, chapter heading, and dialogue quotation marks. Omit page numbers, watermarks, headers, or commentary.',
+        generation_config: { thinking_level: 'minimal' },
+        input: [
+          mediaPart,
+          {
+            type: 'text' as const,
+            text: 'Transcribe EVERY word on this novel chapter/page accurately with clean paragraphs. Do not summarize or skip lines.',
+          },
+        ],
+      });
+      const text = String(interaction.output_text || '').trim();
+      if (!text) {
+        res.status(422).json({
+          error: 'Could not read clear text from this file. Please try a sharper photo or a typed PDF.',
+        });
+        return;
+      }
+      res.json({
+        text,
+        usedAi: true,
+        pageCount,
+        wordCount: text.split(/\s+/).filter(Boolean).length,
+        elapsedMs: Date.now() - startedAt,
+      });
+    } catch (err) {
+      console.error('Chapter OCR error:', err);
+      res.status(502).json({ error: 'Could not read this page right now. Please try again.' });
+    }
+  });
+
+  // AI Detect Latest Official JAMB UTME Recommended Novel(s) in <12s.
+  // Uses live Nigerian news RSS + safe article snippet extraction (fast, zero google_search 429 quota)
+  // combined with gemini-3.5-flash-lite structured extraction for complete, verified details.
+  const decodeXmlEntities = (raw: string): string =>
+    String(raw || '')
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+      .replace(/&#([0-9]+);/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)));
+
+  const unwrapBingNewsUrl = (rawUrl: string): string => {
+    const clean = decodeXmlEntities(rawUrl).trim();
+    try {
+      const parsed = new URL(clean);
+      const target = parsed.searchParams.get('url');
+      if (target && /^https?:\/\//i.test(target)) return target;
+      return clean;
+    } catch {
+      return clean;
+    }
+  };
+
+  const isPublicHttpsUrl = (rawUrl: string): boolean => {
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+      const host = u.hostname.toLowerCase();
+      if (
+        !host ||
+        host === 'localhost' ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal') ||
+        /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ||
+        host.includes(':')
+      ) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const fetchBingNewsRss = async (
+    query: string,
+    maxItems = 6
+  ): Promise<Array<{ title: string; url: string; description: string; pubDate: string }>> => {
+    try {
+      const rssUrl = `https://www.bing.com/news/search?format=rss&setlang=en&cc=NG&mkt=en-NG&q=${encodeURIComponent(query)}`;
+      const resp = await fetch(rssUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          'Accept-Language': 'en-NG,en;q=0.9',
+        },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!resp.ok) return [];
+      const xml = await resp.text();
+      const matches = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)].slice(0, maxItems);
+      return matches
+        .map((m) => {
+          const block = m[1];
+          const t = block.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || '';
+          const l = block.match(/<link>([\s\S]*?)<\/link>/i)?.[1] || '';
+          const d = block.match(/<description>([\s\S]*?)<\/description>/i)?.[1] || '';
+          const p = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i)?.[1] || '';
+          return {
+            title: decodeXmlEntities(t).replace(/<[^>]+>/g, '').trim(),
+            url: unwrapBingNewsUrl(l),
+            description: decodeXmlEntities(d).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(),
+            pubDate: decodeXmlEntities(p).trim(),
+          };
+        })
+        .filter((item) => item.title && item.url && isPublicHttpsUrl(item.url));
+    } catch {
+      return [];
+    }
+  };
+
+  const fetchArticleSnippet = async (rawUrl: string): Promise<string> => {
+    if (!isPublicHttpsUrl(rawUrl)) return '';
+    try {
+      const resp = await fetch(rawUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          'Accept-Language': 'en-NG,en;q=0.9',
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(3200),
+      });
+      if (!resp.ok) return '';
+      const ct = (resp.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('text/html')) return '';
+      const html = (await resp.text()).slice(0, 180_000);
+      const stripped = html
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<nav[\s\S]*?<\/nav>/gi, ' ')
+        .replace(/<footer[\s\S]*?<\/footer>/gi, ' ')
+        .replace(/<header[\s\S]*?<\/header>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ');
+      return decodeXmlEntities(stripped).replace(/\s+/g, ' ').trim().slice(0, 2400);
+    } catch {
+      return '';
+    }
+  };
+
+  app.post('/api/admin/novels/detect-latest', async (req: Request, res: Response) => {
+    const owner = await verifyOwnerAdminRequest(req);
+    if (!owner) {
+      res.status(403).json({ error: 'Access denied. Only the Admin can detect JAMB novels.' });
+      return;
+    }
+    if (!aiClient) {
+      res.status(503).json({ error: 'AI service is not configured on the server.' });
+      return;
+    }
+    const startedAt = Date.now();
+    const currentYear = new Date().getFullYear();
+    const nextYear = currentYear + 1;
+    const requestedYear = String(req.body?.year || '').trim().replace(/[^0-9/\- ]/g, '').slice(0, 20);
+    const yearLabel = requestedYear || `${currentYear}/${nextYear}`;
+
+    try {
+      // Stage 1: Fast parallel live Nigerian news discovery (~0.3–1s total)
+      const [rssRecommended, rssNextYear, rssLekki, rssRecent] = await Promise.all([
+        fetchBingNewsRss('JAMB UTME recommended novel Use of English', 6),
+        fetchBingNewsRss(`JAMB ${nextYear} UTME novel reading text`, 6),
+        fetchBingNewsRss('The Lekki Headmaster JAMB novel', 3),
+        fetchBingNewsRss(`JAMB ${currentYear} approved novel book`, 4),
+      ]);
+
+      const seenUrls = new Set<string>();
+      const allItems = [...rssRecommended, ...rssNextYear, ...rssRecent, ...rssLekki].filter(
+        (it) => {
+          const key = it.url.toLowerCase();
+          if (seenUrls.has(key)) return false;
+          seenUrls.add(key);
+          return true;
+        }
+      );
+
+      // Prefer articles that specifically mention novel / reading text / book
+      const novelRelevant = allItems.filter((it) =>
+        /\b(novel|reading text|approved book|recommended text|headmaster|wings|life changer|authored|written by)\b/i.test(
+          `${it.title} ${it.description}`
+        )
+      );
+      const rankedItems = (novelRelevant.length > 0 ? novelRelevant : allItems).slice(0, 8);
+
+      // Stage 1b: Automatically extract quoted/discovered novel titles (e.g. 'Wounds to Wings')
+      // and run a fast 300ms follow-up RSS query to capture author, publisher, and chapter details.
+      const detectedTitleCandidates = new Set<string>();
+      for (const it of rankedItems) {
+        const text = `${it.title} ${it.description}`;
+        for (const m of text.matchAll(/['‘“"]([^'’”"]{4,48})['’”"]/g)) {
+          const phrase = m[1].trim();
+          if (phrase.split(/\s+/).length >= 2 && phrase.split(/\s+/).length <= 6) {
+            detectedTitleCandidates.add(phrase);
+          }
+        }
+      }
+      if (detectedTitleCandidates.size > 0) {
+        const topPhrase = Array.from(detectedTitleCandidates)[0];
+        const followUp = await fetchBingNewsRss(`"${topPhrase}" JAMB`, 6);
+        for (const it of followUp) {
+          const key = it.url.toLowerCase();
+          if (!seenUrls.has(key)) {
+            seenUrls.add(key);
+            rankedItems.unshift(it);
+          }
+        }
+      }
+      const finalItems = rankedItems.slice(0, 8);
+
+      // Stage 2: Extract full snippets from top 4 reputable articles in parallel (~1–3s cap)
+      const topToRead = finalItems.slice(0, 4);
+      const articleTexts = await Promise.all(topToRead.map((it) => fetchArticleSnippet(it.url)));
+
+      // Extract distinct hostname sources for clean clickable citations
+      const sources = finalItems.slice(0, 6).map((it) => {
+        let host = it.url;
+        try {
+          host = new URL(it.url).hostname.replace(/^www\./i, '');
+        } catch {
+          // ignore
+        }
+        return { url: it.url, title: `${host} — ${it.title}`.slice(0, 110) };
+      });
+
+      const evidenceText = finalItems
+        .map((it, idx) => {
+          const body = idx < articleTexts.length && articleTexts[idx] ? `\nArticle excerpt: ${articleTexts[idx]}` : '';
+          return `[Source ${idx + 1}] ${it.title} (${it.pubDate || 'recent'})\nURL: ${it.url}\nSnippet: ${it.description}${body}`;
+        })
+        .join('\n\n---\n\n')
+        .slice(0, 14_000);
+
+      // Helper: fast deterministic extraction from live verified articles when AI is slow (>11s) or rate-limited
+      const buildLiveNewsFallback = () => {
+        const combined = finalItems
+          .map((it, i) => `${it.title}. ${it.description}. ${articleTexts[i] || ''}`)
+          .join(' ');
+        const pickedTitle =
+          Array.from(detectedTitleCandidates)[0] ||
+          (combined.match(/\b(Wounds to Wings|The Lekki Headmaster|The Life Changer)\b/i)?.[1] ?? '');
+        const authorMatch =
+          combined.match(
+            /(?:written by|authored by|book by|author(?:\s+is)?)\s+(?:(?:\d+-year-old\s+)?(?:nurse|teacher|journalist|writer|lecturer|author)\s+)?([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})/
+          );
+        const yearMatch =
+          combined.match(/\b(202[5-9])\s+(?:UTME|Unified Tertiary|JAMB)/i) ||
+          combined.match(/\bJAMB\s+(?:defends\s+)?(202[5-9])\b/i);
+        const publisherMatch = combined.match(/published by\s+([A-Z][A-Za-z0-9 &'-]{2,45})/);
+        const results: Array<{
+          title: string;
+          author: string;
+          examYear: string;
+          publisher: string;
+          isCurrent: boolean;
+          estimatedChapters: number;
+          description: string;
+          themes: string[];
+          characters: string[];
+          chapterTitles: string[];
+          statusNote: string;
+        }> = [];
+        if (pickedTitle) {
+          const matchingSnippets = finalItems
+            .filter((it) => `${it.title} ${it.description}`.toLowerCase().includes(pickedTitle.toLowerCase()))
+            .map((it) => it.description)
+            .filter(Boolean)
+            .slice(0, 3);
+          results.push({
+            title: pickedTitle,
+            author: authorMatch?.[1]?.trim() || '',
+            examYear: yearMatch ? `${yearMatch[1]} UTME` : `${nextYear} UTME`,
+            publisher: publisherMatch?.[1]?.trim() || '',
+            isCurrent: true,
+            estimatedChapters: 0,
+            description:
+              matchingSnippets.join(' ').slice(0, 900) ||
+              finalItems[0]?.description ||
+              `Recommended JAMB UTME reading text reported in Nigerian news for ${nextYear}.`,
+            themes: [],
+            characters: [],
+            chapterTitles: [],
+            statusNote: `Confirmed live across ${finalItems.length} Nigerian news report(s). Check the verified source links below for full details.`,
+          });
+        }
+        // Also include The Lekki Headmaster if mentioned in live results as the recent prior edition
+        if (
+          pickedTitle.toLowerCase() !== 'the lekki headmaster' &&
+          /lekki headmaster/i.test(combined)
+        ) {
+          results.push({
+            title: 'The Lekki Headmaster',
+            author: 'Kabir Alabi Garba',
+            examYear: '2025 / 2026 UTME',
+            publisher: '',
+            isCurrent: false,
+            estimatedChapters: 12,
+            description:
+              'Previously prescribed JAMB UTME Use of English novel centered on Bepo (the principal of Stardom Schools in Lekki) and themes of leadership, integrity, education, and migration.',
+            themes: ['Leadership & Integrity', 'Education', 'Migration (Japa)', 'Family & Loyalty'],
+            characters: ['Bepo (Mr. Adebepo)', 'Mrs. Ibidun Gloss', 'Chief'],
+            chapterTitles: [],
+            statusNote: 'Recent previous JAMB UTME reading text (referenced alongside the latest announcement).',
+          });
+        }
+        return results;
+      };
+
+      // Stage 3: Fast structured extraction with gemini-3.5-flash-lite (capped at 11.5s so total stays <16s!)
+      let novels: Array<{
+        title: string;
+        author: string;
+        examYear: string;
+        publisher: string;
+        isCurrent: boolean;
+        estimatedChapters: number;
+        description: string;
+        themes: string[];
+        characters: string[];
+        chapterTitles: string[];
+        statusNote: string;
+      }> = [];
+      let note = '';
+
+      try {
+        const interaction = await Promise.race([
+          aiClient.interactions.create({
+            model: 'gemini-3.5-flash-lite',
+            store: false,
+            generation_config: { thinking_level: 'minimal' },
+            system_instruction: [
+              'Extract complete, accurate, verified details about the officially prescribed JAMB UTME Use of English novel(s) in Nigeria strictly from the live search results provided below (plus confirmed basics for earlier classics like The Lekki Headmaster / The Life Changer if mentioned).',
+              'Put the NEWEST/LATEST official JAMB UTME novel FIRST with isCurrent: true, then up to 2 recent previous novels (isCurrent: false).',
+              'Include ALL details reported in the sources: exact title, author (with background if stated), examYear, publisher if stated, full 4-6 sentence description, themes, characters, estimatedChapters (0 if unknown), chapterTitles (ONLY verified titles; [] if not listed), and statusNote.',
+              'Never invent chapter titles or full book prose.',
+            ].join('\n'),
+            input: [
+              `Year context: ${yearLabel}.`,
+              evidenceText
+                ? `Live Nigerian news search results:\n\n${evidenceText}`
+                : 'No live news results returned.',
+            ].join('\n\n'),
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  novels: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        title: { type: 'string' },
+                        author: { type: 'string' },
+                        examYear: { type: 'string' },
+                        publisher: { type: 'string' },
+                        isCurrent: { type: 'boolean' },
+                        estimatedChapters: { type: 'integer' },
+                        description: { type: 'string' },
+                        themes: { type: 'array', items: { type: 'string' } },
+                        characters: { type: 'array', items: { type: 'string' } },
+                        chapterTitles: { type: 'array', items: { type: 'string' } },
+                        statusNote: { type: 'string' },
+                      },
+                      required: ['title', 'author', 'examYear', 'isCurrent', 'description'],
+                    },
+                  },
+                  note: { type: 'string' },
+                },
+                required: ['novels', 'note'],
+              },
+            },
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('AI_SLOW')), 11_500)
+          ),
+        ]);
+
+        const rawOutput = String(interaction.output_text || '{}').trim();
+        const cleaned = rawOutput
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+        const parsed = JSON.parse(cleaned) as {
+          novels?: Array<{
+            title?: string;
+            author?: string;
+            examYear?: string;
+            publisher?: string;
+            isCurrent?: boolean;
+            estimatedChapters?: number;
+            description?: string;
+            themes?: string[];
+            characters?: string[];
+            chapterTitles?: string[];
+            statusNote?: string;
+          }>;
+          note?: string;
+        };
+
+        novels = (Array.isArray(parsed.novels) ? parsed.novels : [])
+          .map((n) => ({
+            title: String(n.title || '').trim().slice(0, 140),
+            author: String(n.author || '').trim().slice(0, 120),
+            examYear: String(n.examYear || yearLabel).trim().slice(0, 48),
+            publisher: String(n.publisher || '').trim().slice(0, 120),
+            isCurrent: Boolean(n.isCurrent),
+            estimatedChapters:
+              Number.isFinite(Number(n.estimatedChapters)) && Number(n.estimatedChapters) > 0
+                ? Math.min(200, Math.round(Number(n.estimatedChapters)))
+                : 0,
+            description: String(n.description || '').trim().slice(0, 1600),
+            themes: Array.isArray(n.themes)
+              ? n.themes.map((t) => String(t || '').trim().slice(0, 80)).filter(Boolean).slice(0, 12)
+              : [],
+            characters: Array.isArray(n.characters)
+              ? n.characters.map((c) => String(c || '').trim().slice(0, 80)).filter(Boolean).slice(0, 15)
+              : [],
+            chapterTitles: Array.isArray(n.chapterTitles)
+              ? n.chapterTitles.map((t) => String(t || '').trim().slice(0, 120)).filter(Boolean).slice(0, 60)
+              : [],
+            statusNote: String(n.statusNote || '').trim().slice(0, 320),
+          }))
+          .filter((n) => n.title.length >= 2);
+        note = String(parsed.note || '').trim().slice(0, 400);
+      } catch (aiErr) {
+        console.warn(
+          'Detect latest JAMB novel AI synthesis slow/unavailable, using instant live-news extraction:',
+          aiErr instanceof Error ? aiErr.message : aiErr
+        );
+        novels = buildLiveNewsFallback();
+        note = novels.length > 0
+          ? `Found live from ${finalItems.length} Nigerian news report(s) (fast mode). Open any verified source link below for full coverage.`
+          : '';
+      }
+
+      if (novels.length === 0) {
+        res.status(502).json({
+          error: 'Could not extract novel details right now. Please try again.',
+        });
+        return;
+      }
+
+      res.json({
+        novels,
+        note,
+        sources,
+        elapsedMs: Date.now() - startedAt,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('Detect latest JAMB novel error:', msg);
+      res.status(502).json({
+        error: 'Search had a temporary network issue. Please tap retry.',
+      });
+    }
+  });
+
+  // Upload a COMPLETE novel PDF / TXT (or pasted full book text) and split it strictly verbatim
+  // into Chapter 1, Chapter 2, Chapter 3 ... to the end — zero words removed, rewritten, or added.
+  app.post('/api/admin/novels/split-complete', async (req: Request, res: Response) => {
+    const owner = await verifyOwnerAdminRequest(req);
+    if (!owner) {
+      res.status(403).json({ error: 'Access denied. Only the Admin can split novels.' });
+      return;
+    }
+    const startedAt = Date.now();
+    const { dataUrl, fileName, mimeType: reqMimeType, rawText: directText } = req.body ?? {};
+    const safeFileName = String(fileName || '').trim().slice(0, 160);
+    let rawBookText = '';
+    let pageCount = 1;
+    let usedAiOcr = false;
+    let usedAiSplit = false;
+
+    if (typeof directText === 'string' && directText.trim().length >= 30) {
+      rawBookText = directText.replace(/\r\n/g, '\n');
+    } else if (typeof dataUrl === 'string' && dataUrl.includes('base64,')) {
+      const base64Part = (dataUrl.split('base64,')[1] || '').replace(/\s+/g, '');
+      const buffer = Buffer.from(base64Part, 'base64');
+      if (buffer.length === 0 || buffer.length > 14 * 1024 * 1024) {
+        res.status(413).json({ error: 'Complete novel file must be 14 MB or smaller.' });
+        return;
+      }
+      const rawMime = String(reqMimeType || '').trim().toLowerCase();
+      const lowerName = safeFileName.toLowerCase();
+      const headerAscii = buffer.slice(0, 1024).toString('latin1');
+      const isPdf = headerAscii.includes('%PDF-');
+      const isTextFile =
+        !isPdf &&
+        (rawMime.startsWith('text/') || lowerName.endsWith('.txt') || lowerName.endsWith('.md'));
+
+      if (!isPdf && !isTextFile) {
+        res.status(400).json({
+          error: 'For a complete novel upload, please choose a PDF or TXT file (or paste the full text).',
+        });
+        return;
+      }
+
+      if (isTextFile) {
+        rawBookText = buffer.toString('utf8').replace(/\r\n/g, '\n');
+      } else {
+        try {
+          const result = await extractText(new Uint8Array(buffer), { mergePages: false });
+          const pages = Array.isArray(result.text)
+            ? result.text.map((p) => String(p || '')).filter((p) => p.trim().length > 0)
+            : [String(result.text || '')].filter((p) => p.trim().length > 0);
+          rawBookText = pages.join('\n\n');
+          pageCount = Number(result.totalPages) || Math.max(1, pages.length);
+        } catch (err) {
+          console.warn('unpdf complete novel extract failed, using verbatim AI OCR:', err);
+        }
+
+        if (rawBookText.trim().length < 120) {
+          if (!aiClient) {
+            res.status(503).json({
+              error: 'This PDF appears to be scanned images and requires AI OCR on the server.',
+            });
+            return;
+          }
+          try {
+            const interaction = await aiClient.interactions.create({
+              model: 'gemini-3.5-flash-lite',
+              store: false,
+              generation_config: { thinking_level: 'minimal' },
+              system_instruction:
+                'Strictly verbatim book transcriber. Transcribe EVERY single word, chapter heading, paragraph, and dialogue mark EXACTLY as written in the PDF. Do NOT remove, summarize, paraphrase, skip, or add ANY words.',
+              input: [
+                { type: 'document', mime_type: 'application/pdf', data: base64Part },
+                {
+                  type: 'text',
+                  text: 'Transcribe the entire book PDF verbatim, keeping every chapter heading on its own line (e.g. CHAPTER 1: Title) and preserving every paragraph exactly as printed.',
+                },
+              ],
+            });
+            rawBookText = String(interaction.output_text || '').trim();
+            usedAiOcr = true;
+          } catch (err) {
+            console.error('Complete novel OCR error:', err);
+            res.status(502).json({
+              error: 'Could not read this scanned novel PDF. Try uploading a digital PDF or splitting chapter by chapter.',
+            });
+            return;
+          }
+        }
+      }
+    } else {
+      res.status(400).json({ error: 'Please upload a complete novel PDF/TXT file or paste its text.' });
+      return;
+    }
+
+    if (!rawBookText.trim()) {
+      res.status(422).json({ error: 'No readable text was found in this file.' });
+      return;
+    }
+
+    // 1. Fast, 100% verbatim deterministic split
+    let chapters = splitNovelIntoChaptersVerbatim(rawBookText);
+
+    // 2. If fewer than 2 chapters matched standard headings, ask AI strictly for exact heading LINES,
+    // then slice the original raw text verbatim so ZERO words are changed, removed, or added.
+    if (chapters.length < 2 && aiClient && countWords(rawBookText) >= 250) {
+      try {
+        const candidateLines = rawBookText
+          .split('\n')
+          .map((l) => l.trim())
+          .filter((l) => l.length > 0 && l.length <= 95);
+        // Only send compact short candidate lines (headings are short) so we stay fast & accurate
+        const compactList = candidateLines.slice(0, 1200).join('\n');
+        const interaction = await aiClient.interactions.create({
+          model: 'gemini-3.5-flash-lite',
+          store: false,
+          generation_config: { thinking_level: 'minimal' },
+          system_instruction: [
+            'You identify chapter start headings from a list of short lines extracted from a novel.',
+            'Do NOT output story text or rewrite anything. Return ONLY the exact heading lines in order where each new chapter (or Prologue/Epilogue) starts.',
+            'Ignore table of contents lines, page numbers, headers, and ordinary dialogue.',
+          ].join('\n'),
+          input: `Find the exact chapter heading lines in order from these short lines:\n\n${compactList}`,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                markers: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      chapterNumber: { type: 'integer' },
+                      title: { type: 'string' },
+                      exactHeadingLine: { type: 'string' },
+                    },
+                    required: ['chapterNumber', 'title', 'exactHeadingLine'],
+                  },
+                },
+              },
+              required: ['markers'],
+            },
+          },
+        });
+        const parsed = JSON.parse((interaction.output_text || '{}').trim()) as {
+          markers?: ChapterMarker[];
+        };
+        if (Array.isArray(parsed.markers) && parsed.markers.length >= 2) {
+          const aiSliced = sliceTextByExactMarkers(rawBookText, parsed.markers);
+          if (aiSliced.length >= 2) {
+            chapters = aiSliced;
+            usedAiSplit = true;
+          }
+        }
+      } catch (err) {
+        console.warn('AI chapter boundary fallback skipped:', err);
+      }
+    }
+
+    const totalWords = chapters.reduce((acc, c) => acc + c.wordCount, 0);
+    res.json({
+      chapters,
+      totalWords,
+      pageCount,
+      usedAiOcr,
+      usedAiSplit,
+      sourceFileName: safeFileName || 'Complete Novel',
+      elapsedMs: Date.now() - startedAt,
+    });
+  });
+
+  // Save ALL split chapters of a novel sequentially in a single atomic metadata write.
+  // Preserves every single word verbatim (no truncation or alteration).
+  app.post('/api/admin/novels/:novelId/chapters/batch', async (req: Request, res: Response) => {
+    const owner = await verifyOwnerAdminRequest(req);
+    if (!owner) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    const novelId = sanitizeNovelId(req.params.novelId);
+    const novels = readNovelsStore();
+    const novelIdx = novels.findIndex((n) => n.id === novelId);
+    if (novelIdx < 0) {
+      res.status(404).json({ error: 'Novel not found.' });
+      return;
+    }
+    const { chapters: rawChapters, sourceFileName, replaceAll } = req.body ?? {};
+    if (!Array.isArray(rawChapters) || rawChapters.length === 0) {
+      res.status(400).json({ error: 'No chapters provided to save.' });
+      return;
+    }
+    if (rawChapters.length > 200) {
+      res.status(400).json({ error: 'Maximum 200 chapters per batch upload.' });
+      return;
+    }
+    const safeFileName = String(sourceFileName || '').trim().slice(0, 160);
+    const novel = novels[novelIdx];
+    const now = Date.now();
+
+    fs.mkdirSync(NOVEL_CHAPTERS_DIR, { recursive: true });
+
+    if (replaceAll === true) {
+      for (const oldCh of novel.chapters) {
+        try {
+          const oldPath = chapterFilePath(novelId, oldCh.id);
+          if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+        } catch {
+          // ignore
+        }
+      }
+      novel.chapters = [];
+    }
+
+    let savedCount = 0;
+    const baseNum =
+      replaceAll === true || novel.chapters.length === 0
+        ? 0
+        : Math.max(...novel.chapters.map((c) => c.chapterNumber));
+
+    for (let i = 0; i < rawChapters.length; i++) {
+      const entry = rawChapters[i] ?? {};
+      const safeContent = String(entry.content || '').trim();
+      if (safeContent.length < 10) continue;
+      if (safeContent.length > 600_000) {
+        res.status(413).json({
+          error: `Chapter ${i + 1} is larger than 600,000 characters. Please split it into smaller parts.`,
+        });
+        return;
+      }
+      const requestedNum = Math.round(Number(entry.chapterNumber) || 0);
+      const safeNum =
+        replaceAll === true
+          ? Math.max(1, Math.min(500, requestedNum > 0 ? requestedNum : i + 1))
+          : Math.max(1, Math.min(500, baseNum + savedCount + 1));
+      const safeTitle = String(entry.title || `Chapter ${safeNum}`).trim().slice(0, 140);
+      const safeSummary = String(entry.summary || '').trim().slice(0, 800);
+      const safeStatus: 'draft' | 'published' = entry.status === 'draft' ? 'draft' : 'published';
+      const chId = `ch-${safeNum}-${(now + i).toString(36).slice(-5)}`;
+      const wordCount = countWords(safeContent);
+
+      const meta: ServerNovelChapterMeta = {
+        id: chId,
+        novelId,
+        chapterNumber: safeNum,
+        title: safeTitle,
+        summary: safeSummary,
+        wordCount,
+        sourceFileName: safeFileName || undefined,
+        status: safeStatus,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      fs.writeFileSync(
+        chapterFilePath(novelId, chId),
+        JSON.stringify({ id: chId, novelId, content: safeContent }),
+        { mode: 0o600 }
+      );
+      novel.chapters.push(meta);
+      savedCount += 1;
+    }
+
+    if (savedCount === 0) {
+      res.status(400).json({ error: 'None of the chapters contained enough text to save.' });
+      return;
+    }
+
+    novel.chapters.sort((a, b) => a.chapterNumber - b.chapterNumber);
+    novel.updatedAt = now;
+    novels[novelIdx] = novel;
+    writeNovelsStore(novels);
+
+    res.json({ savedCount, novel });
   });
 
   app.get('/api/learning/lessons', (_req: Request, res: Response) => {
