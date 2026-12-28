@@ -126,6 +126,7 @@ import {
   supabaseUploadStorageFile,
 } from './lib/supabase';
 import { isValidPhoneNumber } from './utils/jambReadiness';
+import { appLogger } from './utils/appLogger';
 import { Navbar, Footer } from './components/NavbarFooter';
 import { HomePage } from './components/HomePage';
 import { QAStudyView } from './components/QAStudyView';
@@ -650,7 +651,7 @@ export default function App() {
         }
       } catch (err) {
         // Offline or temporary network issue: preserve the already-saved offline session & purchases!
-        console.warn('Cloud sync skipped (using offline copy):', err);
+        appLogger.warn('app:cloud-sync', err);
       }
     },
     [showSyncToast]
@@ -1173,7 +1174,7 @@ export default function App() {
           }
         }
       } catch (err) {
-        console.warn('Question refresh skipped:', err);
+        appLogger.warn('app:questions-refresh', err);
       } finally {
         setRefreshingQuestions(false);
       }
@@ -1629,7 +1630,7 @@ export default function App() {
     }
     if (isCloudSignedIn && user) {
       await saveCloudPayment(record).catch((err) => {
-        console.warn('Initial payment intent write deferred until proof submission:', err);
+        appLogger.warn('app:payment-intent', err);
       });
     }
     return record;

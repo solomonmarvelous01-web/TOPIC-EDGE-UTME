@@ -28,6 +28,7 @@ import {
 } from '../utils/egressCache';
 import { idbDelete, idbGet, idbSet } from '../utils/idbCache';
 import { createTrackedPostgrestFetch } from '../utils/postgrestDiagnostics';
+import { appLogger } from '../utils/appLogger';
 
 // Shared explicit column projections (eliminates select('*') over-fetching)
 const QUESTION_COLUMNS =
@@ -594,13 +595,16 @@ export async function supabaseLoginUser(params: {
     }
 
     const profile = mapRowToUserProfile(row);
-    void supabaseLogActivity({
-      actorName: profile.fullName,
-      actorEmail: profile.email,
-      action: 'student_login',
-      targetId: profile.uid,
-      note: `${profile.fullName} signed in`,
-    });
+    // Reserve activity_logs writes for admin authentication & critical events to avoid routine login log ingestion
+    if (profile.role === 'admin') {
+      void supabaseLogActivity({
+        actorName: profile.fullName,
+        actorEmail: profile.email,
+        action: 'admin_login',
+        targetId: profile.uid,
+        note: `${profile.fullName} signed in (admin)`,
+      });
+    }
     return { ok: true, user: profile };
   } catch (err) {
     return {
@@ -899,7 +903,7 @@ export async function supabaseFetchAllQuestions(options?: {
         }
         if (error) {
           recordBackoffFailure(questionsBackoff, 10_000, 120_000);
-          console.warn('Supabase questions fetch warning:', error.message);
+          appLogger.warn('supabase:questions', error.message);
           return Array.from(questionsByIdCache.values());
         }
         if (!Array.isArray(rowsData) || rowsData.length === 0) break;
@@ -923,7 +927,7 @@ export async function supabaseFetchAllQuestions(options?: {
       return Array.from(questionsByIdCache.values());
     } catch (err) {
       recordBackoffFailure(questionsBackoff, 10_000, 120_000);
-      console.warn('Supabase questions fetch error:', err);
+      appLogger.warn('supabase:questions', err);
       return Array.from(questionsByIdCache.values());
     }
   });
@@ -1155,7 +1159,7 @@ export async function supabaseFetchLiveSessions(force = false): Promise<Supabase
         .order('updated_at', { ascending: false })
         .limit(50);
       if (error) {
-        console.warn('Supabase live_sessions fetch warning:', error.message);
+        appLogger.warn('supabase:live_sessions', error.message);
         return [];
       }
       if (!Array.isArray(data)) return [];
@@ -1163,7 +1167,7 @@ export async function supabaseFetchLiveSessions(force = false): Promise<Supabase
       liveSessionsCache.set('active', mapped);
       return mapped;
     } catch (err) {
-      console.warn('Supabase live_sessions fetch error:', err);
+      appLogger.warn('supabase:live_sessions', err);
       return [];
     }
   });
@@ -2622,11 +2626,6 @@ export function subscribeSupabaseUsersRealtime(
       { event: '*', schema: 'public', table: 'users' },
       () => debouncedPull.schedule()
     )
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: 'profiles' },
-      () => debouncedPull.schedule()
-    )
     .subscribe((status) => {
       isSubscribed = status === 'SUBSCRIBED';
     });
@@ -2686,6 +2685,9 @@ export interface SupabaseActivityLog {
   createdAt: number;
 }
 
+let activityLogsTableUnavailable = false;
+const activityLogsWriteBackoff = createBackoffState();
+
 export async function supabaseLogActivity(params: {
   actorName?: string;
   actorEmail?: string;
@@ -2694,9 +2696,11 @@ export async function supabaseLogActivity(params: {
   note: string;
   severity?: 'info' | 'warning' | 'error';
 }): Promise<void> {
-  if (!supabase) return;
+  if (!supabase || activityLogsTableUnavailable || !canAttemptAfterBackoff(activityLogsWriteBackoff)) {
+    return;
+  }
   try {
-    await supabase.from('activity_logs').insert({
+    const { error } = await supabase.from('activity_logs').insert({
       actor_name: (params.actorName || '').slice(0, 120),
       actor_email: (params.actorEmail || '').slice(0, 180),
       action: params.action.slice(0, 80),
@@ -2704,8 +2708,19 @@ export async function supabaseLogActivity(params: {
       note: params.note.slice(0, 600),
       severity: params.severity || 'info',
     });
+    if (error) {
+      const msg = error.message || '';
+      const code = (error as { code?: string }).code || '';
+      if (code === '42P01' || code === 'PGRST205' || /does not exist|schema cache/i.test(msg)) {
+        activityLogsTableUnavailable = true;
+      } else {
+        recordBackoffFailure(activityLogsWriteBackoff, 30_000, 300_000);
+      }
+      return;
+    }
+    recordBackoffSuccess(activityLogsWriteBackoff);
   } catch {
-    // Graceful no-op if activity_logs migration has not been run yet
+    recordBackoffFailure(activityLogsWriteBackoff, 30_000, 300_000);
   }
 }
 
