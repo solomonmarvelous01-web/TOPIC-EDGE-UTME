@@ -123,6 +123,7 @@ import {
   supabaseUpsertPayment,
   supabaseUpsertQuestion,
   supabaseUpsertQuestionsBatch,
+  supabaseApproveQuestionsBatch,
   supabaseUploadStorageFile,
 } from './lib/supabase';
 import { isValidPhoneNumber } from './utils/jambReadiness';
@@ -2794,28 +2795,32 @@ export default function App() {
                 return { ok: true, message: msg, deletedCount: nonAiIds.length, keptAiCount };
               }}
               onApproveQuestionsBatch={async (ids) => {
-                const idSet = new Set(ids);
-                const approvedList: Question[] = questions
-                  .filter((q) => idSet.has(q.id))
-                  .map((q) => ({ ...q, status: 'approved' as const }));
-                if (approvedList.length === 0) {
+                const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+                const idSet = new Set(uniqueIds);
+                let approvedList: Question[] = [];
+                setQuestions((prev) => {
+                  approvedList = prev
+                    .filter((q) => idSet.has(q.id))
+                    .map((q) => ({ ...q, status: 'approved' as const }));
+                  return prev.map((q) => (idSet.has(q.id) ? { ...q, status: 'approved' } : q));
+                });
+                if (uniqueIds.length === 0) {
                   return { ok: false, count: 0, message: 'No matching draft questions found to approve.' };
                 }
-                setQuestions((prev) =>
-                  prev.map((q) => (idSet.has(q.id) ? { ...q, status: 'approved' } : q))
-                );
                 let sbOk = false;
+                let sbCount = 0;
                 let fbOk = false;
                 const errors: string[] = [];
                 if (isSupabaseConfigured) {
-                  const res = await supabaseUpsertQuestionsBatch(approvedList);
+                  const res = await supabaseApproveQuestionsBatch(uniqueIds, approvedList);
                   if (res.ok) {
                     sbOk = true;
+                    sbCount = res.count;
                   } else {
                     errors.push(res.error || 'Could not sync approved questions to Supabase.');
                   }
                 }
-                if (isCloudSignedIn && isAdmin) {
+                if (isCloudSignedIn && isAdmin && approvedList.length > 0) {
                   try {
                     await batchSaveCloudQuestions(approvedList);
                     fbOk = true;
@@ -2825,21 +2830,22 @@ export default function App() {
                     }
                   }
                 }
+                const finalCount = sbOk ? Math.max(sbCount, approvedList.length) : approvedList.length || uniqueIds.length;
                 if (errors.length > 0 && !sbOk && !fbOk) {
                   const errMsg = `Approved locally, but cloud sync failed: ${errors.join(' ')}`;
                   showSyncToast(errMsg);
-                  return { ok: false, count: approvedList.length, message: errMsg };
+                  return { ok: false, count: finalCount, message: errMsg };
                 }
                 const msg =
                   sbOk || fbOk
-                    ? `Approved ${approvedList.length} question${
-                        approvedList.length === 1 ? '' : 's'
+                    ? `Approved ALL ${finalCount} question${
+                        finalCount === 1 ? '' : 's'
                       } live in the database for all students!`
-                    : `Approved ${approvedList.length} question${
-                        approvedList.length === 1 ? '' : 's'
+                    : `Approved ${finalCount} question${
+                        finalCount === 1 ? '' : 's'
                       } in this browser!`;
                 showSyncToast(msg);
-                return { ok: true, count: approvedList.length, message: msg };
+                return { ok: true, count: finalCount, message: msg };
               }}
               onUpdateQuestionsBatch={(updatedList) => {
                 if (updatedList.length === 0) return;

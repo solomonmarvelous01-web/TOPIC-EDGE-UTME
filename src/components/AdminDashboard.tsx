@@ -77,6 +77,7 @@ import {
   type SupabaseAttemptSummary,
   type SupabaseCompetitionEntry,
 } from '../lib/supabase';
+import { optimizeImageForUpload } from '../utils/imageOptimize';
 import {
   BANK_DETAILS,
   BULK_COLUMNS,
@@ -437,6 +438,7 @@ export function AdminDashboard({
   const [qShowAll, setQShowAll] = useState(false);
   const [confirmDeleteDrafts, setConfirmDeleteDrafts] = useState(false);
   const [confirmApproveDrafts, setConfirmApproveDrafts] = useState(false);
+  const [approveAllScope, setApproveAllScope] = useState<'filtered' | 'all'>('filtered');
   const [approvingDraftsBusy, setApprovingDraftsBusy] = useState(false);
   const [confirmClearNonAi, setConfirmClearNonAi] = useState(false);
   const [clearingNonAiBusy, setClearingNonAiBusy] = useState(false);
@@ -832,7 +834,10 @@ export function AdminDashboard({
     });
 
   const filteredDraftIds = filteredQuestions
-    .filter((q) => q.status === 'draft')
+    .filter((q) => q.status !== 'approved')
+    .map((q) => q.id);
+  const allUnapprovedIds = questions
+    .filter((q) => q.status !== 'approved')
     .map((q) => q.id);
   const filteredMissingExpQs = filteredQuestions.filter((q) =>
     isPlaceholderExplanation(q.explanation)
@@ -1474,12 +1479,25 @@ export function AdminDashboard({
       setBulkPdfElapsedSec(Math.floor((Date.now() - uploadStartedAt) / 1000));
     }, 500);
     try {
+      // Resize oversized question-paper photos before upload while keeping small text crisp
+      let uploadBlob: Blob = file;
+      let uploadMime: string | undefined = file.type || undefined;
+      if (isImageFile && file.size > 600_000) {
+        const opt = await optimizeImageForUpload(file, {
+          maxDimension: 1800,
+          quality: 0.85,
+          skipBelowBytes: 600_000,
+        });
+        uploadBlob = opt.blob;
+        uploadMime = opt.contentType || uploadMime;
+      }
+
       // Read file as base64 data URL and send straight to fast server parser
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result || ''));
         reader.onerror = () => reject(new Error('Could not read the selected file.'));
-        reader.readAsDataURL(file);
+        reader.readAsDataURL(uploadBlob);
       });
       const headers = await getAdminAuthHeaders(tokenOverride);
       const subjName = getSubjectName(bulkSubj);
@@ -1489,21 +1507,35 @@ export function AdminDashboard({
           : bulkSubjectTopics.map((t) => t.name);
 
       const requestFileParse = async (forceAi: boolean) => {
-        const resp = await fetch('/api/admin/parse-pdf', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            dataUrl,
-            fileName: file.name,
-            mimeType: file.type || undefined,
-            subjectId: bulkSubj,
-            subjectName: subjName,
-            topics: topicNamesPayload,
-            forceAi,
-          }),
-        });
-        const payload = await resp.json().catch(() => ({}));
-        return { resp, payload };
+        const controller = new AbortController();
+        const abortId = window.setTimeout(() => controller.abort(), 32_000);
+        try {
+          const resp = await fetch('/api/admin/parse-pdf', {
+            method: 'POST',
+            headers,
+            signal: controller.signal,
+            body: JSON.stringify({
+              dataUrl,
+              fileName: file.name,
+              mimeType: uploadMime,
+              subjectId: bulkSubj,
+              subjectName: subjName,
+              topics: topicNamesPayload,
+              forceAi,
+            }),
+          });
+          const payload = await resp.json().catch(() => ({}));
+          return { resp, payload };
+        } catch (fetchErr) {
+          if (fetchErr instanceof Error && fetchErr.name === 'AbortError') {
+            throw new Error(
+              'Reading this file took longer than 32 seconds. Please try a clearer photo or split large PDFs into smaller parts.'
+            );
+          }
+          throw fetchErr;
+        } finally {
+          window.clearTimeout(abortId);
+        }
       };
 
       // Fast path: let server parse digital PDFs instantly (<1s) and automatically run minimal-thinking AI only if needed
@@ -1594,8 +1626,8 @@ export function AdminDashboard({
         });
         if (parsed.length > 0) {
           finalRows = parsed as unknown as Array<Record<string, unknown>>;
-        } else {
-          // Plain text didn't match standard numbering — automatically ask Gemini AI to read the file directly
+        } else if (!usedAiExtraction) {
+          // Plain text didn't match standard numbering and AI hasn't run yet — ask fast AI once
           const retry = await requestFileParse(true);
           if (retry.resp.ok) {
             data = retry.payload;
@@ -4099,6 +4131,7 @@ export function AdminDashboard({
                     onClick={() => {
                       setConfirmDeleteBatch(null);
                       setConfirmDeleteDrafts(false);
+                      setApproveAllScope('filtered');
                       setConfirmApproveDrafts(true);
                     }}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400 bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-700"
@@ -4119,6 +4152,21 @@ export function AdminDashboard({
                     {filteredDraftIds.length === 1 ? '' : 's'}
                   </button>
                 </>
+              )}
+              {allUnapprovedIds.length > filteredDraftIds.length && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmDeleteBatch(null);
+                    setConfirmDeleteDrafts(false);
+                    setApproveAllScope('all');
+                    setConfirmApproveDrafts(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-700 bg-emerald-700 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-800"
+                  title="Approve every unapproved question across all subjects, topics, and filters"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" /> Approve ALL {allUnapprovedIds.length} Unapproved
+                </button>
               )}
               {onClearNonAiQuestions &&
                 questions.some((q) => q.sourceType !== 'ai_possible') && (
@@ -4349,12 +4397,23 @@ export function AdminDashboard({
             </div>
           )}
 
-          {confirmApproveDrafts && filteredDraftIds.length > 0 && (
+          {confirmApproveDrafts &&
+            (approveAllScope === 'all' ? allUnapprovedIds.length > 0 : filteredDraftIds.length > 0) && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-3 text-xs text-emerald-950">
               <span>
-                Approve all <strong>{filteredDraftIds.length}</strong> draft question
-                {filteredDraftIds.length === 1 ? '' : 's'} matching your current filter so they
-                appear immediately for students in CBT &amp; Past Questions?
+                {approveAllScope === 'all' ? (
+                  <>
+                    Approve <strong>ALL {allUnapprovedIds.length}</strong> unapproved question
+                    {allUnapprovedIds.length === 1 ? '' : 's'} across every subject, topic, and
+                    filter so they appear immediately for students in CBT &amp; Past Questions?
+                  </>
+                ) : (
+                  <>
+                    Approve all <strong>{filteredDraftIds.length}</strong> draft question
+                    {filteredDraftIds.length === 1 ? '' : 's'} matching your current filter so
+                    they appear immediately for students in CBT &amp; Past Questions?
+                  </>
+                )}
               </span>
               <div className="flex items-center gap-2 shrink-0">
                 <button
@@ -4368,10 +4427,11 @@ export function AdminDashboard({
                   type="button"
                   disabled={approvingDraftsBusy}
                   onClick={async () => {
-                    const ids = [...filteredDraftIds];
+                    const ids =
+                      approveAllScope === 'all' ? [...allUnapprovedIds] : [...filteredDraftIds];
                     setApprovingDraftsBusy(true);
                     try {
-                      let msg = `Approved ${ids.length} draft question(s)! Now showing your Approved (Live) questions below.`;
+                      let msg = `Approved ${ids.length} question(s)! Now showing your Approved (Live) questions below.`;
                       if (onApproveQuestionsBatch) {
                         const res = await onApproveQuestionsBatch(ids);
                         if (res && res.message) {
@@ -4385,6 +4445,13 @@ export function AdminDashboard({
                       }
                       setConfirmApproveDrafts(false);
                       setSelectedQIds([]);
+                      if (approveAllScope === 'all') {
+                        setQFilterSubj('all');
+                        setQFilterTopic('all');
+                        setQFilterSource('all');
+                        setQFilterDate('all');
+                        setQFilterDiagram('all');
+                      }
                       setQFilterStatus('approved');
                       setQShowAll(ids.length > 40);
                       setQActionMsg(msg);
@@ -4396,8 +4463,8 @@ export function AdminDashboard({
                 >
                   {approvingDraftsBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
                   {approvingDraftsBusy
-                    ? `Approving ${filteredDraftIds.length}...`
-                    : `Yes, Approve All ${filteredDraftIds.length}`}
+                    ? `Approving ${approveAllScope === 'all' ? allUnapprovedIds.length : filteredDraftIds.length}...`
+                    : `Yes, Approve All ${approveAllScope === 'all' ? allUnapprovedIds.length : filteredDraftIds.length}`}
                 </button>
               </div>
             </div>

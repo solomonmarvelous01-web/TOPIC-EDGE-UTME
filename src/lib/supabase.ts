@@ -969,6 +969,61 @@ export async function supabaseUpsertQuestionsBatch(
   }
 }
 
+/**
+ * Approves any number of questions in chunks of 100 by updating ONLY status='approved'
+ * (avoids re-uploading question text/base64 diagrams). Falls back to upsert for rows
+ * that exist locally but have not yet been inserted in Supabase.
+ */
+export async function supabaseApproveQuestionsBatch(
+  ids: string[],
+  fallbackQuestions: Question[] = []
+): Promise<{ ok: boolean; count: number; error?: string }> {
+  if (!supabase || ids.length === 0) return { ok: false, count: 0 };
+  try {
+    const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+    const chunkSize = 100;
+    const updatedIds = new Set<string>();
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const { data, error } = await supabase
+        .from('questions')
+        .update({ status: 'approved' })
+        .in('id', chunk)
+        .select('id');
+      if (error) return { ok: false, count: updatedIds.size, error: error.message };
+      if (Array.isArray(data)) {
+        for (const r of data as Array<{ id?: string }>) {
+          if (r?.id) updatedIds.add(r.id);
+        }
+      }
+    }
+
+    const missingRows = fallbackQuestions.filter((q) => !updatedIds.has(q.id));
+    if (missingRows.length > 0) {
+      const up = await supabaseUpsertQuestionsBatch(
+        missingRows.map((q) => ({ ...q, status: 'approved' as const }))
+      );
+      if (!up.ok) {
+        return {
+          ok: false,
+          count: updatedIds.size + up.count,
+          error: up.error || 'Could not insert unsynced questions.',
+        };
+      }
+      for (const q of missingRows) updatedIds.add(q.id);
+    }
+
+    for (const id of updatedIds) {
+      const cached = questionsByIdCache.get(id);
+      if (cached) questionsByIdCache.set(id, { ...cached, status: 'approved' });
+    }
+    invalidateSupabaseQuestionsCache();
+    return { ok: true, count: updatedIds.size || uniqueIds.length };
+  } catch (err) {
+    return { ok: false, count: 0, error: err instanceof Error ? err.message : 'Approve failed.' };
+  }
+}
+
 export async function supabaseDeleteQuestion(id: string): Promise<{ ok: boolean }> {
   if (!supabase) return { ok: false };
   try {

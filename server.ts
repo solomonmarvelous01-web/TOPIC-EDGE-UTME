@@ -1224,11 +1224,64 @@ async function startServer() {
       };
     };
 
+    const FAST_PARSE_MODEL = 'gemini-3.5-flash-lite';
+    const FALLBACK_PARSE_MODEL = 'gemini-helium';
+    const HARD_REQUEST_BUDGET_MS = 28_000;
+    const CALL_TIMEOUT_MS = 14_000;
+
+    // Keep any partial fast-parsed digital questions as instant zero-loss fallback if AI times out
+    const fallbackFastParsed =
+      !isImage && extractedText.trim().length >= 30 ? parsePlainQuestionsFast(extractedText) : [];
+
     // Prefer compact extracted plain text when a digital PDF has rich text (3–5x faster than uploading raw PDF bytes!)
     const useCompactTextForPdf = isPdf && extractedText.trim().length >= 120;
 
-    const buildMediaInputParts = () =>
-      isImage
+    const splitTextForParallelExtraction = (rawText: string, maxChunkChars = 11_000): string[] => {
+      const clipped = rawText.slice(0, 140_000).trim();
+      if (clipped.length <= maxChunkChars) return [clipped];
+      const lines = clipped.split('\n');
+      const chunks: string[] = [];
+      let buf = '';
+      for (const line of lines) {
+        const startsQuestion = /^\s*(?:Q(?:uestion)?\s*)?\d{1,3}\s*[.):-]\s+\S/i.test(line);
+        if (buf.length > 0 && buf.length + line.length + 1 > maxChunkChars && startsQuestion) {
+          chunks.push(buf.trim());
+          buf = line;
+        } else if (buf.length > maxChunkChars * 1.35) {
+          chunks.push(buf.trim());
+          buf = line;
+        } else {
+          buf = buf ? `${buf}\n${line}` : line;
+        }
+      }
+      if (buf.trim()) chunks.push(buf.trim());
+      return chunks.slice(0, 8);
+    };
+
+    const withTimeout = <T,>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+        promise.then(
+          (v) => {
+            clearTimeout(t);
+            resolve(v);
+          },
+          (e) => {
+            clearTimeout(t);
+            reject(e);
+          }
+        );
+      });
+
+    const buildMediaInputParts = (textChunk?: string) =>
+      textChunk !== undefined
+        ? [
+            {
+              type: 'text' as const,
+              text: `DOCUMENT CONTENT:\n---\n${textChunk}\n---`,
+            },
+          ]
+        : isImage
         ? [
             {
               type: 'image' as const,
@@ -1251,7 +1304,7 @@ async function startServer() {
             },
           ];
 
-    // Ultra-compact schema keys reduce output tokens by ~40% for sub-10s extraction of 40+ questions
+    // Ultra-compact schema keys reduce output tokens by ~40% for fast extraction of 40+ questions
     const responseSchema = {
       type: 'text' as const,
       mime_type: 'application/json' as const,
@@ -1294,26 +1347,46 @@ async function startServer() {
         'Do NOT invent questions or write explanations.',
       ];
 
-      const runExtractionPass = async (extraInstruction?: string) => {
-        const promptText = extraInstruction
-          ? `${baseInstructions.join('\n')}\n${extraInstruction}`
+      const runExtractionPass = async (opts?: {
+        extraInstruction?: string;
+        textChunk?: string;
+        timeoutMs?: number;
+      }) => {
+        const promptText = opts?.extraInstruction
+          ? `${baseInstructions.join('\n')}\n${opts.extraInstruction}`
           : baseInstructions.join('\n');
-        const interaction = await activeAiClient.interactions.create({
-          model: 'gemini-helium',
-          store: false,
-          system_instruction:
-            'Fast JAMB UTME MCQ extractor. Return ONLY compact valid JSON matching the schema with every question.',
-          generation_config: {
-            thinking_level: 'minimal',
-          },
-          input: [...buildMediaInputParts(), { type: 'text' as const, text: promptText }],
-          response_format: responseSchema,
-        });
+        const inputParts = [...buildMediaInputParts(opts?.textChunk), { type: 'text' as const, text: promptText }];
+        const perCallMs = Math.max(4_000, opts?.timeoutMs ?? CALL_TIMEOUT_MS);
+
+        const callWithModel = (model: string) =>
+          activeAiClient.interactions.create({
+            model,
+            store: false,
+            system_instruction:
+              'Fast JAMB UTME MCQ extractor. Return ONLY compact valid JSON matching the schema with every question.',
+            generation_config: {
+              thinking_level: 'minimal',
+            },
+            input: inputParts,
+            response_format: responseSchema,
+          });
+
+        let interaction;
+        try {
+          interaction = await withTimeout(callWithModel(FAST_PARSE_MODEL), perCallMs, FAST_PARSE_MODEL);
+        } catch (primaryErr) {
+          const remainingMs = HARD_REQUEST_BUDGET_MS - (Date.now() - startedAt);
+          if (remainingMs < 5_000) throw primaryErr;
+          interaction = await withTimeout(
+            callWithModel(FALLBACK_PARSE_MODEL),
+            Math.min(remainingMs, 10_000),
+            FALLBACK_PARSE_MODEL
+          );
+        }
         const rawJson = (interaction.output_text || '{}').trim();
         return parseJsonWithRecovery(rawJson);
       };
 
-      const firstPass = await runExtractionPass();
       const seenKeys = new Set<string>();
       const seenNums = new Set<number>();
       const mergedQuestions: Array<ReturnType<typeof normalizeQuestionItem>> = [];
@@ -1333,15 +1406,57 @@ async function startServer() {
         return added;
       };
 
-      mergeRawBatch(firstPass.questions);
-      let reportedTotal = Number(firstPass.totalQuestionsInFile) || 0;
-      const reportedPages = Number(firstPass.totalPages) || totalPages || 1;
+      let reportedTotal = 0;
+      let reportedPages = totalPages || 1;
+
+      if (isTextFile || useCompactTextForPdf) {
+        const textChunks = splitTextForParallelExtraction(extractedText);
+        if (textChunks.length > 1) {
+          const BATCH_CONCURRENCY = 4;
+          for (let b = 0; b < textChunks.length; b += BATCH_CONCURRENCY) {
+            const batch = textChunks.slice(b, b + BATCH_CONCURRENCY);
+            const chunkResults = await Promise.allSettled(
+              batch.map((chunk) =>
+                runExtractionPass({
+                  textChunk: chunk,
+                  timeoutMs: CALL_TIMEOUT_MS,
+                })
+              )
+            );
+            chunkResults.forEach((r, idx) => {
+              if (r.status === 'fulfilled') {
+                mergeRawBatch(r.value.questions);
+                reportedTotal += Number(r.value.totalQuestionsInFile) || r.value.questions.length;
+                if (r.value.totalPages) reportedPages = Math.max(reportedPages, r.value.totalPages);
+              } else {
+                // Recover any parseable questions from this chunk so no section disappears silently
+                const recoveredLocal = parsePlainQuestionsFast(batch[idx]);
+                if (recoveredLocal.length > 0) {
+                  mergeRawBatch(recoveredLocal);
+                  reportedTotal += recoveredLocal.length;
+                }
+              }
+            });
+          }
+        } else {
+          const firstPass = await runExtractionPass({ textChunk: textChunks[0] });
+          mergeRawBatch(firstPass.questions);
+          reportedTotal = Number(firstPass.totalQuestionsInFile) || 0;
+          reportedPages = Number(firstPass.totalPages) || totalPages || 1;
+        }
+      } else {
+        const firstPass = await runExtractionPass();
+        mergeRawBatch(firstPass.questions);
+        reportedTotal = Number(firstPass.totalQuestionsInFile) || 0;
+        reportedPages = Number(firstPass.totalPages) || totalPages || 1;
+      }
+
       let expectedTotal = Math.max(reportedTotal, rawMaxQuestionNumber);
 
-      // Run ONE continuation pass ONLY if clearly missing questions AND well within the 10s budget
+      // Run ONE continuation pass ONLY if clearly missing questions AND well within budget
       if (
         expectedTotal > mergedQuestions.length &&
-        Date.now() - startedAt < TIME_BUDGET_MS - 3000
+        Date.now() - startedAt < TIME_BUDGET_MS - 1500
       ) {
         const missingNums: number[] = [];
         if (expectedTotal <= 200) {
@@ -1354,7 +1469,11 @@ async function startServer() {
             ? `Extract ONLY missing question numbers: ${missingNums.join(', ')}. Do NOT repeat earlier questions.`
             : `Extract ONLY questions not yet listed after #${mergedQuestions.length}.`;
         try {
-          const nextPass = await runExtractionPass(followUpPrompt);
+          const remainingMs = Math.max(4_000, HARD_REQUEST_BUDGET_MS - (Date.now() - startedAt));
+          const nextPass = await runExtractionPass({
+            extraInstruction: followUpPrompt,
+            timeoutMs: Math.min(8_000, remainingMs),
+          });
           if (nextPass.totalQuestionsInFile && nextPass.totalQuestionsInFile > reportedTotal) {
             reportedTotal = nextPass.totalQuestionsInFile;
             expectedTotal = Math.max(reportedTotal, rawMaxQuestionNumber);
@@ -1362,6 +1481,16 @@ async function startServer() {
           mergeRawBatch(nextPass.questions);
         } catch (contErr) {
           console.warn('Fast continuation pass skipped:', contErr);
+        }
+      }
+
+      // If AI produced fewer questions than the local fast parser, merge any fast-parsed extras cleanly
+      if (fallbackFastParsed.length > 0 && mergedQuestions.length < fallbackFastParsed.length) {
+        for (const fp of fallbackFastParsed) {
+          const normKey = fp.question.toLowerCase().replace(/\s+/g, ' ').slice(0, 140);
+          if (seenKeys.has(normKey)) continue;
+          seenKeys.add(normKey);
+          mergedQuestions.push(fp);
         }
       }
 
@@ -1394,9 +1523,26 @@ async function startServer() {
       });
     } catch (err) {
       console.error('Gemini file parse error:', err);
+      // Graceful zero-wait recovery for digital PDFs that already parsed locally
+      if (fallbackFastParsed.length > 0) {
+        res.json({
+          text: extractedText,
+          totalPages,
+          expectedTotal: Math.max(rawMaxQuestionNumber, fallbackFastParsed.length),
+          usedAi: false,
+          fastPath: true,
+          elapsedMs: Date.now() - startedAt,
+          fileKind: isPdf ? 'pdf' : 'text',
+          questions: fallbackFastParsed,
+        });
+        return;
+      }
       const msg = err instanceof Error ? err.message : '';
-      res.status(502).json({
-        error: msg
+      const timedOut = /timed out/i.test(msg);
+      res.status(timedOut ? 504 : 502).json({
+        error: timedOut
+          ? 'This file took too long to scan with AI. Try uploading a clearer photo or splitting the PDF into smaller sections.'
+          : msg
           ? `AI could not read this file right now (${msg.slice(0, 140)}). Please try again.`
           : 'AI could not read this file right now. Please make sure it is clear and not password-protected.',
       });
