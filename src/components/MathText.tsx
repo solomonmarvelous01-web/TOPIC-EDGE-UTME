@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { memo, useEffect, useRef } from 'react';
 import katex from 'katex';
 
 interface MathInlineProps {
@@ -6,7 +6,7 @@ interface MathInlineProps {
   displayMode?: boolean;
 }
 
-function MathSegment({ latex, displayMode = false }: MathInlineProps) {
+const MathSegment = memo(function MathSegment({ latex, displayMode = false }: MathInlineProps) {
   const ref = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
@@ -24,7 +24,7 @@ function MathSegment({ latex, displayMode = false }: MathInlineProps) {
   }, [latex, displayMode]);
 
   return <span ref={ref} className={displayMode ? 'block my-2 overflow-x-auto' : 'inline'} />;
-}
+});
 
 interface MathTextProps {
   text: string;
@@ -35,8 +35,11 @@ interface MathTextProps {
  * Safely renders plain text interleaved with inline ($...$) and block ($$...$$) LaTeX
  * via KaTeX DOM rendering (no dangerouslySetInnerHTML).
  */
-export function MathText({ text, className = '' }: MathTextProps) {
+export const MathText = memo(function MathText({ text, className = '' }: MathTextProps) {
   if (!text) return null;
+  if (!text.includes('$')) {
+    return <span className={className}>{text}</span>;
+  }
 
   const parts: Array<{ type: 'text' | 'inline' | 'display'; value: string }> = [];
   const regex = /\$\$([^$]+)\$\$|\$([^$]+)\$/g;
@@ -74,4 +77,4 @@ export function MathText({ text, className = '' }: MathTextProps) {
       )}
     </span>
   );
-}
+});

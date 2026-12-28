@@ -10,6 +10,13 @@ import { extractText } from 'unpdf';
 import { WebSocketServer, WebSocket } from 'ws';
 import { checkPureEnglishText } from './src/utils/englishModeration';
 import { buildWinnerSpeechScript } from './src/utils/competitionLogic';
+import {
+  buildQuestionDedupeKey,
+  detectHighestQuestionNumber,
+  parsePlainQuestionsFast,
+  parsePlainQuestionsFastDetailed,
+  splitTextIntoQuestionChunks,
+} from './src/utils/fastQuestionParser';
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
@@ -784,8 +791,335 @@ async function startServer() {
       res.status(403).json({ error: 'Access denied. Please sign in as the Admin first.' });
       return;
     }
-    const { dataUrl, fileName, mimeType: reqMimeType, subjectId, subjectName, forceAi, topics: reqTopics } =
-      req.body ?? {};
+    const {
+      dataUrl,
+      fileName,
+      mimeType: reqMimeType,
+      subjectId,
+      subjectName,
+      forceAi,
+      topics: reqTopics,
+      mode: reqMode,
+      textChunk: reqTextChunk,
+      skipNumbers: reqSkipNumbers,
+      afterCount: reqAfterCount,
+      knownExpected: reqKnownExpected,
+      skipStems: reqSkipStems,
+    } = req.body ?? {};
+
+    const safeSubjectName = String(subjectName || subjectId || 'Science').trim().slice(0, 60);
+    const topicList: string[] = Array.isArray(reqTopics)
+      ? reqTopics
+          .slice(0, 60)
+          .map((t: unknown) => {
+            if (typeof t === 'string') return t.trim().slice(0, 120);
+            if (t && typeof t === 'object' && 'name' in t) {
+              return String((t as { name?: unknown }).name || '').trim().slice(0, 120);
+            }
+            return '';
+          })
+          .filter(Boolean)
+      : [];
+
+    const startedAt = Date.now();
+    const FAST_PARSE_MODEL = 'gemini-3.5-flash-lite';
+    const FALLBACK_PARSE_MODEL = 'gemini-helium';
+    const CALL_TIMEOUT_MS = 22_000;
+    const HARD_REQUEST_BUDGET_MS = 32_000;
+
+    type RawParsedQuestion = {
+      n?: string | number;
+      questionNumber?: string | number;
+      q?: string;
+      question?: string;
+      question_text?: string;
+      a?: string;
+      b?: string;
+      c?: string;
+      d?: string;
+      optionA?: string;
+      optionB?: string;
+      optionC?: string;
+      optionD?: string;
+      option_a?: string;
+      option_b?: string;
+      option_c?: string;
+      option_d?: string;
+      ans?: string;
+      correctAnswer?: string;
+      correct_answer?: string;
+      exp?: string;
+      explanation?: string;
+      year?: string;
+      topic?: string;
+    };
+
+    const parseJsonWithRecovery = (
+      raw: string
+    ): {
+      totalPages?: number;
+      totalQuestionsInFile?: number;
+      hasMoreInDocument?: boolean;
+      questions: RawParsedQuestion[];
+    } => {
+      const stripped = raw
+        .trim()
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+      try {
+        const direct = JSON.parse(stripped) as {
+          totalPages?: number;
+          totalQuestionsInFile?: number;
+          hasMoreInDocument?: boolean;
+          questions?: RawParsedQuestion[];
+        };
+        if (direct && typeof direct === 'object') {
+          return {
+            totalPages: Number(direct.totalPages) || undefined,
+            totalQuestionsInFile: Number(direct.totalQuestionsInFile) || undefined,
+            hasMoreInDocument:
+              typeof direct.hasMoreInDocument === 'boolean'
+                ? direct.hasMoreInDocument
+                : undefined,
+            questions: Array.isArray(direct.questions) ? direct.questions : [],
+          };
+        }
+      } catch {
+        // Recover complete question objects if output was truncated mid-stream on a huge PDF
+      }
+
+      const recovered: RawParsedQuestion[] = [];
+      const arrStart = stripped.indexOf('"questions"');
+      const scanFrom = arrStart >= 0 ? stripped.indexOf('[', arrStart) : stripped.indexOf('[');
+      if (scanFrom >= 0) {
+        let depth = 0;
+        let objStart = -1;
+        let inStr = false;
+        let escaped = false;
+        for (let i = scanFrom; i < stripped.length; i++) {
+          const ch = stripped[i];
+          if (escaped) {
+            escaped = false;
+            continue;
+          }
+          if (ch === '\\' && inStr) {
+            escaped = true;
+            continue;
+          }
+          if (ch === '"') {
+            inStr = !inStr;
+            continue;
+          }
+          if (inStr) continue;
+          if (ch === '{') {
+            if (depth === 0) objStart = i;
+            depth++;
+          } else if (ch === '}' && depth > 0) {
+            depth--;
+            if (depth === 0 && objStart >= 0) {
+              const slice = stripped.slice(objStart, i + 1);
+              try {
+                const obj = JSON.parse(slice) as RawParsedQuestion;
+                if (obj && (obj.q || obj.question || obj.question_text)) {
+                  recovered.push(obj);
+                }
+              } catch {
+                // Skip malformed fragment
+              }
+              objStart = -1;
+            }
+          }
+        }
+      }
+      const pagesMatch = stripped.match(/"totalPages"\s*:\s*(\d+)/i);
+      const countMatch = stripped.match(/"totalQuestionsInFile"\s*:\s*(\d+)/i);
+      const moreMatch = stripped.match(/"hasMoreInDocument"\s*:\s*(true|false)/i);
+      return {
+        totalPages: pagesMatch ? Number(pagesMatch[1]) : undefined,
+        totalQuestionsInFile: countMatch ? Number(countMatch[1]) : undefined,
+        hasMoreInDocument: moreMatch ? moreMatch[1].toLowerCase() === 'true' : undefined,
+        questions: recovered,
+      };
+    };
+
+    const normalizeQuestionItem = (q: RawParsedQuestion, fallbackIdx: number) => {
+      const stem = String(q.q || q.question || q.question_text || '').trim();
+      const optA = String(q.a || q.optionA || q.option_a || '').trim();
+      const optB = String(q.b || q.optionB || q.option_b || '').trim();
+      const optC = String(q.c || q.optionC || q.option_c || '').trim();
+      const optD = String(q.d || q.optionD || q.option_d || '').trim();
+      const ansRaw = String(q.ans || q.correctAnswer || q.correct_answer || '').trim().toUpperCase();
+      const ansMatch = ansRaw.match(/[ABCD]/);
+      const ans = ansMatch ? ansMatch[0] : '';
+      const rawNum = String(q.n ?? q.questionNumber ?? '').replace(/[^0-9]/g, '');
+      const qNum = rawNum ? Number(rawNum) : fallbackIdx;
+      return {
+        questionNumber: Number.isFinite(qNum) && qNum > 0 ? qNum : fallbackIdx,
+        question: stem,
+        option_a: optA,
+        option_b: optB,
+        option_c: optC,
+        option_d: optD,
+        correct_answer: ans || 'A',
+        answerMissing: !ans,
+        explanation:
+          String(q.exp || q.explanation || '').trim() ||
+          `Correct answer is ${ans || 'A'}. Review or edit this explanation anytime.`,
+        year: String(q.year || '').replace(/[^0-9]/g, '').slice(0, 4),
+        topic: String(q.topic || '').trim(),
+      };
+    };
+
+    const withTimeout = <T,>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+        promise.then(
+          (v) => {
+            clearTimeout(t);
+            resolve(v);
+          },
+          (e) => {
+            clearTimeout(t);
+            reject(e);
+          }
+        );
+      });
+
+    const responseSchema = {
+      type: 'text' as const,
+      mime_type: 'application/json' as const,
+      schema: {
+        type: 'object' as const,
+        properties: {
+          totalQuestionsInFile: { type: 'integer' as const },
+          hasMoreInDocument: { type: 'boolean' as const },
+          questions: {
+            type: 'array' as const,
+            items: {
+              type: 'object' as const,
+              properties: {
+                n: { type: 'integer' as const },
+                q: { type: 'string' as const },
+                a: { type: 'string' as const },
+                b: { type: 'string' as const },
+                c: { type: 'string' as const },
+                d: { type: 'string' as const },
+                ans: { type: 'string' as const },
+                year: { type: 'string' as const },
+                topic: { type: 'string' as const },
+              },
+              required: ['q', 'a', 'b', 'c', 'd'],
+            },
+          },
+        },
+        required: ['questions'],
+      },
+    };
+
+    const baseInstructions = [
+      `Extract ALL Nigerian JAMB UTME ${safeSubjectName} multiple-choice questions accurately from start to finish of the provided content.`,
+      'Do NOT stop early at 15 or 20 — extract EVERY complete question shown in this batch.',
+      'Set totalQuestionsInFile to the total number of questions you estimate are in the FULL document.',
+      'Set hasMoreInDocument to true if there are still unextracted questions after the ones you returned, else false.',
+      'Fields per question: n (question number as printed), q (full question stem), a/b/c/d (exact option text without letter prefix), ans ("A"|"B"|"C"|"D" from key if shown, else correct JAMB answer), year (4-digit year if shown, else ""), ' +
+        (topicList.length > 0
+          ? `topic (exact match from: ${topicList.join(' | ')}).`
+          : 'topic ("").'),
+      'Do NOT invent questions or write explanations.',
+    ];
+
+    // Fast lightweight chunk endpoint used by the client for 200-500+ question PDFs
+    if (reqMode === 'text-chunk') {
+      const chunkText = String(reqTextChunk || '').trim();
+      if (chunkText.length < 15) {
+        res.json({ questions: [], usedAi: false, elapsedMs: Date.now() - startedAt });
+        return;
+      }
+      if (chunkText.length > 18_000) {
+        res.status(400).json({ error: 'Chunk too large for single extraction request.' });
+        return;
+      }
+
+      const localFallback = parsePlainQuestionsFast(chunkText);
+      if (!aiClient) {
+        res.json({
+          questions: localFallback,
+          expectedTotal: localFallback.length,
+          usedAi: false,
+          elapsedMs: Date.now() - startedAt,
+        });
+        return;
+      }
+
+      try {
+        const inputParts = [
+          { type: 'text' as const, text: `DOCUMENT SECTION:\n---\n${chunkText}\n---` },
+          { type: 'text' as const, text: baseInstructions.join('\n') },
+        ];
+        const callWithModel = (model: string) =>
+          aiClient!.interactions.create({
+            model,
+            store: false,
+            system_instruction:
+              'Fast JAMB UTME MCQ extractor. Return ONLY compact valid JSON with EVERY question in the provided section.',
+            generation_config: { thinking_level: 'minimal' },
+            input: inputParts,
+            response_format: responseSchema,
+          });
+        let interaction;
+        try {
+          interaction = await withTimeout(callWithModel(FAST_PARSE_MODEL), CALL_TIMEOUT_MS, FAST_PARSE_MODEL);
+        } catch (primaryErr) {
+          const remainingMs = HARD_REQUEST_BUDGET_MS - (Date.now() - startedAt);
+          if (remainingMs < 5_000) throw primaryErr;
+          interaction = await withTimeout(
+            callWithModel(FALLBACK_PARSE_MODEL),
+            Math.min(remainingMs, 12_000),
+            FALLBACK_PARSE_MODEL
+          );
+        }
+        const parsedChunk = parseJsonWithRecovery((interaction.output_text || '{}').trim());
+        const normalized = parsedChunk.questions
+          .map((item, idx) => normalizeQuestionItem(item, idx + 1))
+          .filter((item) => item.question.length > 3 && item.option_a && item.option_b && item.option_c && item.option_d);
+
+        // Merge any extra questions found by the local parser if AI missed a few
+        const seen = new Set(normalized.map((q) => buildQuestionDedupeKey(q.question, q.option_a, q.option_b)));
+        for (const lf of localFallback) {
+          const k = buildQuestionDedupeKey(lf.question, lf.option_a, lf.option_b);
+          if (!seen.has(k)) {
+            seen.add(k);
+            normalized.push(lf);
+          }
+        }
+
+        res.json({
+          questions: normalized,
+          expectedTotal: Number(parsedChunk.totalQuestionsInFile) || normalized.length,
+          usedAi: true,
+          elapsedMs: Date.now() - startedAt,
+        });
+      } catch (chunkErr) {
+        if (localFallback.length > 0) {
+          res.json({
+            questions: localFallback,
+            expectedTotal: localFallback.length,
+            usedAi: false,
+            fallbackRecovered: true,
+            elapsedMs: Date.now() - startedAt,
+          });
+          return;
+        }
+        const msg = chunkErr instanceof Error ? chunkErr.message : '';
+        res.status(/timed out/i.test(msg) ? 504 : 502).json({
+          error: `Could not read this section (${msg.slice(0, 120) || 'AI timeout'}).`,
+        });
+      }
+      return;
+    }
+
     if (typeof dataUrl !== 'string' || !dataUrl.includes('base64,')) {
       res.status(400).json({ error: 'Please upload a valid PDF, image, or text file.' });
       return;
@@ -848,225 +1182,66 @@ async function startServer() {
       return;
     }
 
-    const safeSubjectName = String(subjectName || subjectId || 'Science').trim().slice(0, 60);
-    const topicList: string[] = Array.isArray(reqTopics)
-      ? reqTopics
-          .slice(0, 60)
-          .map((t: unknown) => {
-            if (typeof t === 'string') return t.trim().slice(0, 120);
-            if (t && typeof t === 'object' && 'name' in t) {
-              return String((t as { name?: unknown }).name || '').trim().slice(0, 120);
-            }
-            return '';
-          })
-          .filter(Boolean)
-      : [];
-
-    const startedAt = Date.now();
-    const TIME_BUDGET_MS = 8500;
+    const isContinuationMode = reqMode === 'continue-media';
     let extractedText = '';
     let totalPages = 1;
     let rawMaxQuestionNumber = 0;
 
-    const detectHighestQuestionNumber = (text: string): number => {
-      if (!text) return 0;
-      const matches = text.matchAll(/(?:^|\n)\s*(?:Q(?:uestion)?\s*)?(\d{1,3})\s*[.):]\s+\S/gim);
-      const seen = new Set<number>();
-      for (const m of matches) {
-        const n = Number(m[1]);
-        if (Number.isFinite(n) && n >= 1 && n <= 200) {
-          seen.add(n);
-        }
-      }
-      if (seen.size < 3) return 0;
-      const sorted = Array.from(seen).sort((a, b) => a - b);
-      let ceiling = sorted[0];
-      for (let i = 1; i < sorted.length; i++) {
-        if (sorted[i] - ceiling <= 15) {
-          ceiling = sorted[i];
-        }
-      }
-      return ceiling;
-    };
-
-    const parsePlainQuestionsFast = (rawText: string) => {
-      if (!rawText || rawText.trim().length < 25) return [];
-      // Detect any trailing Answer Key section (e.g., "1. B  2. C  3. A" or "1-B, 2-C")
-      const answerKeyMap = new Map<number, string>();
-      const keySplit = rawText.split(/\n\s*(?:answer\s+key|answers?|correct\s+answers?|key)\s*[:=-]?\s*\n/i);
-      const mainBody = keySplit.length > 1 ? keySplit.slice(0, -1).join('\n') : rawText;
-      if (keySplit.length > 1) {
-        const keyBlock = keySplit[keySplit.length - 1];
-        const pairMatches = keyBlock.matchAll(/(?:^|[\s,;])(\d{1,3})\s*[.):=-]\s*\(?([A-Da-d])\)?(?=$|[\s,;])/gm);
-        for (const pm of pairMatches) {
-          answerKeyMap.set(Number(pm[1]), pm[2].toUpperCase());
-        }
-      }
-
-      const normalized = mainBody
-        .replace(/\r\n/g, '\n')
-        .replace(/\r/g, '\n')
-        .replace(/[ \t]+(\(?[B-Db-d][.)]\s+)/g, '\n$1')
-        .replace(/[ \t]+(Answer\s*[:=-]|Ans\.?\s*[:=-]|Correct(?:\s+Answer)?\s*[:=-])/gi, '\n$1')
-        .replace(/[ \t]+(Explanation\s*[:=-]|Solution\s*[:=-])/gi, '\n$1');
-
-      const lines = normalized.split('\n').map((l) => l.trim());
-      type Block = {
-        num: number;
-        textLines: string[];
-        opts: Record<string, string>;
-        ans: string;
-        expLines: string[];
-        year: string;
-        section: 'q' | 'opt' | 'exp';
-        activeOpt: string;
-      };
-      const out: Array<{
-        questionNumber: number;
-        question: string;
-        option_a: string;
-        option_b: string;
-        option_c: string;
-        option_d: string;
-        correct_answer: string;
-        answerMissing: boolean;
-        explanation: string;
-        year: string;
-        topic: string;
-      }> = [];
-      let cur: Block | null = null;
-      const flush = () => {
-        if (!cur) return;
-        const stem = cur.textLines.join(' ').replace(/\s+/g, ' ').trim();
-        const a = (cur.opts.A || '').replace(/\s+/g, ' ').trim();
-        const b = (cur.opts.B || '').replace(/\s+/g, ' ').trim();
-        const c = (cur.opts.C || '').replace(/\s+/g, ' ').trim();
-        const d = (cur.opts.D || '').replace(/\s+/g, ' ').trim();
-        if (stem.length > 3 && a && b && c && d) {
-          const keyedAns = cur.ans || answerKeyMap.get(cur.num) || '';
-          const finalAns = ['A', 'B', 'C', 'D'].includes(keyedAns) ? keyedAns : 'A';
-          const exp = cur.expLines.join(' ').replace(/\s+/g, ' ').trim();
-          out.push({
-            questionNumber: cur.num || out.length + 1,
-            question: stem,
-            option_a: a,
-            option_b: b,
-            option_c: c,
-            option_d: d,
-            correct_answer: finalAns,
-            answerMissing: !keyedAns,
-            explanation: exp || `Correct answer is ${finalAns}. Review or edit this explanation anytime.`,
-            year: cur.year,
-            topic: '',
-          });
-        }
-        cur = null;
-      };
-
-      for (const line of lines) {
-        if (!line) continue;
-        if (/^(page\s+\d+(\s+of\s+\d+)?|topicedge\s+utme.*)$/i.test(line)) continue;
-        const ansMatch = line.match(/^(?:correct\s+answer|correct|answer|ans\.?)\s*[:=-]\s*\(?([A-Da-d])\)?\b/i);
-        if (ansMatch && cur) {
-          cur.ans = ansMatch[1].toUpperCase();
-          cur.section = 'q';
-          cur.activeOpt = '';
-          continue;
-        }
-        const expMatch = line.match(/^(?:explanation|solution|reason|note)\s*[:=-]\s*(.*)$/i);
-        if (expMatch && cur) {
-          cur.section = 'exp';
-          cur.activeOpt = '';
-          if (expMatch[1].trim()) cur.expLines.push(expMatch[1].trim());
-          continue;
-        }
-        const optMatch = line.match(/^\(?([A-Da-d])[.)]\s+(.+)$/);
-        if (optMatch && cur) {
-          const k = optMatch[1].toUpperCase();
-          cur.opts[k] = optMatch[2].trim();
-          cur.section = 'opt';
-          cur.activeOpt = k;
-          continue;
-        }
-        const qMatch = line.match(/^(?:Q(?:uestion)?\s*)?(\d{1,3})\s*[.):-]\s+(.+)$/i);
-        if (qMatch) {
-          const qNum = Number(qMatch[1]);
-          // Guard against stray numbered items inside an explanation unless it advances sequence
-          if (cur && cur.section === 'exp' && qNum < cur.num) {
-            cur.expLines.push(line);
-            continue;
-          }
-          flush();
-          const yrMatch = qMatch[2].match(/(?:\[|\(|\b(?:JAMB|UTME|WAEC|NECO)\s+)((?:19[7-9]\d|20[0-3]\d))/i);
-          cur = {
-            num: qNum,
-            textLines: [qMatch[2].trim()],
-            opts: {},
-            ans: '',
-            expLines: [],
-            year: yrMatch ? yrMatch[1] : '',
-            section: 'q',
-            activeOpt: '',
-          };
-          continue;
-        }
-        if (cur) {
-          if (cur.section === 'exp') cur.expLines.push(line);
-          else if (cur.section === 'opt' && cur.activeOpt) {
-            cur.opts[cur.activeOpt] = `${cur.opts[cur.activeOpt] || ''} ${line}`.trim();
-          } else {
-            cur.textLines.push(line);
-          }
-        }
-      }
-      flush();
-      return out;
-    };
-
-    if (isTextFile) {
-      extractedText = buffer.toString('utf8');
-      rawMaxQuestionNumber = detectHighestQuestionNumber(extractedText);
-    } else if (isPdf) {
-      try {
-        const result = await extractText(new Uint8Array(buffer), { mergePages: true });
-        extractedText = Array.isArray(result.text)
-          ? result.text.join('\n')
-          : String(result.text || '');
-        totalPages = Number(result.totalPages) || 1;
+    if (!isContinuationMode) {
+      if (isTextFile) {
+        extractedText = buffer.toString('utf8');
         rawMaxQuestionNumber = detectHighestQuestionNumber(extractedText);
-      } catch (err) {
-        console.warn('unpdf parse failed; using Gemini AI PDF reader:', err);
+      } else if (isPdf) {
+        try {
+          // Keep page boundaries cleanly separated so last line of page N never glues to page N+1
+          const result = await extractText(new Uint8Array(buffer), { mergePages: false });
+          const pages = Array.isArray(result.text)
+            ? result.text.map((p) => String(p || '').trim()).filter(Boolean)
+            : [String(result.text || '').trim()].filter(Boolean);
+          extractedText = pages.join('\n\n');
+          totalPages = Number(result.totalPages) || Math.max(1, pages.length);
+          rawMaxQuestionNumber = detectHighestQuestionNumber(extractedText);
+        } catch (err) {
+          console.warn('unpdf parse failed; using Gemini AI PDF reader:', err);
+        }
       }
     }
 
-    // FAST PATH (< 1s): If digital text cleanly parses all expected A–D questions, return immediately!
-    if (!forceAi && !isImage && extractedText.trim().length >= 30) {
-      const fastParsed = parsePlainQuestionsFast(extractedText);
+    const fastResult =
+      !isContinuationMode && !isImage && extractedText.trim().length >= 30
+        ? parsePlainQuestionsFastDetailed(extractedText)
+        : { questions: [], expectedTotal: 0, maxQuestionNumber: 0, answerKeyCount: 0 };
+
+    const expectedFromLocal = Math.max(fastResult.expectedTotal, rawMaxQuestionNumber);
+
+    // FAST PATH (< 1s): If digital text cleanly parses >= 85% of expected A–D questions, return all immediately!
+    if (!isContinuationMode && !forceAi && !isImage && extractedText.trim().length >= 30) {
       const looksComplete =
-        fastParsed.length > 0 &&
-        (rawMaxQuestionNumber === 0 || fastParsed.length >= Math.floor(rawMaxQuestionNumber * 0.9));
+        fastResult.questions.length > 0 &&
+        (expectedFromLocal === 0 ||
+          fastResult.questions.length >= Math.floor(expectedFromLocal * 0.85));
       if (looksComplete) {
         res.json({
           text: extractedText,
           totalPages,
-          expectedTotal: Math.max(rawMaxQuestionNumber, fastParsed.length),
+          expectedTotal: Math.max(expectedFromLocal, fastResult.questions.length),
           usedAi: false,
           fastPath: true,
           elapsedMs: Date.now() - startedAt,
           fileKind: isPdf ? 'pdf' : 'text',
-          questions: fastParsed,
+          questions: fastResult.questions,
         });
         return;
       }
-      if (!aiClient && fastParsed.length > 0) {
+      if (!aiClient && fastResult.questions.length > 0) {
         res.json({
           text: extractedText,
           totalPages,
-          expectedTotal: rawMaxQuestionNumber || fastParsed.length,
+          expectedTotal: Math.max(expectedFromLocal, fastResult.questions.length),
           usedAi: false,
           elapsedMs: Date.now() - startedAt,
           fileKind: isPdf ? 'pdf' : 'text',
-          questions: fastParsed,
+          questions: fastResult.questions,
         });
         return;
       }
@@ -1077,10 +1252,11 @@ async function startServer() {
         res.json({
           text: extractedText,
           totalPages,
-          expectedTotal: rawMaxQuestionNumber || undefined,
+          expectedTotal: expectedFromLocal || undefined,
           usedAi: false,
           elapsedMs: Date.now() - startedAt,
           fileKind: isPdf ? 'pdf' : 'text',
+          questions: fastResult.questions.length > 0 ? fastResult.questions : undefined,
         });
         return;
       }
@@ -1091,187 +1267,28 @@ async function startServer() {
       return;
     }
 
-    type RawParsedQuestion = {
-      n?: string | number;
-      questionNumber?: string | number;
-      q?: string;
-      question?: string;
-      question_text?: string;
-      a?: string;
-      b?: string;
-      c?: string;
-      d?: string;
-      optionA?: string;
-      optionB?: string;
-      optionC?: string;
-      optionD?: string;
-      option_a?: string;
-      option_b?: string;
-      option_c?: string;
-      option_d?: string;
-      ans?: string;
-      correctAnswer?: string;
-      correct_answer?: string;
-      exp?: string;
-      explanation?: string;
-      year?: string;
-      topic?: string;
-    };
+    // Prefer compact extracted plain text when a digital PDF has rich text (3–5x faster, zero output truncation!)
+    const useCompactTextForPdf =
+      !isContinuationMode && isPdf && extractedText.trim().length >= 120;
 
-    const parseJsonWithRecovery = (
-      raw: string
-    ): { totalPages?: number; totalQuestionsInFile?: number; questions: RawParsedQuestion[] } => {
-      const stripped = raw
-        .trim()
-        .replace(/^```json\s*/i, '')
-        .replace(/^```\s*/i, '')
-        .replace(/\s*```$/i, '')
-        .trim();
-      try {
-        const direct = JSON.parse(stripped) as {
-          totalPages?: number;
-          totalQuestionsInFile?: number;
-          questions?: RawParsedQuestion[];
-        };
-        if (direct && typeof direct === 'object') {
-          return {
-            totalPages: Number(direct.totalPages) || undefined,
-            totalQuestionsInFile: Number(direct.totalQuestionsInFile) || undefined,
-            questions: Array.isArray(direct.questions) ? direct.questions : [],
-          };
-        }
-      } catch {
-        // Recover complete question objects if output was truncated mid-stream on a huge PDF
+    // For LARGE digital/text PDFs (e.g. 150-500 questions), hand question-aligned chunks to the client
+    // so EVERY chunk is extracted reliably in parallel without any single HTTP request timing out.
+    if (!isContinuationMode && (isTextFile || useCompactTextForPdf)) {
+      const textChunks = splitTextIntoQuestionChunks(extractedText, 4_800);
+      if (textChunks.length > 4) {
+        res.json({
+          needsChunkedAi: true,
+          pendingChunks: textChunks,
+          partialQuestions: fastResult.questions,
+          totalPages,
+          expectedTotal: Math.max(expectedFromLocal, fastResult.questions.length),
+          usedAi: false,
+          elapsedMs: Date.now() - startedAt,
+          fileKind: isPdf ? 'pdf' : 'text',
+        });
+        return;
       }
-
-      const recovered: RawParsedQuestion[] = [];
-      const arrStart = stripped.indexOf('"questions"');
-      const scanFrom = arrStart >= 0 ? stripped.indexOf('[', arrStart) : stripped.indexOf('[');
-      if (scanFrom >= 0) {
-        let depth = 0;
-        let objStart = -1;
-        let inStr = false;
-        let escaped = false;
-        for (let i = scanFrom; i < stripped.length; i++) {
-          const ch = stripped[i];
-          if (escaped) {
-            escaped = false;
-            continue;
-          }
-          if (ch === '\\' && inStr) {
-            escaped = true;
-            continue;
-          }
-          if (ch === '"') {
-            inStr = !inStr;
-            continue;
-          }
-          if (inStr) continue;
-          if (ch === '{') {
-            if (depth === 0) objStart = i;
-            depth++;
-          } else if (ch === '}' && depth > 0) {
-            depth--;
-            if (depth === 0 && objStart >= 0) {
-              const slice = stripped.slice(objStart, i + 1);
-              try {
-                const obj = JSON.parse(slice) as RawParsedQuestion;
-                if (obj && (obj.q || obj.question || obj.question_text)) {
-                  recovered.push(obj);
-                }
-              } catch {
-                // Skip malformed fragment
-              }
-              objStart = -1;
-            }
-          }
-        }
-      }
-      const pagesMatch = stripped.match(/"totalPages"\s*:\s*(\d+)/i);
-      const countMatch = stripped.match(/"totalQuestionsInFile"\s*:\s*(\d+)/i);
-      return {
-        totalPages: pagesMatch ? Number(pagesMatch[1]) : undefined,
-        totalQuestionsInFile: countMatch ? Number(countMatch[1]) : undefined,
-        questions: recovered,
-      };
-    };
-
-    const normalizeQuestionItem = (q: RawParsedQuestion, fallbackIdx: number) => {
-      const stem = String(q.q || q.question || q.question_text || '').trim();
-      const optA = String(q.a || q.optionA || q.option_a || '').trim();
-      const optB = String(q.b || q.optionB || q.option_b || '').trim();
-      const optC = String(q.c || q.optionC || q.option_c || '').trim();
-      const optD = String(q.d || q.optionD || q.option_d || '').trim();
-      const ansRaw = String(q.ans || q.correctAnswer || q.correct_answer || '').trim().toUpperCase();
-      const ansMatch = ansRaw.match(/[ABCD]/);
-      const ans = ansMatch ? ansMatch[0] : '';
-      const rawNum = String(q.n ?? q.questionNumber ?? '').replace(/[^0-9]/g, '');
-      const qNum = rawNum ? Number(rawNum) : fallbackIdx;
-      return {
-        questionNumber: Number.isFinite(qNum) && qNum > 0 ? qNum : fallbackIdx,
-        question: stem,
-        option_a: optA,
-        option_b: optB,
-        option_c: optC,
-        option_d: optD,
-        correct_answer: ans || 'A',
-        answerMissing: !ans,
-        explanation:
-          String(q.exp || q.explanation || '').trim() ||
-          `Correct answer is ${ans || 'A'}. Review or edit this explanation anytime.`,
-        year: String(q.year || '').replace(/[^0-9]/g, '').slice(0, 4),
-        topic: String(q.topic || '').trim(),
-      };
-    };
-
-    const FAST_PARSE_MODEL = 'gemini-3.5-flash-lite';
-    const FALLBACK_PARSE_MODEL = 'gemini-helium';
-    const HARD_REQUEST_BUDGET_MS = 28_000;
-    const CALL_TIMEOUT_MS = 14_000;
-
-    // Keep any partial fast-parsed digital questions as instant zero-loss fallback if AI times out
-    const fallbackFastParsed =
-      !isImage && extractedText.trim().length >= 30 ? parsePlainQuestionsFast(extractedText) : [];
-
-    // Prefer compact extracted plain text when a digital PDF has rich text (3–5x faster than uploading raw PDF bytes!)
-    const useCompactTextForPdf = isPdf && extractedText.trim().length >= 120;
-
-    const splitTextForParallelExtraction = (rawText: string, maxChunkChars = 11_000): string[] => {
-      const clipped = rawText.slice(0, 140_000).trim();
-      if (clipped.length <= maxChunkChars) return [clipped];
-      const lines = clipped.split('\n');
-      const chunks: string[] = [];
-      let buf = '';
-      for (const line of lines) {
-        const startsQuestion = /^\s*(?:Q(?:uestion)?\s*)?\d{1,3}\s*[.):-]\s+\S/i.test(line);
-        if (buf.length > 0 && buf.length + line.length + 1 > maxChunkChars && startsQuestion) {
-          chunks.push(buf.trim());
-          buf = line;
-        } else if (buf.length > maxChunkChars * 1.35) {
-          chunks.push(buf.trim());
-          buf = line;
-        } else {
-          buf = buf ? `${buf}\n${line}` : line;
-        }
-      }
-      if (buf.trim()) chunks.push(buf.trim());
-      return chunks.slice(0, 8);
-    };
-
-    const withTimeout = <T,>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
-      new Promise<T>((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
-        promise.then(
-          (v) => {
-            clearTimeout(t);
-            resolve(v);
-          },
-          (e) => {
-            clearTimeout(t);
-            reject(e);
-          }
-        );
-      });
+    }
 
     const buildMediaInputParts = (textChunk?: string) =>
       textChunk !== undefined
@@ -1289,13 +1306,6 @@ async function startServer() {
               data: base64Part,
             },
           ]
-        : isTextFile || useCompactTextForPdf
-        ? [
-            {
-              type: 'text' as const,
-              text: `DOCUMENT CONTENT:\n---\n${extractedText.slice(0, 80000)}\n---`,
-            },
-          ]
         : [
             {
               type: 'document' as const,
@@ -1304,49 +1314,8 @@ async function startServer() {
             },
           ];
 
-    // Ultra-compact schema keys reduce output tokens by ~40% for fast extraction of 40+ questions
-    const responseSchema = {
-      type: 'text' as const,
-      mime_type: 'application/json' as const,
-      schema: {
-        type: 'object' as const,
-        properties: {
-          totalQuestionsInFile: { type: 'integer' as const },
-          questions: {
-            type: 'array' as const,
-            items: {
-              type: 'object' as const,
-              properties: {
-                n: { type: 'integer' as const },
-                q: { type: 'string' as const },
-                a: { type: 'string' as const },
-                b: { type: 'string' as const },
-                c: { type: 'string' as const },
-                d: { type: 'string' as const },
-                ans: { type: 'string' as const },
-                year: { type: 'string' as const },
-                topic: { type: 'string' as const },
-              },
-              required: ['q', 'a', 'b', 'c', 'd'],
-            },
-          },
-        },
-        required: ['questions'],
-      },
-    };
-
     const activeAiClient = aiClient!;
     try {
-      const baseInstructions = [
-        `Extract ALL Nigerian JAMB UTME ${safeSubjectName} multiple-choice questions FAST and accurately from start to finish (do NOT stop at 20).`,
-        'Set totalQuestionsInFile to the total number of questions found.',
-        'Fields per question: n (question number), q (question stem), a/b/c/d (options without letter prefix), ans ("A"|"B"|"C"|"D" from key if shown, else correct JAMB answer), year (4-digit year if shown, else ""), ' +
-          (topicList.length > 0
-            ? `topic (exact match from: ${topicList.join(' | ')}).`
-            : 'topic ("").'),
-        'Do NOT invent questions or write explanations.',
-      ];
-
       const runExtractionPass = async (opts?: {
         extraInstruction?: string;
         textChunk?: string;
@@ -1355,8 +1324,11 @@ async function startServer() {
         const promptText = opts?.extraInstruction
           ? `${baseInstructions.join('\n')}\n${opts.extraInstruction}`
           : baseInstructions.join('\n');
-        const inputParts = [...buildMediaInputParts(opts?.textChunk), { type: 'text' as const, text: promptText }];
-        const perCallMs = Math.max(4_000, opts?.timeoutMs ?? CALL_TIMEOUT_MS);
+        const inputParts = [
+          ...buildMediaInputParts(opts?.textChunk),
+          { type: 'text' as const, text: promptText },
+        ];
+        const perCallMs = Math.max(6_000, opts?.timeoutMs ?? CALL_TIMEOUT_MS);
 
         const callWithModel = (model: string) =>
           activeAiClient.interactions.create({
@@ -1379,7 +1351,7 @@ async function startServer() {
           if (remainingMs < 5_000) throw primaryErr;
           interaction = await withTimeout(
             callWithModel(FALLBACK_PARSE_MODEL),
-            Math.min(remainingMs, 10_000),
+            Math.min(remainingMs, 12_000),
             FALLBACK_PARSE_MODEL
           );
         }
@@ -1395,8 +1367,8 @@ async function startServer() {
         let added = 0;
         for (const rawItem of items) {
           const item = normalizeQuestionItem(rawItem, mergedQuestions.length + 1);
-          if (item.question.length <= 3 || (!item.option_a && !item.option_b)) continue;
-          const normKey = item.question.toLowerCase().replace(/\s+/g, ' ').slice(0, 140);
+          if (item.question.length <= 3 || !item.option_a || !item.option_b || !item.option_c || !item.option_d) continue;
+          const normKey = buildQuestionDedupeKey(item.question, item.option_a, item.option_b);
           if (seenKeys.has(normKey)) continue;
           seenKeys.add(normKey);
           seenNums.add(item.questionNumber);
@@ -1406,93 +1378,92 @@ async function startServer() {
         return added;
       };
 
-      let reportedTotal = 0;
+      let reportedTotal = Number(reqKnownExpected) || 0;
       let reportedPages = totalPages || 1;
+      let modelHasMore: boolean | undefined;
 
-      if (isTextFile || useCompactTextForPdf) {
-        const textChunks = splitTextForParallelExtraction(extractedText);
-        if (textChunks.length > 1) {
-          const BATCH_CONCURRENCY = 4;
-          for (let b = 0; b < textChunks.length; b += BATCH_CONCURRENCY) {
-            const batch = textChunks.slice(b, b + BATCH_CONCURRENCY);
-            const chunkResults = await Promise.allSettled(
-              batch.map((chunk) =>
-                runExtractionPass({
-                  textChunk: chunk,
-                  timeoutMs: CALL_TIMEOUT_MS,
-                })
-              )
-            );
-            chunkResults.forEach((r, idx) => {
-              if (r.status === 'fulfilled') {
-                mergeRawBatch(r.value.questions);
-                reportedTotal += Number(r.value.totalQuestionsInFile) || r.value.questions.length;
-                if (r.value.totalPages) reportedPages = Math.max(reportedPages, r.value.totalPages);
-              } else {
-                // Recover any parseable questions from this chunk so no section disappears silently
-                const recoveredLocal = parsePlainQuestionsFast(batch[idx]);
-                if (recoveredLocal.length > 0) {
-                  mergeRawBatch(recoveredLocal);
-                  reportedTotal += recoveredLocal.length;
-                }
-              }
-            });
+      if (!isContinuationMode && (isTextFile || useCompactTextForPdf)) {
+        const textChunks = splitTextIntoQuestionChunks(extractedText, 4_800);
+        const chunkResults = await Promise.allSettled(
+          textChunks.map((chunk) =>
+            runExtractionPass({
+              textChunk: chunk,
+              timeoutMs: CALL_TIMEOUT_MS,
+            })
+          )
+        );
+        chunkResults.forEach((r, idx) => {
+          if (r.status === 'fulfilled') {
+            mergeRawBatch(r.value.questions);
+            if (r.value.totalQuestionsInFile && r.value.totalQuestionsInFile > reportedTotal) {
+              reportedTotal = r.value.totalQuestionsInFile;
+            }
+            if (r.value.totalPages) reportedPages = Math.max(reportedPages, r.value.totalPages);
+          } else {
+            const recoveredLocal = parsePlainQuestionsFast(textChunks[idx]);
+            if (recoveredLocal.length > 0) {
+              mergeRawBatch(recoveredLocal);
+            }
           }
-        } else {
-          const firstPass = await runExtractionPass({ textChunk: textChunks[0] });
-          mergeRawBatch(firstPass.questions);
-          reportedTotal = Number(firstPass.totalQuestionsInFile) || 0;
-          reportedPages = Number(firstPass.totalPages) || totalPages || 1;
-        }
+        });
       } else {
-        const firstPass = await runExtractionPass();
-        mergeRawBatch(firstPass.questions);
-        reportedTotal = Number(firstPass.totalQuestionsInFile) || 0;
-        reportedPages = Number(firstPass.totalPages) || totalPages || 1;
+        // Media (scanned/image PDF or photo) pass — supports multi-pass continuation from client!
+        let extraInstruction = '';
+        if (isContinuationMode) {
+          const afterCount = Math.max(0, Number(reqAfterCount) || 0);
+          const skipNums = Array.isArray(reqSkipNumbers)
+            ? reqSkipNumbers.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0).slice(-200)
+            : [];
+          const skipStems = Array.isArray(reqSkipStems)
+            ? reqSkipStems.map((s) => String(s || '').trim().slice(0, 70)).filter(Boolean).slice(-12)
+            : [];
+          const parts: string[] = [
+            `CONTINUATION PASS: We already extracted ${afterCount} question(s) from the earlier part of this document.`,
+            'Do NOT repeat any previously extracted question. Continue IMMEDIATELY from the next unread question and extract the next batch (up to ~35–45 questions).',
+          ];
+          if (skipNums.length > 0) {
+            const highest = Math.max(...skipNums);
+            parts.push(`The highest question number extracted so far is #${highest}. Start from the question right after it (or any skipped numbers).`);
+          }
+          if (skipStems.length > 0) {
+            parts.push(`Last extracted question snippets (skip these and everything before them): ${skipStems.map((s) => `"${s}"`).join(' | ')}`);
+          }
+          extraInstruction = parts.join('\n');
+        }
+        const passRes = await runExtractionPass({
+          extraInstruction: extraInstruction || undefined,
+          timeoutMs: CALL_TIMEOUT_MS,
+        });
+        mergeRawBatch(passRes.questions);
+        if (passRes.totalQuestionsInFile && passRes.totalQuestionsInFile > reportedTotal) {
+          reportedTotal = passRes.totalQuestionsInFile;
+        }
+        if (passRes.totalPages) reportedPages = Math.max(reportedPages, passRes.totalPages);
+        modelHasMore = passRes.hasMoreInDocument;
       }
 
-      let expectedTotal = Math.max(reportedTotal, rawMaxQuestionNumber);
-
-      // Run ONE continuation pass ONLY if clearly missing questions AND well within budget
-      if (
-        expectedTotal > mergedQuestions.length &&
-        Date.now() - startedAt < TIME_BUDGET_MS - 1500
-      ) {
-        const missingNums: number[] = [];
-        if (expectedTotal <= 200) {
-          for (let n = 1; n <= expectedTotal; n++) {
-            if (!seenNums.has(n)) missingNums.push(n);
-          }
-        }
-        const followUpPrompt =
-          missingNums.length > 0 && missingNums.length <= 80
-            ? `Extract ONLY missing question numbers: ${missingNums.join(', ')}. Do NOT repeat earlier questions.`
-            : `Extract ONLY questions not yet listed after #${mergedQuestions.length}.`;
-        try {
-          const remainingMs = Math.max(4_000, HARD_REQUEST_BUDGET_MS - (Date.now() - startedAt));
-          const nextPass = await runExtractionPass({
-            extraInstruction: followUpPrompt,
-            timeoutMs: Math.min(8_000, remainingMs),
-          });
-          if (nextPass.totalQuestionsInFile && nextPass.totalQuestionsInFile > reportedTotal) {
-            reportedTotal = nextPass.totalQuestionsInFile;
-            expectedTotal = Math.max(reportedTotal, rawMaxQuestionNumber);
-          }
-          mergeRawBatch(nextPass.questions);
-        } catch (contErr) {
-          console.warn('Fast continuation pass skipped:', contErr);
-        }
-      }
-
-      // If AI produced fewer questions than the local fast parser, merge any fast-parsed extras cleanly
-      if (fallbackFastParsed.length > 0 && mergedQuestions.length < fallbackFastParsed.length) {
-        for (const fp of fallbackFastParsed) {
-          const normKey = fp.question.toLowerCase().replace(/\s+/g, ' ').slice(0, 140);
+      // If local fast parser extracted extra questions that AI missed, merge them cleanly
+      if (fastResult.questions.length > 0) {
+        for (const fp of fastResult.questions) {
+          const normKey = buildQuestionDedupeKey(fp.question, fp.option_a, fp.option_b);
           if (seenKeys.has(normKey)) continue;
           seenKeys.add(normKey);
           mergedQuestions.push(fp);
         }
       }
+
+      const expectedTotal = Math.max(reportedTotal, expectedFromLocal, mergedQuestions.length);
+      const totalExtractedSoFar = (Number(reqAfterCount) || 0) + mergedQuestions.length;
+
+      // Signal client to continue scanning scanned/multi-page PDFs when more questions likely remain
+      const shouldContinueMedia =
+        !isImage &&
+        !isTextFile &&
+        !useCompactTextForPdf &&
+        mergedQuestions.length > 0 &&
+        (modelHasMore === true ||
+          (reportedTotal > 0 && totalExtractedSoFar < reportedTotal) ||
+          (modelHasMore !== false && (reportedPages > 1 || mergedQuestions.length >= 12)));
 
       mergedQuestions.sort((a, b) => a.questionNumber - b.questionNumber);
 
@@ -1503,7 +1474,7 @@ async function startServer() {
         )
         .join('\n\n');
 
-      if (mergedQuestions.length === 0 && extractedText.trim().length < 20) {
+      if (!isContinuationMode && mergedQuestions.length === 0 && extractedText.trim().length < 20) {
         res.status(422).json({
           error: isImage
             ? 'Could not find readable multiple-choice questions in this image. Make sure the photo is sharp, well-lit, and shows options A–D.'
@@ -1515,7 +1486,8 @@ async function startServer() {
       res.json({
         text: formattedText || extractedText,
         totalPages: reportedPages,
-        expectedTotal: Math.max(expectedTotal, mergedQuestions.length),
+        expectedTotal,
+        hasMore: shouldContinueMedia,
         usedAi: true,
         elapsedMs: Date.now() - startedAt,
         fileKind: isImage ? 'image' : isTextFile ? 'text' : 'pdf',
@@ -1523,17 +1495,16 @@ async function startServer() {
       });
     } catch (err) {
       console.error('Gemini file parse error:', err);
-      // Graceful zero-wait recovery for digital PDFs that already parsed locally
-      if (fallbackFastParsed.length > 0) {
+      if (fastResult.questions.length > 0) {
         res.json({
           text: extractedText,
           totalPages,
-          expectedTotal: Math.max(rawMaxQuestionNumber, fallbackFastParsed.length),
+          expectedTotal: Math.max(expectedFromLocal, fastResult.questions.length),
           usedAi: false,
           fastPath: true,
           elapsedMs: Date.now() - startedAt,
           fileKind: isPdf ? 'pdf' : 'text',
-          questions: fallbackFastParsed,
+          questions: fastResult.questions,
         });
         return;
       }

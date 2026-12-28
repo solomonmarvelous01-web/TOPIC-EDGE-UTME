@@ -95,6 +95,10 @@ import {
   downloadTemplatePdf,
   parsePastedQuestions,
 } from '../utils/pdfQuestionTools';
+import {
+  buildQuestionDedupeKey,
+  parsePlainQuestionsFast,
+} from '../utils/fastQuestionParser';
 import { getPublicSourceReference, isPlaceholderExplanation } from '../utils/explanationUtils';
 import {
   UploadDateBucket,
@@ -104,6 +108,7 @@ import {
 } from '../utils/diagramDetection';
 import { compressQuestionImage } from '../utils/imageCompress';
 import { MathText } from './MathText';
+import { QuestionEditModal } from './QuestionEditModal';
 
 interface AdminDashboardProps {
   actorEmail: string;
@@ -436,6 +441,8 @@ export function AdminDashboard({
   const [scanningDiagramsProgress, setScanningDiagramsProgress] = useState('');
   const [scanningDiagramsElapsedSec, setScanningDiagramsElapsedSec] = useState(0);
   const [qShowAll, setQShowAll] = useState(false);
+  const [qPage, setQPage] = useState(0);
+  const Q_PAGE_SIZE = 40;
   const [confirmDeleteDrafts, setConfirmDeleteDrafts] = useState(false);
   const [confirmApproveDrafts, setConfirmApproveDrafts] = useState(false);
   const [approveAllScope, setApproveAllScope] = useState<'filtered' | 'all'>('filtered');
@@ -447,6 +454,7 @@ export function AdminDashboard({
   const [singleExpBusyId, setSingleExpBusyId] = useState<string | null>(null);
   const questionsRef = useRef<Question[]>(questions);
   questionsRef.current = questions;
+  const deletedQIdsRef = useRef<Set<string>>(new Set());
   const [qActionMsg, setQActionMsg] = useState('');
   const [qFormOpen, setQFormOpen] = useState(false);
   const [exportPanelOpen, setExportPanelOpen] = useState(false);
@@ -485,6 +493,7 @@ export function AdminDashboard({
   const [bulkPasteText, setBulkPasteText] = useState('');
   const [bulkPdfBusy, setBulkPdfBusy] = useState(false);
   const [bulkPdfElapsedSec, setBulkPdfElapsedSec] = useState(0);
+  const [bulkPdfProgress, setBulkPdfProgress] = useState('');
   const [selectedPdfFile, setSelectedPdfFile] = useState<File | null>(null);
   const [pdfDragActive, setPdfDragActive] = useState(false);
   const [pdfStorageNotice, setPdfStorageNotice] = useState('');
@@ -833,6 +842,24 @@ export function AdminDashboard({
       return (b.createdAt || 0) - (a.createdAt || 0);
     });
 
+  const topicNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const t of topics) map.set(t.id, t.name);
+    return map;
+  }, [topics]);
+
+  const filteredIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const q of filteredQuestions) set.add(q.id);
+    return set;
+  }, [filteredQuestions]);
+
+  const selectedQIdSet = useMemo(() => new Set(selectedQIds), [selectedQIds]);
+
+  useEffect(() => {
+    setQPage(0);
+  }, [qFilterSubj, qFilterTopic, qFilterSource, qFilterStatus, qFilterDate, qFilterDiagram]);
+
   const filteredDraftIds = filteredQuestions
     .filter((q) => q.status !== 'approved')
     .map((q) => q.id);
@@ -842,9 +869,14 @@ export function AdminDashboard({
   const filteredMissingExpQs = filteredQuestions.filter((q) =>
     isPlaceholderExplanation(q.explanation)
   );
-  const selectedVisibleIds = selectedQIds.filter((id) =>
-    filteredQuestions.some((q) => q.id === id)
-  );
+  const selectedVisibleIds = selectedQIds.filter((id) => filteredIdSet.has(id));
+
+  const qTotalPages = Math.max(1, Math.ceil(filteredQuestions.length / Q_PAGE_SIZE));
+  const safeQPage = Math.min(qPage, qTotalPages - 1);
+  const visibleQuestionsStart = qShowAll ? 0 : safeQPage * Q_PAGE_SIZE;
+  const visibleQuestions = qShowAll
+    ? filteredQuestions
+    : filteredQuestions.slice(visibleQuestionsStart, visibleQuestionsStart + Q_PAGE_SIZE);
 
   const toggleSelectQ = (id: string) => {
     setSelectedQIds((prev) =>
@@ -996,10 +1028,12 @@ export function AdminDashboard({
             const byId = new Map(results.map((r) => [r.id, r]));
             const updates: Question[] = [];
             chunk.forEach((q) => {
+              if (deletedQIdsRef.current.has(q.id)) return;
               const hit = byId.get(q.id);
               if (!hit) return;
+              const latest = questionsRef.current.find((item) => item.id === q.id);
+              if (!latest) return;
               if (hit.diagramRequired) flaggedCount += 1;
-              const latest = questionsRef.current.find((item) => item.id === q.id) || q;
               updates.push({
                 ...latest,
                 diagramRequired: hit.diagramRequired,
@@ -1131,10 +1165,12 @@ export function AdminDashboard({
         const expMap = new Map(pairs.map((p) => [p.id, p.explanation]));
         const updatedChunk: Question[] = [];
         for (const q of chunk) {
+          if (deletedQIdsRef.current.has(q.id)) continue;
           const exp = expMap.get(q.id);
           if (exp) {
-            // Merge onto the latest state so concurrent Approve/Edit actions are never reverted.
-            const latest = questionsRef.current.find((item) => item.id === q.id) || q;
+            // Merge onto the latest existing state so concurrent Approve/Edit/Delete actions are never reverted or resurrected.
+            const latest = questionsRef.current.find((item) => item.id === q.id);
+            if (!latest) continue;
             updatedChunk.push({ ...latest, explanation: exp });
             if (singleId && q.id === singleId) {
               options?.onSingleResult?.(exp);
@@ -1474,6 +1510,7 @@ export function AdminDashboard({
       /\.(jpe?g|png|webp|gif|bmp)$/i.test(file.name);
     const uploadStartedAt = Date.now();
     setBulkPdfElapsedSec(0);
+    setBulkPdfProgress('Opening file…');
     setBulkPdfBusy(true);
     const timerId = window.setInterval(() => {
       setBulkPdfElapsedSec(Math.floor((Date.now() - uploadStartedAt) / 1000));
@@ -1506,30 +1543,22 @@ export function AdminDashboard({
           ? selectedBulkTopics.map((t) => t.name)
           : bulkSubjectTopics.map((t) => t.name);
 
-      const requestFileParse = async (forceAi: boolean) => {
+      const postParseApi = async (bodyPayload: Record<string, unknown>, timeoutMs = 42_000) => {
         const controller = new AbortController();
-        const abortId = window.setTimeout(() => controller.abort(), 32_000);
+        const abortId = window.setTimeout(() => controller.abort(), timeoutMs);
         try {
           const resp = await fetch('/api/admin/parse-pdf', {
             method: 'POST',
             headers,
             signal: controller.signal,
-            body: JSON.stringify({
-              dataUrl,
-              fileName: file.name,
-              mimeType: uploadMime,
-              subjectId: bulkSubj,
-              subjectName: subjName,
-              topics: topicNamesPayload,
-              forceAi,
-            }),
+            body: JSON.stringify(bodyPayload),
           });
           const payload = await resp.json().catch(() => ({}));
           return { resp, payload };
         } catch (fetchErr) {
           if (fetchErr instanceof Error && fetchErr.name === 'AbortError') {
             throw new Error(
-              'Reading this file took longer than 32 seconds. Please try a clearer photo or split large PDFs into smaller parts.'
+              'Reading this batch took longer than expected. Please try again or split very large scanned PDFs.'
             );
           }
           throw fetchErr;
@@ -1538,7 +1567,18 @@ export function AdminDashboard({
         }
       };
 
-      // Fast path: let server parse digital PDFs instantly (<1s) and automatically run minimal-thinking AI only if needed
+      const requestFileParse = async (forceAi: boolean) =>
+        postParseApi({
+          dataUrl,
+          fileName: file.name,
+          mimeType: uploadMime,
+          subjectId: bulkSubj,
+          subjectName: subjName,
+          topics: topicNamesPayload,
+          forceAi,
+        });
+
+      // Fast path: let server parse digital PDFs instantly (<1s) or return chunk list / first media pass
       let { resp, payload: data } = await requestFileParse(isImageFile);
       if (!resp.ok) {
         if (resp.status === 401 || resp.status === 403) {
@@ -1612,11 +1652,155 @@ export function AdminDashboard({
       let finalRows: Array<Record<string, unknown>> = [];
       let usedAiExtraction = Boolean(data.usedAi);
       let totalPages = Number(data.totalPages) || 1;
+      let expectedTotalHint = Number(data.expectedTotal) || 0;
 
-      if (Array.isArray(data.questions) && data.questions.length > 0) {
-        finalRows = buildRowsFromAiQuestions(
+      const mergeUniqueAiQuestions = (
+        target: Array<Record<string, unknown>>,
+        seen: Set<string>,
+        incoming: Array<Record<string, unknown>>
+      ): number => {
+        let added = 0;
+        for (const q of incoming) {
+          const stem = String(q.question || q.question_text || '').trim();
+          const optA = String(q.option_a || q.optionA || '').trim();
+          const optB = String(q.option_b || q.optionB || '').trim();
+          if (stem.length <= 3 || !optA || !optB) continue;
+          const key = buildQuestionDedupeKey(stem, optA, optB);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          target.push(q);
+          added += 1;
+        }
+        return added;
+      };
+
+      if (data.needsChunkedAi && Array.isArray(data.pendingChunks) && data.pendingChunks.length > 0) {
+        usedAiExtraction = true;
+        const pendingChunks = data.pendingChunks as string[];
+        const mergedAiQs: Array<Record<string, unknown>> = [];
+        const seenAiKeys = new Set<string>();
+        if (Array.isArray(data.partialQuestions) && data.partialQuestions.length > 0) {
+          mergeUniqueAiQuestions(
+            mergedAiQs,
+            seenAiKeys,
+            data.partialQuestions as Array<Record<string, unknown>>
+          );
+        }
+
+        const CHUNK_CONCURRENCY = 3;
+        let completedChunks = 0;
+        setBulkPdfProgress(
+          `Reading batch 1/${pendingChunks.length}… ${mergedAiQs.length} questions found`
+        );
+
+        for (let i = 0; i < pendingChunks.length; i += CHUNK_CONCURRENCY) {
+          const batch = pendingChunks.slice(i, i + CHUNK_CONCURRENCY);
+          const batchResults = await Promise.allSettled(
+            batch.map((chunk) =>
+              postParseApi(
+                {
+                  mode: 'text-chunk',
+                  textChunk: chunk,
+                  subjectId: bulkSubj,
+                  subjectName: subjName,
+                  topics: topicNamesPayload,
+                },
+                38_000
+              )
+            )
+          );
+          batchResults.forEach((result, idx) => {
+            completedChunks += 1;
+            if (result.status === 'fulfilled' && result.value.resp.ok) {
+              const chunkQs = Array.isArray(result.value.payload?.questions)
+                ? (result.value.payload.questions as Array<Record<string, unknown>>)
+                : [];
+              mergeUniqueAiQuestions(mergedAiQs, seenAiKeys, chunkQs);
+            } else {
+              // Recover any locally parseable questions from this chunk so no section disappears
+              const localRecovered = parsePlainQuestionsFast(batch[idx]);
+              if (localRecovered.length > 0) {
+                mergeUniqueAiQuestions(
+                  mergedAiQs,
+                  seenAiKeys,
+                  localRecovered as unknown as Array<Record<string, unknown>>
+                );
+              }
+            }
+          });
+          setBulkPdfProgress(
+            `Read ${completedChunks}/${pendingChunks.length} sections · ${mergedAiQs.length} questions found…`
+          );
+        }
+
+        expectedTotalHint = Math.max(expectedTotalHint, mergedAiQs.length);
+        finalRows = buildRowsFromAiQuestions(mergedAiQs);
+      } else if (Array.isArray(data.questions) && data.questions.length > 0) {
+        const mergedAiQs: Array<Record<string, unknown>> = [];
+        const seenAiKeys = new Set<string>();
+        mergeUniqueAiQuestions(
+          mergedAiQs,
+          seenAiKeys,
           data.questions as Array<Record<string, unknown>>
         );
+
+        // Automatically continue scanning multi-page scanned/image PDFs until ALL questions are extracted!
+        if (Boolean(data.hasMore) && !isImageFile) {
+          const MAX_MEDIA_PASSES = 24;
+          let pass = 1;
+          let keepGoing = true;
+          while (keepGoing && pass < MAX_MEDIA_PASSES) {
+            pass += 1;
+            setBulkPdfProgress(
+              `Scanning more pages (pass ${pass}) · ${mergedAiQs.length}${
+                expectedTotalHint > mergedAiQs.length ? ` / ~${expectedTotalHint}` : ''
+              } questions found…`
+            );
+            const skipNumbers = mergedAiQs
+              .map((q) => Number(q.questionNumber ?? q.question_number ?? 0))
+              .filter((n) => Number.isFinite(n) && n > 0)
+              .slice(-200);
+            const skipStems = mergedAiQs
+              .slice(-12)
+              .map((q) => String(q.question || q.question_text || '').trim().slice(0, 70))
+              .filter(Boolean);
+            try {
+              const cont = await postParseApi(
+                {
+                  mode: 'continue-media',
+                  dataUrl,
+                  fileName: file.name,
+                  mimeType: uploadMime,
+                  subjectId: bulkSubj,
+                  subjectName: subjName,
+                  topics: topicNamesPayload,
+                  afterCount: mergedAiQs.length,
+                  knownExpected: expectedTotalHint,
+                  skipNumbers,
+                  skipStems,
+                },
+                42_000
+              );
+              if (!cont.resp.ok) break;
+              const contPayload = cont.payload || {};
+              const contQs = Array.isArray(contPayload.questions)
+                ? (contPayload.questions as Array<Record<string, unknown>>)
+                : [];
+              const newlyAdded = mergeUniqueAiQuestions(mergedAiQs, seenAiKeys, contQs);
+              if (Number(contPayload.expectedTotal) > expectedTotalHint) {
+                expectedTotalHint = Number(contPayload.expectedTotal);
+              }
+              if (newlyAdded === 0) break;
+              if (expectedTotalHint > 0 && mergedAiQs.length >= expectedTotalHint) break;
+              keepGoing = Boolean(contPayload.hasMore);
+            } catch {
+              // Keep every question extracted so far rather than failing the whole upload
+              break;
+            }
+          }
+        }
+
+        finalRows = buildRowsFromAiQuestions(mergedAiQs);
       } else {
         const parsed = parsePastedQuestions(String(data.text || ''), {
           subjectName: subjName,
@@ -1628,11 +1812,13 @@ export function AdminDashboard({
           finalRows = parsed as unknown as Array<Record<string, unknown>>;
         } else if (!usedAiExtraction) {
           // Plain text didn't match standard numbering and AI hasn't run yet — ask fast AI once
+          setBulkPdfProgress('Reading layout with AI…');
           const retry = await requestFileParse(true);
           if (retry.resp.ok) {
             data = retry.payload;
             usedAiExtraction = true;
             totalPages = Number(data.totalPages) || totalPages;
+            expectedTotalHint = Number(data.expectedTotal) || expectedTotalHint;
             if (Array.isArray(data.questions) && data.questions.length > 0) {
               finalRows = buildRowsFromAiQuestions(
                 data.questions as Array<Record<string, unknown>>
@@ -1771,7 +1957,7 @@ export function AdminDashboard({
       setBulkFileName('');
       setBulkResult(null);
       setShowBulkValidPreview(false);
-      const expectedTotal = Number(data.expectedTotal) || 0;
+      const expectedTotal = Math.max(Number(data.expectedTotal) || 0, expectedTotalHint);
       const skippedCount = validationRes.failedRows.length;
       const destLabel = bulkImportAsDraft
         ? 'Question Drafts (review & click Approve All to publish live)'
@@ -1780,7 +1966,7 @@ export function AdminDashboard({
       const notes: string[] = [`${elapsedSec}s`];
       if (usedAiExtraction) notes.push('Read with AI');
       else notes.push('Fast Parse');
-      if (expectedTotal > questionsToSave.length) {
+      if (expectedTotal > questionsToSave.length + validationRes.duplicateCount) {
         notes.push(`file appears to have ~${expectedTotal} questions`);
       }
       if (validationRes.duplicateCount > 0) {
@@ -1800,7 +1986,8 @@ export function AdminDashboard({
       setQFilterDiagram('all');
       setQFilterStatus(targetStatus);
       setSelectedQIds([]);
-      setQShowAll(questionsToSave.length > 40);
+      setQShowAll(false);
+      setQPage(0);
       const missingSummaryTargets = questionsToSave.filter((q) =>
         isPlaceholderExplanation(q.explanation)
       );
@@ -1856,6 +2043,7 @@ export function AdminDashboard({
       window.clearInterval(timerId);
       setBulkPdfBusy(false);
       setBulkPdfElapsedSec(0);
+      setBulkPdfProgress('');
     }
   };
 
@@ -4378,6 +4566,7 @@ export function AdminDashboard({
                         ? [...selectedVisibleIds]
                         : filteredQuestions.map((q) => q.id);
                     if (ids.length === 0) return;
+                    for (const id of ids) deletedQIdsRef.current.add(id);
                     if (onDeleteQuestionsBatch) {
                       onDeleteQuestionsBatch(ids);
                     } else {
@@ -4453,7 +4642,8 @@ export function AdminDashboard({
                         setQFilterDiagram('all');
                       }
                       setQFilterStatus('approved');
-                      setQShowAll(ids.length > 40);
+                      setQShowAll(false);
+                      setQPage(0);
                       setQActionMsg(msg);
                     } finally {
                       setApprovingDraftsBusy(false);
@@ -4489,6 +4679,7 @@ export function AdminDashboard({
                   type="button"
                   onClick={() => {
                     const ids = [...filteredDraftIds];
+                    for (const id of ids) deletedQIdsRef.current.add(id);
                     if (onDeleteQuestionsBatch) {
                       onDeleteQuestionsBatch(ids);
                     } else {
@@ -4515,20 +4706,47 @@ export function AdminDashboard({
             <span>
               Showing{' '}
               <strong>
-                {qShowAll ? filteredQuestions.length : Math.min(100, filteredQuestions.length)}
+                {filteredQuestions.length === 0
+                  ? 0
+                  : `${visibleQuestionsStart + 1}–${visibleQuestionsStart + visibleQuestions.length}`}
               </strong>{' '}
               of <strong>{filteredQuestions.length}</strong> question
               {filteredQuestions.length === 1 ? '' : 's'}
             </span>
-            {filteredQuestions.length > 100 && (
-              <button
-                type="button"
-                onClick={() => setQShowAll((v) => !v)}
-                className="font-bold text-[#0B1F3A] underline"
-              >
-                {qShowAll ? 'Show first 100 only' : `Show all ${filteredQuestions.length}`}
-              </button>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {!qShowAll && qTotalPages > 1 && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={safeQPage === 0}
+                    onClick={() => setQPage((p) => Math.max(0, p - 1))}
+                    className="rounded border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-bold text-[#0B1F3A] hover:bg-[#F1F5F9] disabled:opacity-40"
+                  >
+                    Prev
+                  </button>
+                  <span className="text-[11px] font-semibold">
+                    Page {safeQPage + 1} / {qTotalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safeQPage >= qTotalPages - 1}
+                    onClick={() => setQPage((p) => Math.min(qTotalPages - 1, p + 1))}
+                    className="rounded border border-[#CBD5E1] bg-white px-2.5 py-1 text-[11px] font-bold text-[#0B1F3A] hover:bg-[#F1F5F9] disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
+              )}
+              {filteredQuestions.length > Q_PAGE_SIZE && (
+                <button
+                  type="button"
+                  onClick={() => setQShowAll((v) => !v)}
+                  className="font-bold text-[#0B1F3A] underline"
+                >
+                  {qShowAll ? `Paginate (${Q_PAGE_SIZE}/page)` : `Show all ${filteredQuestions.length}`}
+                </button>
+              )}
+            </div>
           </div>
 
           {qFormOpen && (
@@ -4728,12 +4946,13 @@ export function AdminDashboard({
           )}
 
           <div className="space-y-2.5">
-            {(qShowAll ? filteredQuestions : filteredQuestions.slice(0, 100)).map((q, idx) => {
-              const topicLabel = topics.find((t) => t.id === q.topicId)?.name || q.topicId;
+            {visibleQuestions.map((q, idx) => {
+              const displayIdx = visibleQuestionsStart + idx;
+              const topicLabel = topicNameById.get(q.topicId) || q.topicId;
               const uploadInfo = formatUploadDateInfo(q.createdAt, nowForDates);
               const needsDiagram = isDiagramMissing(q);
               const missingReason = needsDiagram ? getDiagramMissingReason(q) : '';
-              const isSelected = selectedQIds.includes(q.id);
+              const isSelected = selectedQIdSet.has(q.id);
               return (
                 <div
                   key={q.id}
@@ -4754,7 +4973,7 @@ export function AdminDashboard({
                   <div className="flex items-start gap-3 min-w-0 flex-1">
                     <input
                       type="checkbox"
-                      aria-label={`Select question ${idx + 1}`}
+                      aria-label={`Select question ${displayIdx + 1}`}
                       checked={isSelected}
                       onChange={() => toggleSelectQ(q.id)}
                       className="mt-1 h-4 w-4 shrink-0 accent-[#0B1F3A] cursor-pointer"
@@ -4762,7 +4981,7 @@ export function AdminDashboard({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
                         <span className="rounded bg-[#0B1F3A] px-2 py-0.5 font-mono text-[#FDE047]">
-                          #{idx + 1}
+                          #{displayIdx + 1}
                         </span>
                         <span
                           className={`inline-flex items-center gap-1 rounded px-2 py-0.5 ${
@@ -5048,9 +5267,12 @@ export function AdminDashboard({
                     <button
                       type="button"
                       onClick={() => {
+                        deletedQIdsRef.current.add(q.id);
                         onDeleteQuestion(q.id);
-                        setSelectedQIds((prev) => prev.filter((id) => id !== q.id));
-                        setQActionMsg('Deleted 1 question from the system and online database.');
+                        setSelectedQIds((prev) =>
+                          prev.includes(q.id) ? prev.filter((id) => id !== q.id) : prev
+                        );
+                        setQActionMsg('Deleted 1 question.');
                       }}
                       className="inline-flex items-center gap-1 rounded border border-red-200 px-2.5 py-1.5 text-xs font-bold text-red-600 hover:bg-red-50"
                       aria-label="Delete question"
@@ -5061,6 +5283,29 @@ export function AdminDashboard({
                 </div>
               );
             })}
+            {!qShowAll && qTotalPages > 1 && (
+              <div className="flex items-center justify-center gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={safeQPage === 0}
+                  onClick={() => setQPage((p) => Math.max(0, p - 1))}
+                  className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-bold text-[#0B1F3A] hover:bg-[#F1F5F9] disabled:opacity-40"
+                >
+                  Previous Page
+                </button>
+                <span className="text-xs font-semibold text-[#475569]">
+                  Page {safeQPage + 1} of {qTotalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safeQPage >= qTotalPages - 1}
+                  onClick={() => setQPage((p) => Math.min(qTotalPages - 1, p + 1))}
+                  className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-bold text-[#0B1F3A] hover:bg-[#F1F5F9] disabled:opacity-40"
+                >
+                  Next Page
+                </button>
+              </div>
+            )}
             {filteredQuestions.length === 0 && (
               <div className="rounded-xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-8 text-center space-y-3">
                 <div className="text-xs font-semibold text-[#475569]">
@@ -5572,7 +5817,8 @@ export function AdminDashboard({
                             <Upload className="h-3.5 w-3.5" />
                           )}
                           {bulkPdfBusy
-                            ? `Reading File... ${bulkPdfElapsedSec > 0 ? `${bulkPdfElapsedSec}s` : ''}`
+                            ? bulkPdfProgress ||
+                              `Reading File... ${bulkPdfElapsedSec > 0 ? `${bulkPdfElapsedSec}s` : ''}`
                             : 'Upload & Read Questions'}
                         </button>
                       </div>
@@ -7726,214 +7972,23 @@ export function AdminDashboard({
 
       {/* Diagram View / Replace / Delete / Missing Upload Modal */}
       {editingQ && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-          onClick={() => setEditingQ(null)}
-        >
-          <div
-            className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl bg-white p-5 sm:p-6 shadow-2xl space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-2 border-b border-[#E2E8F0] pb-3">
-              <h3 className="font-display text-base font-bold text-[#0B1F3A]">
-                Edit Question Details
-              </h3>
-              <button
-                type="button"
-                onClick={() => setEditingQ(null)}
-                className="rounded-lg border border-[#CBD5E1] p-1.5 text-[#475569] hover:bg-[#F1F5F9]"
-                aria-label="Close edit modal"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="grid gap-3 sm:grid-cols-3">
-              <select
-                value={editingQ.subjectId}
-                onChange={(e) => {
-                  const sid = e.target.value as SubjectId;
-                  const firstTopic = topics.find((t) => t.subjectId === sid);
-                  setEditingQ((prev) =>
-                    prev
-                      ? { ...prev, subjectId: sid, topicId: firstTopic?.id || prev.topicId }
-                      : prev
-                  );
-                }}
-                className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs font-semibold"
-              >
-                {subjects.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={editingQ.topicId}
-                onChange={(e) =>
-                  setEditingQ((prev) => (prev ? { ...prev, topicId: e.target.value } : prev))
-                }
-                className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs font-semibold"
-              >
-                {topics
-                  .filter((t) => t.subjectId === editingQ.subjectId)
-                  .sort((a, b) => a.order - b.order)
-                  .map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.order}. {t.name}
-                    </option>
-                  ))}
-              </select>
-              <select
-                value={editingQ.status}
-                onChange={(e) =>
-                  setEditingQ((prev) =>
-                    prev ? { ...prev, status: e.target.value as QuestionStatus } : prev
-                  )
-                }
-                className="rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs font-semibold"
-              >
-                <option value="draft">Draft (Awaiting Review)</option>
-                <option value="approved">Approved (Live)</option>
-                <option value="rejected">Rejected</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-[11px] font-bold uppercase text-[#475569] mb-1">
-                Question Text
-              </label>
-              <textarea
-                rows={3}
-                value={editingQ.text}
-                onChange={(e) =>
-                  setEditingQ((prev) => (prev ? { ...prev, text: e.target.value } : prev))
-                }
-                className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm"
-              />
-            </div>
-            <div className="grid gap-2.5 sm:grid-cols-2">
-              {(['A', 'B', 'C', 'D'] as OptionKey[]).map((k) => (
-                <div key={k}>
-                  <label className="block text-[11px] font-bold text-[#475569] mb-1">
-                    Option {k}
-                  </label>
-                  <input
-                    value={editingQ.options?.[k] || ''}
-                    onChange={(e) =>
-                      setEditingQ((prev) =>
-                        prev
-                          ? { ...prev, options: { ...prev.options, [k]: e.target.value } }
-                          : prev
-                      )
-                    }
-                    className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs"
-                  />
-                </div>
-              ))}
-            </div>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className="block text-[11px] font-bold text-[#475569] mb-1">
-                  Correct Answer
-                </label>
-                <select
-                  value={editingQ.correctAnswer}
-                  onChange={(e) =>
-                    setEditingQ((prev) =>
-                      prev ? { ...prev, correctAnswer: e.target.value as OptionKey } : prev
-                    )
-                  }
-                  className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs font-semibold"
-                >
-                  {(['A', 'B', 'C', 'D'] as OptionKey[]).map((k) => (
-                    <option key={k} value={k}>
-                      Option {k}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-[11px] font-bold text-[#475569] mb-1">
-                  Exam Year (Optional)
-                </label>
-                <input
-                  value={editingQ.examYear ?? ''}
-                  onChange={(e) => {
-                    const digits = e.target.value.replace(/[^0-9]/g, '').slice(0, 4);
-                    setEditingQ((prev) =>
-                      prev ? { ...prev, examYear: digits ? Number(digits) : null } : prev
-                    );
-                  }}
-                  placeholder="e.g. 2023"
-                  className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs"
-                />
-              </div>
-            </div>
-            <div>
-              <div className="mb-1 flex items-center justify-between gap-2">
-                <label className="block text-[11px] font-bold text-[#475569]">
-                  Summary Explanation
-                </label>
-                <button
-                  type="button"
-                  disabled={singleExpBusyId === editingQ.id || !editingQ.text.trim()}
-                  onClick={() =>
-                    void handleGenerateExplanationsForList(
-                      [editingQ],
-                      editingQ.id,
-                      undefined,
-                      {
-                        onSingleResult: (exp) =>
-                          setEditingQ((prev) =>
-                            prev && prev.id === editingQ.id ? { ...prev, explanation: exp } : prev
-                          ),
-                      }
-                    )
-                  }
-                  className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] bg-[#EEF2F7] px-2.5 py-1 text-[11px] font-bold text-[#0B1F3A] hover:bg-[#E2E8F0] disabled:opacity-60"
-                >
-                  <Sparkles className="h-3 w-3" />
-                  {singleExpBusyId === editingQ.id ? 'Writing…' : 'Auto-Write Summary'}
-                </button>
-              </div>
-              <textarea
-                rows={3}
-                value={editingQ.explanation}
-                placeholder="Brief 1–2 sentence summary explaining why the correct answer is right..."
-                onChange={(e) =>
-                  setEditingQ((prev) => (prev ? { ...prev, explanation: e.target.value } : prev))
-                }
-                className="w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-xs"
-              />
-            </div>
-            <div className="flex items-center justify-end gap-2 border-t border-[#E2E8F0] pt-3">
-              <button
-                type="button"
-                onClick={() => setEditingQ(null)}
-                className="rounded-lg border border-[#CBD5E1] bg-white px-4 py-2 text-xs font-bold text-[#0B1F3A]"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  if (!editingQ.text.trim()) return;
-                  onUpsertQuestion({
-                    ...editingQ,
-                    text: editingQ.text.trim(),
-                    explanation:
-                      editingQ.explanation.trim() ||
-                      `Correct answer is ${editingQ.correctAnswer}.`,
-                  });
-                  setEditingQ(null);
-                  setQActionMsg('Saved question updates!');
-                }}
-                className="rounded-lg bg-[#0B1F3A] px-4 py-2 text-xs font-bold text-[#FDE047] hover:bg-[#132E54]"
-              >
-                Save Changes
-              </button>
-            </div>
-          </div>
-        </div>
+        <QuestionEditModal
+          question={editingQ}
+          subjects={subjects}
+          topics={topics}
+          singleExpBusyId={singleExpBusyId}
+          onClose={() => setEditingQ(null)}
+          onSave={(updated) => {
+            onUpsertQuestion(updated);
+            setEditingQ(null);
+            setQActionMsg('Saved question updates!');
+          }}
+          onAutoWriteSummary={(draft, onResult) => {
+            void handleGenerateExplanationsForList([draft], draft.id, undefined, {
+              onSingleResult: onResult,
+            });
+          }}
+        />
       )}
 
       {diagramModalQ && (() => {

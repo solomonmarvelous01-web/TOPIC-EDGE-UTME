@@ -527,25 +527,28 @@ export default function App() {
   // Persist local state — including non-admin student offline snapshot so purchased subjects stay unlocked offline!
   // Admin privileges are NEVER cached offline and always require live verified Auth + PIN.
   useEffect(() => {
-    try {
-      const offlineStudent =
-        user && user.role !== 'admin' ? user : null;
-      const payload: PersistedState = {
-        subjects,
-        topics,
-        questions,
-        payments,
-        entitlements,
-        attempts,
-        notifications,
-        auditLogs,
-        settings,
-        localUser: offlineStudent,
-      };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
-    } catch {
-      // ignore quota errors
-    }
+    const timer = window.setTimeout(() => {
+      try {
+        const offlineStudent =
+          user && user.role !== 'admin' ? user : null;
+        const payload: PersistedState = {
+          subjects,
+          topics,
+          questions,
+          payments,
+          entitlements,
+          attempts,
+          notifications,
+          auditLogs,
+          settings,
+          localUser: offlineStudent,
+        };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      } catch {
+        // ignore quota errors
+      }
+    }, 600);
+    return () => window.clearTimeout(timer);
   }, [
     subjects,
     topics,
