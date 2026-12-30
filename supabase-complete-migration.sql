@@ -707,6 +707,7 @@ create table if not exists public.group_messages (
   file_name text,
   file_mime text,
   file_size_bytes bigint,
+  reactions jsonb not null default '{}'::jsonb,
   created_at timestamptz not null default now()
 );
 
@@ -717,6 +718,8 @@ alter table public.group_messages add column if not exists media_url text;
 alter table public.group_messages add column if not exists file_name text;
 alter table public.group_messages add column if not exists file_mime text;
 alter table public.group_messages add column if not exists file_size_bytes bigint;
+alter table public.group_messages add column if not exists reactions jsonb not null default '{}'::jsonb;
+-- After adding the column in Supabase SQL Editor, run: notify pgrst, 'reload schema';
 
 create index if not exists idx_group_messages_group_created on public.group_messages (group_id, created_at asc);
 

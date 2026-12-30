@@ -10,6 +10,7 @@ import {
   Lock,
   Play,
   RotateCcw,
+  Shuffle,
   Trophy,
   Unlock,
 } from 'lucide-react';
@@ -60,6 +61,14 @@ export function FullMockExam({
   const [timeLeftSec, setTimeLeftSec] = useState(TOTAL_MOCK_SECONDS);
   const [calcOpen, setCalcOpen] = useState(false);
   const [showConfirmSubmit, setShowConfirmSubmit] = useState(false);
+  const [shuffleOn, setShuffleOn] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('topicedge_cbt_shuffle');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
 
   const [paperBySubject, setPaperBySubject] = useState<Record<string, Question[]>>({});
   const [answers, setAnswers] = useState<Record<string, OptionKey>>({});
@@ -103,7 +112,8 @@ export function FullMockExam({
     const paper: Record<string, Question[]> = {};
     for (const sid of selectedIds) {
       const target = sid === 'english' ? 60 : 40; // Official JAMB distribution: 60 Eng + 40x3 = 180
-      const pool = shuffle(availableBySubject[sid] || []);
+      const base = availableBySubject[sid] || [];
+      const pool = shuffleOn ? shuffle(base) : [...base];
       paper[sid] = pool.slice(0, target);
     }
     setPaperBySubject(paper);
@@ -326,14 +336,35 @@ export function FullMockExam({
               )}
             </div>
 
-            <button
-              type="button"
-              disabled={selectedIds.length !== 4 || totalAvailable === 0}
-              onClick={startMock}
-              className="inline-flex items-center gap-2 rounded-xl bg-[#0B1F3A] px-6 py-3 text-sm font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
-            >
-              <Play className="h-4 w-4" /> Start 4-Subject Mock
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="inline-flex items-center gap-2 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-bold text-[#0B1F3A] cursor-pointer hover:border-[#D4A017]">
+                <input
+                  type="checkbox"
+                  checked={shuffleOn}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setShuffleOn(next);
+                    try {
+                      window.localStorage.setItem('topicedge_cbt_shuffle', String(next));
+                    } catch {
+                      // ignore storage errors
+                    }
+                  }}
+                  className="h-4 w-4 rounded border-[#CBD5E1] text-[#0B1F3A]"
+                />
+                <Shuffle className="h-3.5 w-3.5 text-[#B45309]" />
+                Shuffle Questions
+              </label>
+
+              <button
+                type="button"
+                disabled={selectedIds.length !== 4 || totalAvailable === 0}
+                onClick={startMock}
+                className="inline-flex items-center gap-2 rounded-xl bg-[#0B1F3A] px-6 py-3 text-sm font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
+              >
+                <Play className="h-4 w-4" /> Start 4-Subject Mock
+              </button>
+            </div>
           </div>
         </div>
       </div>

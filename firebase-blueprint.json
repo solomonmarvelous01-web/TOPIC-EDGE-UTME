@@ -281,6 +281,43 @@
         "submittedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "studentName", "phoneMasked", "selectedSubjects", "scoreOver400", "correct", "wrong", "unanswered", "total", "timeUsedSec", "subjectScores", "submittedAt"]
+    },
+    "JambNovel": {
+      "title": "JambNovel",
+      "description": "Official JAMB recommended novel with cover image and chapter metadata list.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "author": { "type": "string", "maxLength": 120 },
+        "examYear": { "type": "string", "maxLength": 40 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "coverUrl": { "type": "string", "maxLength": 150000 },
+        "status": { "type": "string", "enum": ["draft", "published"] },
+        "chapters": { "type": "array" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "title", "author", "examYear", "description", "coverUrl", "status", "chapters", "createdAt", "updatedAt"]
+    },
+    "JambNovelChapter": {
+      "title": "JambNovelChapter",
+      "description": "Full verbatim text of an uploaded JAMB novel chapter.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "novelId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chapterNumber": { "type": "number" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "summary": { "type": "string", "maxLength": 1500 },
+        "wordCount": { "type": "number" },
+        "sourceFileName": { "type": "string", "maxLength": 200 },
+        "status": { "type": "string", "enum": ["draft", "published"] },
+        "content": { "type": "string", "maxLength": 900000 },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "novelId", "chapterNumber", "title", "summary", "wordCount", "status", "content", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -343,6 +380,14 @@
     "/weekly_competitions/{roundId}/entries/{userId}": {
       "schema": { "$ref": "CompetitionEntry" },
       "description": "One immutable competition attempt per student per weekly round."
+    },
+    "/jamb_novels/{novelId}": {
+      "schema": { "$ref": "JambNovel" },
+      "description": "Persistent cloud-stored JAMB recommended novels with cover image and chapter index."
+    },
+    "/jamb_novels/{novelId}/chapters/{chapterId}": {
+      "schema": { "$ref": "JambNovelChapter" },
+      "description": "Persistent verbatim chapter text for each uploaded JAMB novel."
     }
   }
 }

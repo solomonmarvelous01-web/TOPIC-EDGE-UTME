@@ -214,6 +214,13 @@ export interface GroupMember {
   joinedAt: number;
 }
 
+export interface GroupMessageReaction {
+  uid: string;
+  name: string;
+  photoUrl?: string;
+  reactedAt?: number;
+}
+
 export interface GroupMessage {
   id: string;
   groupId: string;
@@ -230,6 +237,7 @@ export interface GroupMessage {
   fileName?: string;
   fileMime?: string;
   fileSizeBytes?: number;
+  reactions?: Record<string, GroupMessageReaction[]>;
   createdAt: number;
 }
 

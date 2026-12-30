@@ -587,6 +587,15 @@ export const INITIAL_TOPICS: Topic[] = [
     order: 10,
     isFree: false,
   },
+  {
+    id: 'eng-novel',
+    subjectId: 'english',
+    name: 'JAMB Novel',
+    description: 'Chapter-by-chapter comprehension, character analysis, themes, literary devices, synonyms, antonyms, and contextual vocabulary from the recommended JAMB UTME novel.',
+    subtopics: ['Chapter Comprehension', 'Vocabulary & Synonyms', 'Antonyms & Idioms', 'Characters & Themes'],
+    order: 11,
+    isFree: false,
+  },
 
   // ---------- MATHEMATICS (15 JAMB syllabus topics; 2 free starter topics) ----------
   {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { type MouseEvent as ReactMouseEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Ban,
@@ -29,6 +29,7 @@ import {
   Send,
   ShieldAlert,
   ShieldCheck,
+  SmilePlus,
   Sparkles,
   Square,
   Star,
@@ -97,9 +98,11 @@ import {
   supabaseFetchUsersDirectory,
   supabaseSendGroupMessage,
   supabaseStartLiveSession,
+  supabaseToggleGroupMessageReaction,
   supabaseUpdateGroupMemberStatus,
   supabaseUpdateLiveListeners,
   supabaseUploadGroupMedia,
+  toggleReactionMap,
 } from '../lib/supabase';
 import { useOnlineStatus } from '../hooks/usePWA';
 import { getInitials } from '../utils/profileImage';
@@ -140,6 +143,17 @@ const SUBJECT_LABELS: Record<StudyGroupSubject, string> = {
 const MAX_VOICE_NOTE_SECONDS = 20 * 60; // 20 minutes maximum per voice note
 const MAX_LISTENERS = 200;
 const OWNER_ADMIN_EMAIL = 'solomonmarvelous01@gmail.com';
+const VOICE_REACTION_OPTIONS: Array<{ emoji: string; label: string }> = [
+  { emoji: '❤️', label: 'Love' },
+  { emoji: '🔥', label: 'Fire · Getting hot' },
+  { emoji: '😡', label: 'Angry' },
+  { emoji: '👍', label: 'Like' },
+  { emoji: '👏', label: 'Clap' },
+  { emoji: '😂', label: 'Laugh' },
+];
+const REACTION_LABEL_BY_EMOJI: Record<string, string> = Object.fromEntries(
+  VOICE_REACTION_OPTIONS.map((opt) => [opt.emoji, opt.label])
+);
 
 function formatBytesShort(bytes?: number): string {
   if (!bytes || bytes <= 0) return '';
@@ -547,6 +561,10 @@ export function StudyChatPage({
   }, [rawGroups, sbGroups, supabaseLiveSessions, endedLiveIds, user?.uid]);
   const [groupCounts, setGroupCounts] = useState<Record<string, number>>({});
   const [viewersModalMsg, setViewersModalMsg] = useState<GroupMessage | null>(null);
+  const [reactionsModalMsgId, setReactionsModalMsgId] = useState<string | null>(null);
+  const [reactionsModalTab, setReactionsModalTab] = useState<string>('all');
+  const [openReactionMsgId, setOpenReactionMsgId] = useState<string | null>(null);
+  const [reactingMsgId, setReactingMsgId] = useState<string | null>(null);
   const lastSeenWriteRef = useRef<number>(0);
 
   // Live subscription to weekly Saturday competition rounds (for winner banner + Competition tab)
@@ -661,6 +679,84 @@ export function StudyChatPage({
   const showNotice = (type: 'ok' | 'err', msg: string) => {
     setNotice({ type, msg });
     window.setTimeout(() => setNotice(null), 5000);
+  };
+
+  useEffect(() => {
+    if (!openReactionMsgId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenReactionMsgId(null);
+    };
+    const onDocClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-reaction-scope="true"]')) return;
+      setOpenReactionMsgId(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('mousedown', onDocClick);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('mousedown', onDocClick);
+    };
+  }, [openReactionMsgId]);
+
+  const handleToggleMessageReaction = async (msg: GroupMessage, emoji: string) => {
+    if (!activeGroup) return;
+    if (!user?.uid) {
+      showNotice('err', 'Please sign in to react to student voice notes and messages.');
+      onRequireLogin();
+      return;
+    }
+    if (!isSupabaseConfigured) {
+      showNotice('err', 'Supabase Cloud is not configured, so reactions cannot be saved permanently.');
+      return;
+    }
+    if (reactingMsgId === msg.id) return;
+
+    const prevReactions = msg.reactions;
+    const myDisplayName = (user.fullName || '').trim() || 'Student';
+    const nextOptimistic = toggleReactionMap(prevReactions, emoji, {
+      uid: user.uid,
+      name: myDisplayName,
+      photoUrl: user.photoUrl,
+    });
+    const cleanedOptimistic =
+      Object.keys(nextOptimistic).length > 0 ? nextOptimistic : undefined;
+
+    setOpenReactionMsgId(null);
+    setReactingMsgId(msg.id);
+    setSbMessages((prev) => {
+      const exists = prev.some((x) => x.id === msg.id);
+      if (exists) {
+        return prev.map((x) => (x.id === msg.id ? { ...x, reactions: cleanedOptimistic } : x));
+      }
+      return [...prev, { ...msg, reactions: cleanedOptimistic }];
+    });
+
+    const res = await supabaseToggleGroupMessageReaction({
+      groupId: activeGroup.id,
+      messageId: msg.id,
+      emoji,
+      userId: user.uid,
+      userName: myDisplayName,
+      userPhotoUrl: user.photoUrl,
+      currentReactions: prevReactions,
+    });
+    setReactingMsgId(null);
+
+    if (!res.ok) {
+      // Roll back optimistic reaction so UI always reflects true Supabase Cloud state
+      setSbMessages((prev) =>
+        prev.map((x) => (x.id === msg.id ? { ...x, reactions: prevReactions } : x))
+      );
+      showNotice('err', res.error || 'Could not save reaction to Supabase Cloud.');
+      return;
+    }
+
+    const serverReactions =
+      res.reactions && Object.keys(res.reactions).length > 0 ? res.reactions : undefined;
+    setSbMessages((prev) =>
+      prev.map((x) => (x.id === msg.id ? { ...x, reactions: serverReactions } : x))
+    );
   };
 
   // Support group invite links (?group=<id>&invUid=<uid>&invName=<name>)
@@ -2547,7 +2643,7 @@ export function StudyChatPage({
                 No messages yet. Say hello, ask a JAMB question, or send a voice note!
               </div>
             ) : (
-              messages.map((m) => {
+              messages.map((m, msgIdx) => {
                 const isMine = user?.uid === m.senderUid;
                 const isTrueOwnerMsg = ownerAdminUids.has(m.senderUid);
                 const isOfficialMsg = Boolean(isOfficialGroup && isTrueOwnerMsg);
@@ -2568,6 +2664,17 @@ export function StudyChatPage({
                   (r) => r.uid !== m.senderUid && r.lastSeenAt >= m.createdAt
                 );
                 const seenCount = viewers.length;
+                const reactionEntries = Object.entries(m.reactions || {}).filter(
+                  ([, uids]) => Array.isArray(uids) && uids.length > 0
+                );
+                const isReactionPickerOpen = openReactionMsgId === m.id;
+                const handleBubbleTapToReact = (e: ReactMouseEvent<HTMLDivElement>) => {
+                  const target = e.target as HTMLElement | null;
+                  if (target?.closest('button, audio, a, input, textarea, [data-reaction-picker="true"]')) {
+                    return;
+                  }
+                  setOpenReactionMsgId((prev) => (prev === m.id ? null : m.id));
+                };
                 return (
                   <div
                     key={m.id}
@@ -2582,14 +2689,54 @@ export function StudyChatPage({
                       size="xs"
                     />
                     <div
-                      className={`max-w-[82%] sm:max-w-[70%] rounded-2xl px-3.5 py-2.5 shadow-sm ${
+                      data-reaction-scope="true"
+                      onClick={handleBubbleTapToReact}
+                      title={
+                        m.type === 'voice'
+                          ? 'Tap this voice note to react'
+                          : 'Tap to react'
+                      }
+                      className={`relative max-w-[82%] sm:max-w-[70%] rounded-2xl px-3.5 py-2.5 shadow-sm cursor-pointer transition ${
                         isMine
                           ? 'bg-[#0B1F3A] text-white rounded-tr-sm'
                           : isOfficialMsg
                           ? 'bg-[#FFFDF5] border border-[#D4A017] text-[#0B1F3A] rounded-tl-sm'
                           : 'bg-white border border-[#E2E8F0] text-[#0B1F3A] rounded-tl-sm'
-                      }`}
+                      } ${isReactionPickerOpen ? 'ring-2 ring-[#D4A017]/60' : ''}`}
                     >
+                      {isReactionPickerOpen && (
+                        <div
+                          data-reaction-picker="true"
+                          className={`absolute z-30 flex items-center gap-1 rounded-full border border-[#CBD5E1] bg-white px-2 py-1 shadow-lg ${
+                            msgIdx === 0 ? 'top-2' : '-top-11'
+                          } ${isMine ? 'right-0' : 'left-0'}`}
+                        >
+                          {VOICE_REACTION_OPTIONS.map((opt) => {
+                            const reacted = Boolean(
+                              user?.uid &&
+                                m.reactions?.[opt.emoji]?.some((entry) => entry.uid === user.uid)
+                            );
+                            return (
+                              <button
+                                key={opt.emoji}
+                                type="button"
+                                disabled={reactingMsgId === m.id}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleToggleMessageReaction(m, opt.emoji);
+                                }}
+                                title={opt.label}
+                                aria-label={opt.label}
+                                className={`flex h-8 w-8 items-center justify-center rounded-full text-lg leading-none transition hover:scale-125 hover:bg-amber-50 active:scale-95 ${
+                                  reacted ? 'bg-amber-100 ring-1 ring-amber-400' : ''
+                                }`}
+                              >
+                                {opt.emoji}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                       <div className="flex flex-wrap items-center gap-1.5 text-[10px] mb-1">
                         <span
                           className={`font-bold ${
@@ -2755,12 +2902,133 @@ export function StudyChatPage({
                         </p>
                       )}
 
-                      {/* WhatsApp-Style Read Receipt Row: 1 tick (sent) / 2 ticks (seen) + clickable round count circle */}
+                      {/* Saved Supabase Cloud Emoji Reactions + Visible Reactor Names */}
+                      {reactionEntries.length > 0 && (() => {
+                        const getReactorLabel = (entry: { uid: string; name: string }) => {
+                          if (user?.uid && entry.uid === user.uid) return 'You';
+                          const isOfficialReactor = Boolean(
+                            isOfficialGroup && ownerAdminUids.has(entry.uid)
+                          );
+                          return resolveParticipantName(
+                            entry.uid,
+                            entry.name,
+                            isOfficialReactor
+                          );
+                        };
+                        const allNamedReactors: Array<{
+                          uid: string;
+                          emoji: string;
+                          displayName: string;
+                        }> = [];
+                        for (const [emoji, list] of reactionEntries) {
+                          for (const entry of list) {
+                            allNamedReactors.push({
+                              uid: entry.uid,
+                              emoji,
+                              displayName: getReactorLabel(entry),
+                            });
+                          }
+                        }
+                        const uniqueNames = Array.from(
+                          new Set(allNamedReactors.map((r) => r.displayName))
+                        );
+                        const previewNames = uniqueNames.slice(0, 3).join(', ');
+                        const extraCount = Math.max(0, uniqueNames.length - 3);
+                        const totalReactionCount = allNamedReactors.length;
+                        return (
+                          <div className="mt-2 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1">
+                              {reactionEntries.map(([emoji, list]) => {
+                                const hasReacted = Boolean(
+                                  user?.uid && list.some((entry) => entry.uid === user.uid)
+                                );
+                                const label = REACTION_LABEL_BY_EMOJI[emoji] || 'Reaction';
+                                const namesList = list.map(getReactorLabel).join(', ');
+                                return (
+                                  <button
+                                    key={emoji}
+                                    type="button"
+                                    disabled={reactingMsgId === m.id}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleToggleMessageReaction(m, emoji);
+                                    }}
+                                    title={`${label} · ${namesList} — tap to toggle yours`}
+                                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-bold transition hover:scale-105 active:scale-95 ${
+                                      hasReacted
+                                        ? isMine
+                                          ? 'border-[#FDE047] bg-[#FDE047]/20 text-[#FDE047]'
+                                          : 'border-amber-400 bg-amber-50 text-[#0B1F3A]'
+                                        : isMine
+                                        ? 'border-white/20 bg-white/10 text-white hover:bg-white/20'
+                                        : 'border-[#E2E8F0] bg-[#F8FAFC] text-[#334155] hover:bg-slate-100'
+                                    }`}
+                                  >
+                                    <span className="text-xs leading-none">{emoji}</span>
+                                    <span className="tabular-nums">{list.length}</span>
+                                  </button>
+                                );
+                              })}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setReactionsModalTab('all');
+                                  setReactionsModalMsgId(m.id);
+                                }}
+                                title="See names of everyone who reacted"
+                                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
+                                  isMine
+                                    ? 'text-[#FDE047] hover:bg-white/10'
+                                    : 'text-[#0B1F3A] hover:bg-amber-50'
+                                }`}
+                              >
+                                <Users className="h-3 w-3" />
+                                <span>See names ({totalReactionCount})</span>
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setReactionsModalTab('all');
+                                setReactionsModalMsgId(m.id);
+                              }}
+                              className={`block max-w-full truncate text-left text-[10px] leading-snug hover:underline ${
+                                isMine ? 'text-slate-300' : 'text-[#64748B]'
+                              }`}
+                              title="Tap to view everyone who reacted"
+                            >
+                              Reacted by <span className="font-semibold">{previewNames}</span>
+                              {extraCount > 0 ? ` +${extraCount} more` : ''}
+                            </button>
+                          </div>
+                        );
+                      })()}
+
+                      {/* WhatsApp-Style Read Receipt Row: React trigger + 1 tick (sent) / 2 ticks (seen) + clickable round count circle */}
                       <div
-                        className={`mt-1.5 pt-1 border-t flex items-center justify-end gap-1.5 ${
+                        className={`mt-1.5 pt-1 border-t flex items-center justify-between gap-2 ${
                           isMine ? 'border-white/10' : 'border-slate-100'
                         }`}
                       >
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setOpenReactionMsgId((prev) => (prev === m.id ? null : m.id));
+                          }}
+                          title="React with Love, Fire, Angry or more"
+                          className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold transition ${
+                            isMine
+                              ? 'text-slate-300 hover:bg-white/10 hover:text-[#FDE047]'
+                              : 'text-[#64748B] hover:bg-amber-50 hover:text-[#0B1F3A]'
+                          }`}
+                        >
+                          <SmilePlus className="h-3.5 w-3.5" />
+                          <span>React</span>
+                        </button>
+                        <div className="flex items-center gap-1.5">
                         <span
                           className={`inline-flex items-center gap-0.5 text-[10px] font-semibold ${
                             seenCount > 0
@@ -2795,6 +3063,7 @@ export function StudyChatPage({
                         >
                           {seenCount}
                         </button>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -3590,6 +3859,148 @@ export function StudyChatPage({
                             </div>
                           </div>
                           <CheckCheck className="h-4 w-4 text-emerald-600 shrink-0" />
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Who Reacted Modal — Shows names, avatars, and emojis saved in Supabase Cloud */}
+        {reactionsModalMsgId && (() => {
+          const targetMsg = messages.find((x) => x.id === reactionsModalMsgId) || null;
+          if (!targetMsg) return null;
+          const entries = Object.entries(targetMsg.reactions || {}).filter(
+            ([, list]) => Array.isArray(list) && list.length > 0
+          );
+          const flattened = entries.flatMap(([emoji, list]) =>
+            list.map((entry) => ({
+              key: `${emoji}-${entry.uid}`,
+              emoji,
+              uid: entry.uid,
+              rawName: entry.name,
+              photoUrl:
+                entry.photoUrl ||
+                members.find((mem) => mem.uid === entry.uid)?.photoUrl,
+              reactedAt: entry.reactedAt,
+            }))
+          );
+          const visibleRows =
+            reactionsModalTab === 'all'
+              ? flattened
+              : flattened.filter((row) => row.emoji === reactionsModalTab);
+          const sortedRows = [...visibleRows].sort(
+            (a, b) => (b.reactedAt || 0) - (a.reactedAt || 0)
+          );
+          return (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-sm"
+              onClick={() => setReactionsModalMsgId(null)}
+            >
+              <div
+                className="w-full max-w-sm rounded-2xl border border-[#CBD5E1] bg-white p-5 shadow-2xl space-y-4"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-base font-extrabold text-[#0B1F3A] inline-flex items-center gap-1.5">
+                      <SmilePlus className="h-4 w-4 text-[#D4A017]" />
+                      Who Reacted ({flattened.length})
+                    </h2>
+                    <p className="text-[11px] text-[#64748B] truncate max-w-[260px]">
+                      {targetMsg.type === 'voice'
+                        ? `Voice note (${formatDuration(targetMsg.audioDurationSec || 0)})`
+                        : targetMsg.text || 'Message'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setReactionsModalMsgId(null)}
+                    className="p-1 text-[#64748B] hover:text-[#0B1F3A]"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                {entries.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 border-b border-[#E2E8F0] pb-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setReactionsModalTab('all')}
+                      className={`rounded-full px-2.5 py-1 text-[11px] font-bold transition ${
+                        reactionsModalTab === 'all'
+                          ? 'bg-[#0B1F3A] text-[#FDE047]'
+                          : 'bg-[#F8FAFC] text-[#475569] hover:bg-slate-100'
+                      }`}
+                    >
+                      All ({flattened.length})
+                    </button>
+                    {entries.map(([emoji, list]) => (
+                      <button
+                        key={emoji}
+                        type="button"
+                        onClick={() => setReactionsModalTab(emoji)}
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold transition ${
+                          reactionsModalTab === emoji
+                            ? 'bg-[#0B1F3A] text-[#FDE047]'
+                            : 'bg-[#F8FAFC] text-[#475569] hover:bg-slate-100'
+                        }`}
+                      >
+                        <span className="text-xs leading-none">{emoji}</span>
+                        <span className="tabular-nums">{list.length}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {sortedRows.length === 0 ? (
+                  <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-6 text-center text-xs text-[#64748B]">
+                    No reactions yet.
+                  </div>
+                ) : (
+                  <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+                    {sortedRows.map((r) => {
+                      const isMe = Boolean(user?.uid && r.uid === user.uid);
+                      const rIsOfficial = Boolean(
+                        isOfficialGroup && ownerAdminUids.has(r.uid)
+                      );
+                      const rName = isMe
+                        ? user?.fullName?.trim() || r.rawName || 'You'
+                        : resolveParticipantName(r.uid, r.rawName, rIsOfficial);
+                      const rLabel = REACTION_LABEL_BY_EMOJI[r.emoji] || 'Reaction';
+                      return (
+                        <div
+                          key={r.key}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-[#E2E8F0] px-3 py-2"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <Avatar name={rName} photoUrl={r.photoUrl} size="xs" />
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-[#0B1F3A] truncate inline-flex items-center gap-1">
+                                <span>{rName}</span>
+                                {isMe && (
+                                  <span className="rounded bg-amber-100 px-1 py-0.2 text-[9px] font-bold text-amber-900">
+                                    You
+                                  </span>
+                                )}
+                                {rIsOfficial && (
+                                  <span className="inline-flex items-center text-[#D4A017]">
+                                    <StarIcons count={3} />
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-[#64748B]">
+                                {rLabel}
+                                {r.reactedAt ? ` · ${formatTime(r.reactedAt)}` : ''}
+                              </div>
+                            </div>
+                          </div>
+                          <span className="text-xl leading-none shrink-0" title={rLabel}>
+                            {r.emoji}
+                          </span>
                         </div>
                       );
                     })}

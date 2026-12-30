@@ -16,10 +16,25 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { JambNovel, JambNovelChapterMeta, JambNovelStatus } from '../types';
+import { JambNovel, JambNovelChapter, JambNovelChapterMeta, JambNovelStatus, Question } from '../types';
 import { optimizeImageForUpload } from '../utils/imageOptimize';
-import { getAuthIdToken } from '../lib/firebase';
+import { auth, getAuthIdToken, isBootstrappedAdminEmail } from '../lib/firebase';
 import { isSupabaseConfigured, supabaseGetValidAccessToken } from '../lib/supabase';
+import {
+  deleteChapterFromFirestore,
+  deleteNovelFromFirestore,
+  healNovelToFirestoreIfNeeded,
+  loadAllLocalOrCloudChaptersForNovel,
+  loadMergedNovels,
+  loadNovelChapterContent,
+  removeLocalChapter,
+  removeLocalNovel,
+  saveLocalChapter,
+  saveLocalNovel,
+  syncChapterToFirestore,
+  syncChaptersBatchToFirestore,
+  syncNovelToFirestore,
+} from '../lib/novelsStore';
 
 interface DetectedJambNovel {
   title: string;
@@ -45,6 +60,8 @@ interface SplitChapterPreview {
 interface AdminNovelsManagerProps {
   getAdminAuthHeaders?: (tokenOverride?: string) => Promise<Record<string, string>>;
   promptAdminUnlock?: (onSuccess: (token: string) => void | Promise<void>, message?: string) => void;
+  questions?: Question[];
+  onBulkImportQuestions?: (list: Question[]) => void;
   onNovelsChanged?: () => void;
   onOpenNovel?: (novel: JambNovel, autoPlayFromStart?: boolean) => void;
   onClose?: () => void;
@@ -62,6 +79,8 @@ function fileToDataUrl(blob: Blob): Promise<string> {
 export function AdminNovelsManager({
   getAdminAuthHeaders,
   promptAdminUnlock,
+  questions = [],
+  onBulkImportQuestions,
   onNovelsChanged,
   onOpenNovel,
   onClose,
@@ -120,6 +139,28 @@ export function AdminNovelsManager({
   const [showPasteFullBook, setShowPasteFullBook] = useState(false);
   const [fullBookPasteText, setFullBookPasteText] = useState('');
 
+  // AI Novel Question Generation (50+/chapter & 500+/whole novel)
+  const [genPerChapterTarget, setGenPerChapterTarget] = useState<number>(50);
+  const [genWholeNovelMin, setGenWholeNovelMin] = useState<number>(500);
+  const [genFocusMix, setGenFocusMix] = useState<'balanced' | 'vocabulary' | 'comprehension'>(
+    'balanced'
+  );
+  const [genAutoApprove, setGenAutoApprove] = useState<boolean>(true);
+  const [genMode, setGenMode] = useState<'turbo-10s' | 'ai-only'>('turbo-10s');
+  const [generatingQs, setGeneratingQs] = useState<boolean>(false);
+  const [generatingChapterId, setGeneratingChapterId] = useState<string | null>(null);
+  const [genProgress, setGenProgress] = useState<{
+    label: string;
+    done: number;
+    target: number;
+    saved: number;
+    aiCount?: number;
+    vocabCount?: number;
+    elapsedMs?: number;
+  } | null>(null);
+  const genAbortRef = useRef<boolean>(false);
+  const genFetchAbortRef = useRef<AbortController | null>(null);
+
   const chapterFileInputRef = useRef<HTMLInputElement | null>(null);
   const chapterCameraInputRef = useRef<HTMLInputElement | null>(null);
   const coverFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -153,14 +194,23 @@ export function AdminNovelsManager({
       setLoading(true);
       try {
         const headers = await resolveHeaders(tokenOverride);
-        const resp = await fetch('/api/novels?includeDrafts=1', { headers });
-        const data = await resp.json().catch(() => ({}));
-        const list = Array.isArray(data.novels) ? (data.novels as JambNovel[]) : [];
+        const { novels: list, cloudCount, serverCount, localCount } = await loadMergedNovels({
+          includeDrafts: true,
+          headers,
+        });
         setNovels(list);
         setSelectedNovelId((prev) => {
           if (prev && list.some((n) => n.id === prev)) return prev;
           return list[0]?.id ?? null;
         });
+        // Auto-heal any novel saved locally or on server disk into permanent Firestore cloud storage
+        const fbUser = auth.currentUser;
+        const canHeal = Boolean(fbUser && isBootstrappedAdminEmail(fbUser.email, fbUser.emailVerified));
+        if (canHeal && list.length > 0 && cloudCount < Math.max(serverCount, localCount, list.length)) {
+          for (const n of list) {
+            void healNovelToFirestoreIfNeeded(n, headers);
+          }
+        }
       } catch {
         setErrorMsg('Could not load JAMB Novels right now.');
       } finally {
@@ -243,9 +293,9 @@ export function AdminNovelsManager({
     setErrorMsg('');
     try {
       const opt = await optimizeImageForUpload(file, {
-        maxDimension: 1200,
-        quality: 0.85,
-        skipBelowBytes: 180_000,
+        maxDimension: 520,
+        quality: 0.72,
+        skipBelowBytes: 90_000,
       });
       const dataUrl = await fileToDataUrl(opt.blob);
       setCoverDataUrl(dataUrl);
@@ -279,20 +329,56 @@ export function AdminNovelsManager({
           coverDataUrl: coverDataUrl || undefined,
           clearCover: clearCoverFlag,
         }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        if ((resp.status === 401 || resp.status === 403) && promptAdminUnlock) {
-          promptAdminUnlock(
-            (tok) => handleSaveNovel(tok),
-            'Confirm your Admin password once to save this JAMB novel.'
-          );
-          return;
-        }
-        setErrorMsg(data.error || 'Could not save the novel right now.');
+      }).catch(() => null);
+      const data = resp ? await resp.json().catch(() => ({})) : {};
+      if (resp && (resp.status === 401 || resp.status === 403) && promptAdminUnlock) {
+        promptAdminUnlock(
+          (tok) => handleSaveNovel(tok),
+          'Confirm your Admin password once to save this JAMB novel.'
+        );
         return;
       }
-      const saved = data.novel as JambNovel;
+      const now = Date.now();
+      const existingNovel = editingNovelId ? novels.find((n) => n.id === editingNovelId) : undefined;
+      const serverSaved = resp && resp.ok && data.novel ? (data.novel as JambNovel) : null;
+      const fallbackId =
+        editingNovelId ||
+        `novel-${novelTitle
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '')
+          .slice(0, 40) || 'book'}-${now.toString(36)}`;
+      // Preserve compact cover dataUrl directly for permanent Firestore + local persistence across restarts
+      const saved: JambNovel = serverSaved
+        ? {
+            ...serverSaved,
+            coverUrl:
+              coverDataUrl && coverDataUrl.length <= 145_000
+                ? coverDataUrl
+                : clearCoverFlag
+                ? ''
+                : serverSaved.coverUrl || coverPreviewUrl || '',
+          }
+        : {
+            id: fallbackId,
+            title: novelTitle.trim(),
+            author: novelAuthor.trim(),
+            examYear: novelYear.trim(),
+            description: novelDesc.trim(),
+            status: novelStatus,
+            coverUrl:
+              coverDataUrl && coverDataUrl.length <= 145_000
+                ? coverDataUrl
+                : clearCoverFlag
+                ? ''
+                : existingNovel?.coverUrl || '',
+            chapters: existingNovel?.chapters || [],
+            createdAt: existingNovel?.createdAt || now,
+            updatedAt: now,
+          };
+      await saveLocalNovel(saved);
+      const cloudRes = await syncNovelToFirestore(saved);
       setNovels((prev) => {
         const idx = prev.findIndex((n) => n.id === saved.id);
         if (idx >= 0) {
@@ -305,9 +391,9 @@ export function AdminNovelsManager({
       setSelectedNovelId(saved.id);
       setNovelFormOpen(false);
       setStatusMsg(
-        editingNovelId
-          ? `Updated "${saved.title}".`
-          : `Added "${saved.title}"! Now upload or snap chapters below.`
+        `${editingNovelId ? `Updated "${saved.title}".` : `Added "${saved.title}"! Now upload or snap chapters below.`}${
+          cloudRes.ok ? ' Synced permanently to cloud.' : ''
+        }`
       );
       onNovelsChanged?.();
     } catch {
@@ -325,16 +411,15 @@ export function AdminNovelsManager({
       const resp = await fetch(`/api/admin/novels/${encodeURIComponent(novelId)}`, {
         method: 'DELETE',
         headers,
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        if ((resp.status === 401 || resp.status === 403) && promptAdminUnlock) {
-          promptAdminUnlock((tok) => handleDeleteNovel(novelId, tok));
-          return;
-        }
-        setErrorMsg(data.error || 'Could not delete this novel.');
+      }).catch(() => null);
+      if (resp && (resp.status === 401 || resp.status === 403) && promptAdminUnlock) {
+        promptAdminUnlock((tok) => handleDeleteNovel(novelId, tok));
         return;
       }
+      const targetNovel = novels.find((n) => n.id === novelId);
+      const chapterIds = (targetNovel?.chapters || []).map((c) => c.id);
+      await removeLocalNovel(novelId);
+      await deleteNovelFromFirestore(novelId, chapterIds);
       setNovels((prev) => {
         const next = prev.filter((n) => n.id !== novelId);
         if (selectedNovelId === novelId) {
@@ -355,20 +440,16 @@ export function AdminNovelsManager({
     setLoadingChapterId(meta.id);
     try {
       const headers = await resolveHeaders(tokenOverride);
-      const resp = await fetch(
-        `/api/novels/${encodeURIComponent(meta.novelId)}/chapters/${encodeURIComponent(meta.id)}`,
-        { headers }
-      );
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || !data.chapter) {
-        setErrorMsg(data.error || 'Could not load chapter text.');
+      const loaded = await loadNovelChapterContent(meta.novelId, meta.id, headers);
+      if (!loaded) {
+        setErrorMsg('Could not load chapter text.');
         return;
       }
       setEditingChapterId(meta.id);
       setChNumber(meta.chapterNumber);
       setChTitle(meta.title);
       setChSummary(meta.summary || '');
-      setChContent(String(data.chapter.content || ''));
+      setChContent(String(loaded.content || ''));
       setChSourceName(meta.sourceFileName || '');
       setChStatus(meta.status);
     } catch {
@@ -472,22 +553,80 @@ export function AdminNovelsManager({
             status: chStatus,
           }),
         }
-      );
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        if ((resp.status === 401 || resp.status === 403) && promptAdminUnlock) {
-          promptAdminUnlock((tok) => handleSaveChapter(tok));
-          return;
-        }
-        setErrorMsg(data.error || 'Could not save this chapter.');
+      ).catch(() => null);
+      const data = resp ? await resp.json().catch(() => ({})) : {};
+      if (resp && (resp.status === 401 || resp.status === 403) && promptAdminUnlock) {
+        promptAdminUnlock((tok) => handleSaveChapter(tok));
         return;
       }
-      const updatedNovel = data.novel as JambNovel;
+      const now = Date.now();
+      const wordCount = chContent.trim().split(/\s+/).filter(Boolean).length;
+      let updatedNovel: JambNovel;
+      let fullCh: JambNovelChapter;
+      if (resp && resp.ok && data.novel) {
+        const serverNovel = data.novel as JambNovel;
+        updatedNovel = {
+          ...serverNovel,
+          coverUrl: selectedNovel.coverUrl || serverNovel.coverUrl || '',
+        };
+        const savedMeta =
+          updatedNovel.chapters.find((c) =>
+            editingChapterId ? c.id === editingChapterId : c.chapterNumber === chNumber
+          ) || updatedNovel.chapters[updatedNovel.chapters.length - 1];
+        fullCh = {
+          ...(savedMeta || {
+            id: editingChapterId || `ch-${chNumber}-${now.toString(36)}`,
+            novelId: selectedNovel.id,
+            chapterNumber: chNumber,
+            title: chTitle.trim() || `Chapter ${chNumber}`,
+            summary: chSummary.trim(),
+            wordCount,
+            sourceFileName: chSourceName.trim() || undefined,
+            status: chStatus,
+            createdAt: now,
+            updatedAt: now,
+          }),
+          content: chContent.trim(),
+        };
+      } else {
+        // Resilient Firestore + IndexedDB save when server disk does not yet have the novel stub (e.g., restart / Vercel)
+        const existingMeta = selectedNovel.chapters.find((c) =>
+          editingChapterId ? c.id === editingChapterId : c.chapterNumber === chNumber
+        );
+        const chapterMeta: JambNovelChapterMeta = {
+          id: existingMeta?.id || editingChapterId || `ch-${chNumber}-${now.toString(36)}`,
+          novelId: selectedNovel.id,
+          chapterNumber: chNumber,
+          title: chTitle.trim() || `Chapter ${chNumber}`,
+          summary: chSummary.trim(),
+          wordCount,
+          sourceFileName: chSourceName.trim() || existingMeta?.sourceFileName,
+          status: chStatus,
+          createdAt: existingMeta?.createdAt || now,
+          updatedAt: now,
+        };
+        const nextChapters = [
+          ...selectedNovel.chapters.filter((c) => c.id !== chapterMeta.id),
+          chapterMeta,
+        ].sort((a, b) => a.chapterNumber - b.chapterNumber);
+        updatedNovel = {
+          ...selectedNovel,
+          chapters: nextChapters,
+          updatedAt: now,
+        };
+        fullCh = { ...chapterMeta, content: chContent.trim() };
+      }
+      await saveLocalNovel(updatedNovel);
+      await saveLocalChapter(fullCh);
+      const cloudRes = await syncChapterToFirestore(fullCh, updatedNovel);
+      const syncedCloud = cloudRes.ok;
       setNovels((prev) => prev.map((n) => (n.id === updatedNovel.id ? updatedNovel : n)));
       setStatusMsg(
-        editingChapterId
-          ? `Updated Chapter ${chNumber} of "${updatedNovel.title}".`
-          : `Saved Chapter ${chNumber} of "${updatedNovel.title}"!`
+        `${
+          editingChapterId
+            ? `Updated Chapter ${chNumber} of "${updatedNovel.title}".`
+            : `Saved Chapter ${chNumber} of "${updatedNovel.title}"!`
+        }${syncedCloud ? ' Synced permanently to cloud.' : ''}`
       );
       resetChapterForm(updatedNovel);
       onNovelsChanged?.();
@@ -506,17 +645,38 @@ export function AdminNovelsManager({
       const resp = await fetch(
         `/api/admin/novels/${encodeURIComponent(meta.novelId)}/chapters/${encodeURIComponent(meta.id)}`,
         { method: 'DELETE', headers }
-      );
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        if ((resp.status === 401 || resp.status === 403) && promptAdminUnlock) {
-          promptAdminUnlock((tok) => handleDeleteChapter(meta, tok));
-          return;
-        }
-        setErrorMsg(data.error || 'Could not delete chapter.');
+      ).catch(() => null);
+      const data = resp ? await resp.json().catch(() => ({})) : {};
+      if (resp && (resp.status === 401 || resp.status === 403) && promptAdminUnlock) {
+        promptAdminUnlock((tok) => handleDeleteChapter(meta, tok));
         return;
       }
-      const updatedNovel = data.novel as JambNovel;
+      const prevNovel = novels.find((n) => n.id === meta.novelId);
+      const serverNovel = resp && resp.ok && data.novel ? (data.novel as JambNovel) : null;
+      const updatedNovel: JambNovel = serverNovel
+        ? {
+            ...serverNovel,
+            coverUrl: prevNovel?.coverUrl || serverNovel.coverUrl || '',
+          }
+        : {
+            ...(prevNovel || {
+              id: meta.novelId,
+              title: 'JAMB Novel',
+              author: '',
+              examYear: '',
+              description: '',
+              coverUrl: '',
+              status: 'published',
+              chapters: [],
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+            }),
+            chapters: (prevNovel?.chapters || []).filter((c) => c.id !== meta.id),
+            updatedAt: Date.now(),
+          };
+      await removeLocalChapter(meta.novelId, meta.id);
+      await saveLocalNovel(updatedNovel);
+      await deleteChapterFromFirestore(meta.novelId, meta.id, updatedNovel);
       setNovels((prev) => prev.map((n) => (n.id === updatedNovel.id ? updatedNovel : n)));
       if (editingChapterId === meta.id) {
         resetChapterForm(updatedNovel);
@@ -600,20 +760,38 @@ export function AdminNovelsManager({
           description: item.description,
           status: 'published',
         }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        if ((resp.status === 401 || resp.status === 403) && promptAdminUnlock) {
-          promptAdminUnlock(
-            (tok) => handleAddDetectedNovel(item, tok),
-            'Confirm your Admin password once to add this detected JAMB novel.'
-          );
-          return;
-        }
-        setErrorMsg(data.error || 'Could not add this novel.');
+      }).catch(() => null);
+      const data = resp ? await resp.json().catch(() => ({})) : {};
+      if (resp && (resp.status === 401 || resp.status === 403) && promptAdminUnlock) {
+        promptAdminUnlock(
+          (tok) => handleAddDetectedNovel(item, tok),
+          'Confirm your Admin password once to add this detected JAMB novel.'
+        );
         return;
       }
-      const saved = data.novel as JambNovel;
+      const now = Date.now();
+      const saved: JambNovel =
+        resp && resp.ok && data.novel
+          ? (data.novel as JambNovel)
+          : {
+              id: `novel-${item.title
+                .trim()
+                .toLowerCase()
+                .replace(/[^a-z0-9]+/g, '-')
+                .replace(/^-|-$/g, '')
+                .slice(0, 40) || 'book'}-${now.toString(36)}`,
+              title: item.title,
+              author: item.author || '',
+              examYear: item.examYear || '',
+              description: item.description || '',
+              coverUrl: '',
+              status: 'published',
+              chapters: [],
+              createdAt: now,
+              updatedAt: now,
+            };
+      await saveLocalNovel(saved);
+      await syncNovelToFirestore(saved);
       setNovels((prev) => [saved, ...prev]);
       setSelectedNovelId(saved.id);
       resetChapterForm(saved);
@@ -714,20 +892,64 @@ export function AdminNovelsManager({
             replaceAll: splitReplaceAll,
           }),
         }
-      );
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        if ((resp.status === 401 || resp.status === 403) && promptAdminUnlock) {
-          promptAdminUnlock(
-            (tok) => handleSaveAllSplitChapters(tok),
-            'Confirm your Admin password once to save all chapters.'
-          );
-          return;
-        }
-        setErrorMsg(data.error || 'Could not save the split chapters.');
+      ).catch(() => null);
+      const data = resp ? await resp.json().catch(() => ({})) : {};
+      if (resp && (resp.status === 401 || resp.status === 403) && promptAdminUnlock) {
+        promptAdminUnlock(
+          (tok) => handleSaveAllSplitChapters(tok),
+          'Confirm your Admin password once to save all chapters.'
+        );
         return;
       }
-      const updatedNovel = data.novel as JambNovel;
+      const now = Date.now();
+      let updatedNovel: JambNovel;
+      const fullChaptersToPersist: JambNovelChapter[] = [];
+      if (resp && resp.ok && data.novel) {
+        const serverNovel = data.novel as JambNovel;
+        updatedNovel = {
+          ...serverNovel,
+          coverUrl: selectedNovel.coverUrl || serverNovel.coverUrl || '',
+        };
+        for (const preview of splitPreview) {
+          const meta = updatedNovel.chapters.find((c) => c.chapterNumber === preview.chapterNumber);
+          if (!meta) continue;
+          const fullCh: JambNovelChapter = { ...meta, content: preview.content };
+          fullChaptersToPersist.push(fullCh);
+          await saveLocalChapter(fullCh);
+        }
+      } else {
+        // Resilient direct save to IndexedDB + permanent Firestore if server disk reset or running on Vercel
+        const baseChapters = splitReplaceAll ? [] : [...selectedNovel.chapters];
+        const byNum = new Map<number, JambNovelChapterMeta>();
+        for (const existingMeta of baseChapters) byNum.set(existingMeta.chapterNumber, existingMeta);
+        for (let i = 0; i < splitPreview.length; i++) {
+          const preview = splitPreview[i];
+          const prevMeta = byNum.get(preview.chapterNumber);
+          const meta: JambNovelChapterMeta = {
+            id: prevMeta?.id || `ch-${preview.chapterNumber}-${(now + i).toString(36)}`,
+            novelId: selectedNovel.id,
+            chapterNumber: preview.chapterNumber,
+            title: preview.title || `Chapter ${preview.chapterNumber}`,
+            summary: prevMeta?.summary || '',
+            wordCount: preview.wordCount || preview.content.trim().split(/\s+/).filter(Boolean).length,
+            sourceFileName: splitSourceName || prevMeta?.sourceFileName,
+            status: 'published',
+            createdAt: prevMeta?.createdAt || now + i,
+            updatedAt: now + i,
+          };
+          byNum.set(meta.chapterNumber, meta);
+          const fullCh: JambNovelChapter = { ...meta, content: preview.content };
+          fullChaptersToPersist.push(fullCh);
+          await saveLocalChapter(fullCh);
+        }
+        updatedNovel = {
+          ...selectedNovel,
+          chapters: Array.from(byNum.values()).sort((a, b) => a.chapterNumber - b.chapterNumber),
+          updatedAt: now,
+        };
+      }
+      await saveLocalNovel(updatedNovel);
+      const cloudRes = await syncChaptersBatchToFirestore(fullChaptersToPersist, updatedNovel);
       setNovels((prev) => prev.map((n) => (n.id === updatedNovel.id ? updatedNovel : n)));
       const savedCount = Number(data.savedCount) || splitPreview.length;
       setSplitPreview([]);
@@ -737,7 +959,9 @@ export function AdminNovelsManager({
       setFullBookPasteText('');
       resetChapterForm(updatedNovel);
       setStatusMsg(
-        `Saved all ${savedCount} chapters of "${updatedNovel.title}" verbatim! Students can now read or play Chapter 1 through Chapter ${updatedNovel.chapters.length}.`
+        `Saved all ${savedCount} chapters of "${updatedNovel.title}" verbatim${
+          cloudRes.ok ? ' & synced permanently to cloud!' : ' (saved locally in this browser — sign in with Google Admin to sync to all student devices).'
+        } Students can now read or play Chapter 1 through Chapter ${updatedNovel.chapters.length}.`
       );
       onNovelsChanged?.();
     } catch {
@@ -745,6 +969,297 @@ export function AdminNovelsManager({
     } finally {
       setSavingBatch(false);
     }
+  };
+
+  // Counts existing CBT/Q&A questions linked to the selected novel (topicId === 'eng-novel')
+  const novelQuestionCounts = useMemo(() => {
+    const byChapter = new Map<string, number>();
+    let total = 0;
+    if (!selectedNovel) return { total, byChapter };
+    const prefix = `${selectedNovel.title.trim().toLowerCase()} · ch.`;
+    for (const q of questions) {
+      if (q.topicId !== 'eng-novel') continue;
+      const sub = (q.subtopic || '').trim().toLowerCase();
+      if (!sub.startsWith(prefix)) continue;
+      total += 1;
+      const numMatch = sub.match(/ch\.\s*(\d+)/i);
+      if (numMatch) {
+        const key = numMatch[1];
+        byChapter.set(key, (byChapter.get(key) || 0) + 1);
+      }
+    }
+    return { total, byChapter };
+  }, [questions, selectedNovel]);
+
+  const runTurboStream = async (params: {
+    novel: JambNovel;
+    chapterIds?: string[];
+    minTotal: number;
+    perChapter: number;
+    existingStems: string[];
+    labelPrefix: string;
+    tokenOverride?: string;
+    onAuthRetry: (tok: string) => void;
+  }) => {
+    const {
+      novel,
+      chapterIds,
+      minTotal,
+      perChapter,
+      existingStems,
+      labelPrefix,
+      tokenOverride,
+      onAuthRetry,
+    } = params;
+
+    setErrorMsg('');
+    setStatusMsg('');
+    genAbortRef.current = false;
+    const controller = new AbortController();
+    genFetchAbortRef.current = controller;
+    setGeneratingQs(true);
+
+    const startedAt = Date.now();
+    const overallEstimate = Math.max(
+      minTotal,
+      (chapterIds ? chapterIds.length : novel.chapters.length) * perChapter
+    );
+    setGenProgress({
+      label: `${labelPrefix}…`,
+      done: 0,
+      target: overallEstimate,
+      saved: 0,
+      aiCount: 0,
+      vocabCount: 0,
+      elapsedMs: 0,
+    });
+
+    const timerId = window.setInterval(() => {
+      setGenProgress((prev) =>
+        prev ? { ...prev, elapsedMs: Date.now() - startedAt } : prev
+      );
+    }, 150);
+
+    const collected: Question[] = [];
+    let finalAiCount = 0;
+    let finalVocabCount = 0;
+    let finalRateLimited = false;
+    let streamError = '';
+    let haltedAuth = false;
+
+    try {
+      const headers = await resolveHeaders(tokenOverride);
+      // Include chapter texts from Firestore/IndexedDB so 500+ Q generation always works even after server restarts or on Vercel
+      const loadedFull = await loadAllLocalOrCloudChaptersForNovel(novel, headers);
+      const chaptersPayload = loadedFull
+        .filter((c) => !chapterIds || chapterIds.includes(c.id))
+        .map((c) => ({
+          id: c.id,
+          chapterNumber: c.chapterNumber,
+          title: c.title,
+          content: c.content,
+        }));
+      const resp = await fetch(
+        `/api/admin/novels/${encodeURIComponent(novel.id)}/generate-all-turbo`,
+        {
+          method: 'POST',
+          headers,
+          signal: controller.signal,
+          body: JSON.stringify({
+            mode: genMode,
+            minTotal,
+            perChapter,
+            chapterIds,
+            novelTitle: novel.title,
+            chaptersPayload,
+            focusMix: genFocusMix,
+            autoApprove: genAutoApprove,
+            existingStems: existingStems.slice(-800),
+          }),
+        }
+      );
+
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        if ((resp.status === 401 || resp.status === 403) && promptAdminUnlock) {
+          haltedAuth = true;
+        } else {
+          streamError = errData.error || 'Could not generate novel questions right now.';
+        }
+      } else if (resp.body) {
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            try {
+              const evt = JSON.parse(line) as {
+                type?: string;
+                source?: 'ai' | 'vocab';
+                target?: number;
+                questions?: Question[];
+                totalSaved?: number;
+                aiCount?: number;
+                vocabCount?: number;
+                chapterNumber?: number;
+                rateLimited?: boolean;
+                elapsedMs?: number;
+              };
+              if (evt.type === 'meta' && evt.target) {
+                setGenProgress((prev) =>
+                  prev ? { ...prev, target: evt.target || prev.target } : prev
+                );
+              } else if (evt.type === 'batch' && Array.isArray(evt.questions)) {
+                collected.push(...evt.questions);
+                finalAiCount = evt.aiCount ?? finalAiCount;
+                finalVocabCount = evt.vocabCount ?? finalVocabCount;
+                setGenProgress({
+                  label:
+                    evt.source === 'ai'
+                      ? `AI comprehension batch arrived${evt.chapterNumber ? ` (Ch. ${evt.chapterNumber})` : ''}…`
+                      : `Loaded chapter vocabulary, synonyms & cloze…`,
+                  done: collected.length,
+                  target: Math.max(overallEstimate, collected.length),
+                  saved: collected.length,
+                  aiCount: finalAiCount,
+                  vocabCount: finalVocabCount,
+                  elapsedMs: evt.elapsedMs ?? Date.now() - startedAt,
+                });
+              } else if (evt.type === 'done') {
+                finalAiCount = evt.aiCount ?? finalAiCount;
+                finalVocabCount = evt.vocabCount ?? finalVocabCount;
+                finalRateLimited = Boolean(evt.rateLimited);
+              }
+            } catch {
+              // ignore malformed chunk line
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        streamError = 'Connection interrupted during generation. Any received questions were saved.';
+      }
+    } finally {
+      window.clearInterval(timerId);
+      genFetchAbortRef.current = null;
+      setGeneratingQs(false);
+      setGeneratingChapterId(null);
+      setGenProgress(null);
+    }
+
+    if (haltedAuth && promptAdminUnlock) {
+      promptAdminUnlock(
+        onAuthRetry,
+        'Confirm your Admin password once to generate JAMB novel questions.'
+      );
+      return;
+    }
+
+    const totalElapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+    if (collected.length > 0) {
+      // Single atomic bulk save into React state + Supabase + Firestore (ultra-fast, no UI lag!)
+      onBulkImportQuestions?.(collected);
+      const breakdown =
+        finalAiCount > 0 && finalVocabCount > 0
+          ? ` (${finalAiCount.toLocaleString()} AI comprehension + ${finalVocabCount.toLocaleString()} chapter vocabulary, synonyms, antonyms & cloze)`
+          : finalAiCount > 0
+          ? ` (${finalAiCount.toLocaleString()} AI-generated)`
+          : ` (${finalVocabCount.toLocaleString()} grounded chapter vocabulary, synonyms, antonyms & cloze)`;
+      const rateNote = finalRateLimited
+        ? ' AI hit a momentary rate limit, so the instant grounded engine filled the balance cleanly.'
+        : '';
+      setStatusMsg(
+        `Generated & saved ${collected.length.toLocaleString()} JAMB Novel question${
+          collected.length === 1 ? '' : 's'
+        } in ${totalElapsedSec}s${breakdown}.${rateNote} Live now under English → JAMB Novel in CBT & Q&A Study Mode!`
+      );
+    } else if (streamError) {
+      setErrorMsg(streamError);
+    } else if (finalRateLimited) {
+      setErrorMsg(
+        'AI rate limit reached right now. Switch to Turbo (<10s) mode for instant 500+ grounded questions!'
+      );
+    }
+  };
+
+  const handleGenerateForSingleChapter = async (
+    chapter: JambNovelChapterMeta,
+    tokenOverride?: string
+  ) => {
+    if (!selectedNovel) return;
+    if (!onBulkImportQuestions) {
+      setErrorMsg(
+        'To save generated questions directly into CBT & Study Q&A Mode, open Admin Dashboard → JAMB Novels.'
+      );
+      return;
+    }
+    setGeneratingChapterId(chapter.id);
+    const target = Math.max(20, Math.min(120, Math.round(genPerChapterTarget) || 50));
+    const existingStems = questions
+      .filter(
+        (q) =>
+          q.topicId === 'eng-novel' &&
+          (q.subtopic || '')
+            .toLowerCase()
+            .startsWith(`${selectedNovel.title.trim().toLowerCase()} · ch. ${chapter.chapterNumber}`)
+      )
+      .map((q) => q.text);
+
+    await runTurboStream({
+      novel: selectedNovel,
+      chapterIds: [chapter.id],
+      minTotal: target,
+      perChapter: target,
+      existingStems,
+      labelPrefix: `Generating ${target}+ questions for Chapter ${chapter.chapterNumber}`,
+      tokenOverride,
+      onAuthRetry: (tok) => void handleGenerateForSingleChapter(chapter, tok),
+    });
+  };
+
+  const handleGenerateWholeNovel = async (tokenOverride?: string) => {
+    if (!selectedNovel || selectedNovel.chapters.length === 0) return;
+    if (!onBulkImportQuestions) {
+      setErrorMsg(
+        'To save generated questions directly into CBT & Study Q&A Mode, open Admin Dashboard → JAMB Novels.'
+      );
+      return;
+    }
+    setGeneratingChapterId('ALL');
+    const orderedCount = selectedNovel.chapters.length;
+    const minTotal = Math.max(50, Math.round(genWholeNovelMin) || 500);
+    const perChapter = Math.max(50, Math.ceil(minTotal / orderedCount));
+    const existingStems = questions
+      .filter(
+        (q) =>
+          q.topicId === 'eng-novel' &&
+          (q.subtopic || '')
+            .toLowerCase()
+            .startsWith(`${selectedNovel.title.trim().toLowerCase()} · ch.`)
+      )
+      .map((q) => q.text);
+
+    await runTurboStream({
+      novel: selectedNovel,
+      minTotal,
+      perChapter,
+      existingStems,
+      labelPrefix:
+        genMode === 'turbo-10s'
+          ? `Turbo (<10s) generating ${Math.max(minTotal, orderedCount * perChapter)}+ Qs across ${orderedCount} chapters`
+          : `Parallel AI generating ${Math.max(minTotal, orderedCount * perChapter)}+ Qs across ${orderedCount} chapters`,
+      tokenOverride,
+      onAuthRetry: (tok) => void handleGenerateWholeNovel(tok),
+    });
   };
 
   const currentWordCount = chContent.trim()
@@ -1575,12 +2090,17 @@ export function AdminNovelsManager({
                 </div>
               </div>
 
-              {/* Saved Chapters List */}
-              <div className="rounded-2xl border border-[#CBD5E1] bg-white p-5 space-y-3">
+              {/* Saved Chapters List + AI 50+/ch & 500+ Whole-Novel Question Generator */}
+              <div className="rounded-2xl border border-[#CBD5E1] bg-white p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="font-display text-sm font-bold text-[#0B1F3A]">
-                    Saved Chapters ({selectedNovel.chapters.length})
-                  </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="font-display text-sm font-bold text-[#0B1F3A]">
+                      Saved Chapters ({selectedNovel.chapters.length})
+                    </h3>
+                    <span className="rounded bg-[#EEF2F7] border border-[#CBD5E1] px-2 py-0.5 text-[10px] font-bold text-[#0B1F3A]">
+                      {novelQuestionCounts.total.toLocaleString()} CBT / Q&amp;A Qs saved
+                    </span>
+                  </div>
                   {selectedNovel.chapters.length > 0 && onOpenNovel && (
                     <button
                       type="button"
@@ -1592,52 +2112,234 @@ export function AdminNovelsManager({
                     </button>
                   )}
                 </div>
+
+                {/* Whole-Novel & Per-Chapter AI Question Generator Bar */}
+                {selectedNovel.chapters.length > 0 && (
+                  <div className="rounded-xl border border-[#D4A017]/60 bg-[#FFFDF4] p-4 space-y-3">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <div className="text-xs font-bold text-[#0B1F3A] flex items-center gap-1.5">
+                          <Sparkles className="h-4 w-4 text-[#B45309]" />
+                          AI Generate JAMB Novel Questions (CBT + Study Q&amp;A Mode)
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-[#475569]">
+                          Creates story comprehension, characters, themes, literary devices, <strong>synonyms, antonyms &amp; contextual meanings of challenging words</strong> from each chapter — complete with clear explanations. Saved under <strong>English → JAMB Novel</strong>.
+                        </p>
+                      </div>
+                      {generatingQs ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            genAbortRef.current = true;
+                            genFetchAbortRef.current?.abort();
+                          }}
+                          className="rounded-lg bg-red-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-red-700"
+                        >
+                          Stop (Keep Saved)
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handleGenerateWholeNovel()}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-4 py-2 text-xs font-bold text-[#FDE047] hover:bg-[#132E54]"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          {genMode === 'turbo-10s'
+                            ? `Turbo Generate (${Math.max(genWholeNovelMin, selectedNovel.chapters.length * 50)}+ Qs · <10s)`
+                            : `Parallel AI Generate (${Math.max(genWholeNovelMin, selectedNovel.chapters.length * 50)}+ Qs)`}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid gap-2.5 sm:grid-cols-4 text-xs">
+                      <label className="space-y-1">
+                        <span className="block text-[10px] font-bold uppercase text-[#475569]">
+                          Speed Mode
+                        </span>
+                        <select
+                          disabled={generatingQs}
+                          value={genMode}
+                          onChange={(e) =>
+                            setGenMode(e.target.value as 'turbo-10s' | 'ai-only')
+                          }
+                          className="w-full rounded-lg border border-[#D4A017] bg-[#FFFBEB] px-2.5 py-1.5 text-xs font-bold text-[#0B1F3A]"
+                        >
+                          <option value="turbo-10s">Turbo (&lt;10s · AI + Vocab)</option>
+                          <option value="ai-only">Pure AI Parallel</option>
+                        </select>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[10px] font-bold uppercase text-[#475569]">
+                          Per Chapter Target
+                        </span>
+                        <select
+                          disabled={generatingQs}
+                          value={genPerChapterTarget}
+                          onChange={(e) => setGenPerChapterTarget(Number(e.target.value))}
+                          className="w-full rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#0B1F3A]"
+                        >
+                          <option value={50}>50 questions / chapter</option>
+                          <option value={60}>60 questions / chapter</option>
+                          <option value={75}>75 questions / chapter</option>
+                          <option value={100}>100 questions / chapter</option>
+                        </select>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[10px] font-bold uppercase text-[#475569]">
+                          Whole-Novel Minimum
+                        </span>
+                        <select
+                          disabled={generatingQs}
+                          value={genWholeNovelMin}
+                          onChange={(e) => setGenWholeNovelMin(Number(e.target.value))}
+                          className="w-full rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#0B1F3A]"
+                        >
+                          <option value={500}>500+ questions total</option>
+                          <option value={600}>600+ questions total</option>
+                          <option value={750}>750+ questions total</option>
+                          <option value={1000}>1,000+ questions total</option>
+                        </select>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[10px] font-bold uppercase text-[#475569]">
+                          Question Mix
+                        </span>
+                        <select
+                          disabled={generatingQs}
+                          value={genFocusMix}
+                          onChange={(e) =>
+                            setGenFocusMix(
+                              e.target.value as 'balanced' | 'vocabulary' | 'comprehension'
+                            )
+                          }
+                          className="w-full rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#0B1F3A]"
+                        >
+                          <option value="balanced">Balanced (Story + Synonyms/Vocab)</option>
+                          <option value="vocabulary">Vocabulary, Synonyms &amp; Antonyms</option>
+                          <option value="comprehension">Story &amp; Character Comprehension</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#334155]">
+                      <label className="inline-flex items-center gap-1.5 font-semibold cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={genAutoApprove}
+                          disabled={generatingQs}
+                          onChange={(e) => setGenAutoApprove(e.target.checked)}
+                          className="accent-[#0B1F3A]"
+                        />
+                        Approve immediately for students in CBT, Practice &amp; Q&amp;A Study Mode
+                      </label>
+                      {!onBulkImportQuestions && (
+                        <span className="font-semibold text-[#B45309]">
+                          Open Admin Dashboard → JAMB Novels to save directly to the live question bank.
+                        </span>
+                      )}
+                    </div>
+
+                    {genProgress && (
+                      <div className="space-y-1.5 rounded-lg border border-[#FDE68A] bg-white p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-[#0B1F3A]">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#B45309]" />
+                            {genProgress.label}
+                          </span>
+                          <span className="tabular-nums">
+                            {genProgress.saved.toLocaleString()} / {genProgress.target.toLocaleString()} ·{' '}
+                            {((genProgress.elapsedMs || 0) / 1000).toFixed(1)}s
+                          </span>
+                        </div>
+                        {(Boolean(genProgress.aiCount) || Boolean(genProgress.vocabCount)) && (
+                          <div className="text-[10px] font-semibold text-[#475569]">
+                            {genProgress.aiCount || 0} AI comprehension · {genProgress.vocabCount || 0}{' '}
+                            chapter vocabulary, synonyms, antonyms &amp; cloze
+                          </div>
+                        )}
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-[#E2E8F0]">
+                          <div
+                            className="h-full rounded-full bg-[#D4A017] transition-all"
+                            style={{
+                              width: `${Math.min(
+                                100,
+                                Math.round((genProgress.saved / Math.max(1, genProgress.target)) * 100)
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {selectedNovel.chapters.length === 0 ? (
                   <p className="text-xs text-[#64748B]">
                     No chapters uploaded yet for "{selectedNovel.title}". Upload Chapter 1 above!
                   </p>
                 ) : (
                   <div className="divide-y divide-[#E2E8F0]">
-                    {selectedNovel.chapters.map((ch) => (
-                      <div
-                        key={ch.id}
-                        className="flex flex-wrap items-center justify-between gap-2 py-2.5"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="rounded bg-[#0B1F3A] px-2 py-0.5 text-[11px] font-bold text-[#FDE047]">
-                              Ch. {ch.chapterNumber}
-                            </span>
-                            <span className="text-sm font-bold text-[#0B1F3A] truncate">
-                              {ch.title}
-                            </span>
-                            <span
-                              className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                                ch.status === 'published'
-                                  ? 'bg-emerald-100 text-emerald-800'
-                                  : 'bg-amber-100 text-amber-800'
-                              }`}
+                    {selectedNovel.chapters.map((ch) => {
+                      const chQCount = novelQuestionCounts.byChapter.get(String(ch.chapterNumber)) || 0;
+                      const isGenThis = generatingQs && generatingChapterId === ch.id;
+                      return (
+                        <div
+                          key={ch.id}
+                          className="flex flex-wrap items-center justify-between gap-2 py-2.5"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="rounded bg-[#0B1F3A] px-2 py-0.5 text-[11px] font-bold text-[#FDE047]">
+                                Ch. {ch.chapterNumber}
+                              </span>
+                              <span className="text-sm font-bold text-[#0B1F3A] truncate">
+                                {ch.title}
+                              </span>
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                  ch.status === 'published'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-amber-100 text-amber-800'
+                                }`}
+                              >
+                                {ch.status}
+                              </span>
+                              {chQCount > 0 && (
+                                <span className="rounded bg-[#EEF2F7] border border-[#CBD5E1] px-1.5 py-0.5 text-[10px] font-bold text-[#0B1F3A]">
+                                  {chQCount} Qs
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-[#64748B]">
+                              {ch.wordCount.toLocaleString()} words
+                              {ch.sourceFileName ? ` · Source: ${ch.sourceFileName}` : ''}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              disabled={generatingQs}
+                              onClick={() => void handleGenerateForSingleChapter(ch)}
+                              className="inline-flex items-center gap-1 rounded border border-[#D4A017] bg-[#FFFBEB] px-2.5 py-1 text-xs font-bold text-[#0B1F3A] hover:bg-[#FEF3C7] disabled:opacity-50"
                             >
-                              {ch.status}
-                            </span>
-                          </div>
-                          <div className="mt-0.5 text-[11px] text-[#64748B]">
-                            {ch.wordCount.toLocaleString()} words
-                            {ch.sourceFileName ? ` · Source: ${ch.sourceFileName}` : ''}
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            disabled={loadingChapterId === ch.id}
-                            onClick={() => void handleEditChapter(ch)}
-                            className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] px-2.5 py-1 text-xs font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
-                          >
-                            {loadingChapterId === ch.id ? (
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                            ) : (
-                              <Pencil className="h-3 w-3" />
-                            )}
+                              {isGenThis ? (
+                                <Loader2 className="h-3 w-3 animate-spin text-[#B45309]" />
+                              ) : (
+                                <Sparkles className="h-3 w-3 text-[#B45309]" />
+                              )}
+                              {isGenThis ? 'Generating…' : `AI ${genPerChapterTarget} Qs`}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={loadingChapterId === ch.id}
+                              onClick={() => void handleEditChapter(ch)}
+                              className="inline-flex items-center gap-1 rounded border border-[#CBD5E1] px-2.5 py-1 text-xs font-bold text-[#0B1F3A] hover:bg-[#EEF2F7]"
+                            >
+                              {loadingChapterId === ch.id ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Pencil className="h-3 w-3" />
+                              )}
                             Edit
                           </button>
                           {confirmDeleteChapterId === ch.id ? (
@@ -1668,7 +2370,8 @@ export function AdminNovelsManager({
                           )}
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

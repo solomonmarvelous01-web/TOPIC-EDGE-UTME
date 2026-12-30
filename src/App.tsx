@@ -254,6 +254,40 @@ interface PersistedState {
   localUser: UserProfile | null;
 }
 
+let notifIdCounter = 0;
+
+function createNotificationId(now: number): string {
+  notifIdCounter += 1;
+  return `notif-${now}-${notifIdCounter}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function normalizeUniqueNotifications(list: AppNotification[]): AppNotification[] {
+  const seenIds = new Set<string>();
+  const seenFingerprints = new Set<string>();
+  const result: AppNotification[] = [];
+
+  for (const n of list) {
+    if (!n || typeof n !== 'object') continue;
+    const fingerprint = `${n.studentId}|${n.title}|${n.message}|${n.createdAt}`;
+    if (seenFingerprints.has(fingerprint)) continue;
+    seenFingerprints.add(fingerprint);
+
+    const baseId = n.id || `notif-${n.createdAt || Date.now()}`;
+    let nextId = baseId;
+    if (seenIds.has(nextId)) {
+      let suffix = 2;
+      while (seenIds.has(`${baseId}-${suffix}`)) {
+        suffix += 1;
+      }
+      nextId = `${baseId}-${suffix}`;
+    }
+    seenIds.add(nextId);
+    result.push(nextId === n.id ? n : { ...n, id: nextId });
+  }
+
+  return result;
+}
+
 function loadLocalState(): PersistedState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -274,7 +308,12 @@ function loadLocalState(): PersistedState {
           const customBioTopics = parsed.topics.filter(
             (t) => t.subjectId === 'biology' && !bioDefaultIds.has(t.id)
           );
-          return [...bioDefaults, ...customBioTopics, ...otherTopics];
+          const merged = [...bioDefaults, ...customBioTopics, ...otherTopics];
+          const novelDefault = INITIAL_TOPICS.find((t) => t.id === 'eng-novel');
+          if (novelDefault && !merged.some((t) => t.id === 'eng-novel')) {
+            merged.push(novelDefault);
+          }
+          return merged;
         })(),
         questions: (() => {
           const seed = [...INITIAL_QUESTIONS, ...INITIAL_POSSIBLE_QUESTIONS];
@@ -301,7 +340,7 @@ function loadLocalState(): PersistedState {
         payments: parsed.payments || [],
         entitlements: parsed.entitlements || [],
         attempts: parsed.attempts || [],
-        notifications: parsed.notifications || [],
+        notifications: normalizeUniqueNotifications(parsed.notifications || []),
         auditLogs: parsed.auditLogs || [],
         settings: parsed.settings || {
           allowCalculatorInStrictCbt: false,
@@ -1771,32 +1810,28 @@ export default function App() {
         const newIds = new Set(newEnts.map((e) => e.id));
         return [...newEnts, ...prev.filter((e) => !newIds.has(e.id))];
       });
-      setNotifications((prev) => [
-        {
-          id: `notif-${now}`,
-          studentId: payment.studentId,
-          title:
-            targetIds.length > 1
-              ? `${targetIds.length} Subjects Unlocked!`
-              : `${targetNames} Unlocked!`,
-          message: `Your payment was approved. Full access to ${targetNames} is active for ${formatAccessDetail(subj.accessDays)}.`,
-          createdAt: now,
-          read: false,
-        },
-        ...prev,
-      ]);
+      const newNotif: AppNotification = {
+        id: createNotificationId(now),
+        studentId: payment.studentId,
+        title:
+          targetIds.length > 1
+            ? `${targetIds.length} Subjects Unlocked!`
+            : `${targetNames} Unlocked!`,
+        message: `Your payment was approved. Full access to ${targetNames} is active for ${formatAccessDetail(subj.accessDays)}.`,
+        createdAt: now,
+        read: false,
+      };
+      setNotifications((prev) => normalizeUniqueNotifications([newNotif, ...prev]));
     } else {
-      setNotifications((prev) => [
-        {
-          id: `notif-${now}`,
-          studentId: payment.studentId,
-          title: `Payment Rejected — ${targetNames}`,
-          message: reason || 'Please review your receipt and re-submit payment proof.',
-          createdAt: now,
-          read: false,
-        },
-        ...prev,
-      ]);
+      const newNotif: AppNotification = {
+        id: createNotificationId(now),
+        studentId: payment.studentId,
+        title: `Payment Rejected — ${targetNames}`,
+        message: reason || 'Please review your receipt and re-submit payment proof.',
+        createdAt: now,
+        read: false,
+      };
+      setNotifications((prev) => normalizeUniqueNotifications([newNotif, ...prev]));
     }
 
     setAuditLogs((prev) => [
@@ -2034,6 +2069,30 @@ export default function App() {
             subjects={subjects}
             topics={topics}
             entitlements={effectiveStudentEntitlements}
+            questions={questions}
+            onBulkImportQuestions={(list) => {
+              const now = Date.now();
+              const stamped = list.map((q, i) => ({
+                ...q,
+                createdAt: q.createdAt || now + i,
+              }));
+              setQuestions((prev) => {
+                const ids = new Set(stamped.map((l) => l.id));
+                return [...stamped, ...prev.filter((x) => !ids.has(x.id))];
+              });
+              if (isSupabaseConfigured && stamped.length > 0) {
+                void supabaseUpsertQuestionsBatch(stamped).then((res) => {
+                  if (res.ok) {
+                    showSyncToast(
+                      `Saved ${res.count} novel question${res.count === 1 ? '' : 's'} live for all students!`
+                    );
+                  }
+                });
+              }
+              if (isCloudSignedIn && isAdmin && stamped.length > 0) {
+                batchSaveCloudQuestions(stamped).catch(() => {});
+              }
+            }}
             isAdmin={isAdmin}
             initialSubjectId={learningSubjectId}
             onUnlockSubject={(sid) => {
@@ -2969,17 +3028,15 @@ export default function App() {
                   active: true,
                 };
                 setEntitlements((prev) => [ent, ...prev.filter((x) => x.id !== ent.id)]);
-                setNotifications((prev) => [
-                  {
-                    id: `notif-${now}`,
-                    studentId,
-                    title: `${subj.name} Unlocked!`,
-                    message: `Administrator unlocked full access to ${subj.name} for ${formatAccessDetail(subj.accessDays)}.`,
-                    createdAt: now,
-                    read: false,
-                  },
-                  ...prev,
-                ]);
+                const newNotif: AppNotification = {
+                  id: createNotificationId(now),
+                  studentId,
+                  title: `${subj.name} Unlocked!`,
+                  message: `Administrator unlocked full access to ${subj.name} for ${formatAccessDetail(subj.accessDays)}.`,
+                  createdAt: now,
+                  read: false,
+                };
+                setNotifications((prev) => normalizeUniqueNotifications([newNotif, ...prev]));
                 setAuditLogs((prev) => [
                   {
                     id: `log-${now}`,

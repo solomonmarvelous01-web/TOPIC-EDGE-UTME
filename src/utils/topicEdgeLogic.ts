@@ -149,7 +149,11 @@ export function computeSubjectStats(
   const subQs = questions.filter((q) => q.subjectId === subjectId && q.status === 'approved');
   const verifiedPastCount = subQs.filter((q) => q.sourceType === 'past_verified').length;
   const demoSampleCount = subQs.filter((q) => q.sourceType === 'demo_sample').length;
-  const possibleList = subQs.filter((q) => q.sourceType === 'ai_possible');
+  const jambNovelList = subQs.filter((q) => q.topicId === 'eng-novel');
+  const jambNovelCount = jambNovelList.length;
+  const possibleList = subQs.filter(
+    (q) => q.sourceType === 'ai_possible' && q.topicId !== 'eng-novel'
+  );
   const possibleCount = possibleList.length;
   const possibleFreeCount = possibleList.filter((q) => q.isFree).length;
   const possibleLockedCount = possibleList.filter((q) => !q.isFree).length;
@@ -160,6 +164,7 @@ export function computeSubjectStats(
   return {
     verifiedPastCount,
     demoSampleCount,
+    jambNovelCount,
     possibleCount,
     possibleFreeCount,
     possibleLockedCount,

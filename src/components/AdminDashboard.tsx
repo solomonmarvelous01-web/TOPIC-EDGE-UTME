@@ -5015,14 +5015,18 @@ export function AdminDashboard({
                         </span>
                         <span
                           className={`rounded border px-2 py-0.5 font-extrabold ${
-                            q.sourceType === 'past_verified'
+                            q.topicId === 'eng-novel'
+                              ? 'border-[#0B1F3A] bg-[#0B1F3A] text-[#FDE047]'
+                              : q.sourceType === 'past_verified'
                               ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
                               : q.sourceType === 'ai_possible'
                               ? 'border-indigo-300 bg-indigo-50 text-indigo-800'
                               : 'border-amber-300 bg-amber-50 text-amber-800'
                           }`}
                         >
-                          {q.sourceType === 'past_verified'
+                          {q.topicId === 'eng-novel'
+                            ? 'JAMB Novel'
+                            : q.sourceType === 'past_verified'
                             ? 'Verified Past Question'
                             : q.sourceType === 'ai_possible'
                             ? 'AI Generated'
@@ -6247,6 +6251,8 @@ export function AdminDashboard({
           <AdminNovelsManager
             getAdminAuthHeaders={getAdminAuthHeaders}
             promptAdminUnlock={promptAdminUnlock}
+            questions={questions}
+            onBulkImportQuestions={onBulkImport}
           />
         </div>
       )}

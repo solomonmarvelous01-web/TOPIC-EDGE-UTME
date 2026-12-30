@@ -580,5 +580,67 @@ service cloud.firestore {
         allow delete: if isAdmin() && isValidId(roundId) && isValidId(userId);
       }
     }
+
+    function isValidNovelCoverUrl(val) {
+      return val is string && (
+        val == ''
+        || (val.size() <= 150000 && val.matches('^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$'))
+        || (val.size() <= 200 && val.matches('^/api/novels/cover/[a-zA-Z0-9._\\-]+$'))
+        || (val.size() <= 500 && val.matches('^https://[a-zA-Z0-9._~:/?#\\[\\]@!$&\'()*+,;=%-]+$'))
+      );
+    }
+
+    function isValidJambNovel(data, novelId) {
+      return data.keys().hasAll(['id', 'title', 'author', 'examYear', 'description', 'coverUrl', 'status', 'chapters', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'title', 'author', 'examYear', 'description', 'coverUrl', 'status', 'chapters', 'createdAt', 'updatedAt'])
+        && data.id == novelId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.author is string && data.author.size() <= 120
+        && data.examYear is string && data.examYear.size() <= 40
+        && data.description is string && data.description.size() <= 2000
+        && isValidNovelCoverUrl(data.coverUrl)
+        && data.status is string && data.status in ['draft', 'published']
+        && data.chapters is list && data.chapters.size() <= 200
+        && data.createdAt is number
+        && data.updatedAt is number;
+    }
+
+    function isValidJambNovelChapter(data, novelId, chapterId) {
+      return data.keys().hasAll(['id', 'novelId', 'chapterNumber', 'title', 'summary', 'wordCount', 'status', 'content', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'novelId', 'chapterNumber', 'title', 'summary', 'wordCount', 'sourceFileName', 'status', 'content', 'createdAt', 'updatedAt'])
+        && data.id == chapterId
+        && data.novelId == novelId
+        && data.chapterNumber is number && data.chapterNumber >= 1 && data.chapterNumber <= 500
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.summary is string && data.summary.size() <= 1500
+        && data.wordCount is number && data.wordCount >= 0 && data.wordCount <= 500000
+        && (!('sourceFileName' in data) || (data.sourceFileName is string && data.sourceFileName.size() <= 200))
+        && data.status is string && data.status in ['draft', 'published']
+        && data.content is string && data.content.size() <= 900000
+        && data.createdAt is number
+        && data.updatedAt is number;
+    }
+
+    function isParentNovelPublished(novelId) {
+      return exists(/databases/$(database)/documents/jamb_novels/$(novelId))
+        && get(/databases/$(database)/documents/jamb_novels/$(novelId)).data.status == 'published';
+    }
+
+    match /jamb_novels/{novelId} {
+      allow get: if isValidId(novelId) && (existing().status == 'published' || isAdmin());
+      allow list: if resource.data.status == 'published' || isAdmin();
+      allow create: if isAdmin() && isValidId(novelId) && isValidJambNovel(incoming(), novelId);
+      allow update: if isAdmin() && isValidId(novelId) && isValidJambNovel(incoming(), novelId);
+      allow delete: if isAdmin() && isValidId(novelId);
+
+      match /chapters/{chapterId} {
+        allow get: if isValidId(novelId) && isValidId(chapterId)
+          && (isAdmin() || (existing().status == 'published' && isParentNovelPublished(novelId)));
+        allow list: if isAdmin() || (resource.data.status == 'published' && isParentNovelPublished(novelId));
+        allow create, update: if isAdmin() && isValidId(novelId) && isValidId(chapterId)
+          && isValidJambNovelChapter(incoming(), novelId, chapterId);
+        allow delete: if isAdmin() && isValidId(novelId) && isValidId(chapterId);
+      }
+    }
   }
 }

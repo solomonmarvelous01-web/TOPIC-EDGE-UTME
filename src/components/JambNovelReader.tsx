@@ -10,10 +10,14 @@ import {
   Volume2,
 } from 'lucide-react';
 import { JambNovel, JambNovelChapter } from '../types';
+import { loadNovelChapterContent } from '../lib/novelsStore';
 
 interface JambNovelReaderProps {
   novel: JambNovel;
+  initialChapterId?: string | null;
   autoPlayFromStart?: boolean;
+  onOpenCbtPractice?: () => void;
+  onOpenQAStudy?: () => void;
   onBack: () => void;
 }
 
@@ -70,7 +74,10 @@ function splitIntoSpeechChunks(text: string): string[] {
 
 export function JambNovelReader({
   novel,
+  initialChapterId = null,
   autoPlayFromStart = false,
+  onOpenCbtPractice,
+  onOpenQAStudy,
   onBack,
 }: JambNovelReaderProps) {
   const orderedChapters = useMemo(
@@ -78,9 +85,12 @@ export function JambNovelReader({
     [novel.chapters]
   );
 
-  const [activeChapterId, setActiveChapterId] = useState<string | null>(
-    orderedChapters[0]?.id ?? null
-  );
+  const [activeChapterId, setActiveChapterId] = useState<string | null>(() => {
+    if (initialChapterId && orderedChapters.some((c) => c.id === initialChapterId)) {
+      return initialChapterId;
+    }
+    return orderedChapters[0]?.id ?? null;
+  });
   const [chapterCache, setChapterCache] = useState<Record<string, JambNovelChapter>>({});
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -134,19 +144,16 @@ export function JambNovelReader({
     let cancelled = false;
     setLoading(true);
     setErrorMsg('');
-    fetch(
-      `/api/novels/${encodeURIComponent(novel.id)}/chapters/${encodeURIComponent(activeChapterId)}`
-    )
-      .then((res) => res.json().then((body) => ({ ok: res.ok, body })))
-      .then(({ ok, body }) => {
+    loadNovelChapterContent(novel.id, activeChapterId)
+      .then((chapter) => {
         if (cancelled) return;
-        if (!ok || !body.chapter) {
-          setErrorMsg(body.error || 'Could not load this chapter.');
+        if (!chapter) {
+          setErrorMsg('Could not load this chapter right now. Please try again.');
           return;
         }
         setChapterCache((prev) => ({
           ...prev,
-          [activeChapterId]: body.chapter as JambNovelChapter,
+          [activeChapterId]: chapter,
         }));
       })
       .catch(() => {
@@ -341,6 +348,30 @@ export function JambNovelReader({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {onOpenCbtPractice && (
+              <button
+                type="button"
+                onClick={() => {
+                  stopSpeech(true);
+                  onOpenCbtPractice();
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#D4A017]/60 bg-[#132B4F] px-2.5 py-2 text-xs font-bold text-[#FDE047] hover:bg-[#D4A017] hover:text-[#071529] whitespace-nowrap"
+              >
+                CBT Practice
+              </button>
+            )}
+            {onOpenQAStudy && (
+              <button
+                type="button"
+                onClick={() => {
+                  stopSpeech(true);
+                  onOpenQAStudy();
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#1E3A5F] bg-[#0B1F3A] px-2.5 py-2 text-xs font-bold text-[#F8FAFC] hover:border-[#D4A017] whitespace-nowrap"
+              >
+                Q&amp;A Study
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setTocOpenMobile((v) => !v)}

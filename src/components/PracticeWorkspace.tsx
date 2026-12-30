@@ -75,7 +75,15 @@ export function PracticeWorkspace({
   const [topicId, setTopicId] = useState<string>(initialTopicId || 'all');
   const [subtopicFilter, setSubtopicFilter] = useState<string>(initialSubtopic || 'all');
   const [questionCount, setQuestionCount] = useState<number>(0); // 0 = All Available
-  const [shuffleOn, setShuffleOn] = useState(true);
+  const [shuffleOn, setShuffleOn] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('topicedge_cbt_shuffle');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [shuffleNotice, setShuffleNotice] = useState(false);
   const [strictCbt, setStrictCbt] = useState(false);
   const [cbtMinutes, setCbtMinutes] = useState(15);
 
@@ -109,7 +117,7 @@ export function PracticeWorkspace({
     }
     return questions.filter((q) => {
       if (q.subjectId !== subjectId || q.status !== 'approved') return false;
-      if (mode === 'possible' && q.sourceType !== 'ai_possible') {
+      if (mode === 'possible' && (q.sourceType !== 'ai_possible' || q.topicId === 'eng-novel')) {
         return false;
       }
       if (!isUnlocked && !q.isFree) return false;
@@ -121,15 +129,42 @@ export function PracticeWorkspace({
     });
   }, [questions, subjectId, mode, isUnlocked, topicId, subtopicFilter, retryQuestionIds]);
 
-  const buildSession = (pool: Question[]) => {
-    const arr = [...pool];
-    if (shuffleOn) {
-      for (let i = arr.length - 1; i > 0; i -= 1) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [arr[i], arr[j]] = [arr[j], arr[i]];
-      }
+  const toggleShufflePreference = (next: boolean) => {
+    setShuffleOn(next);
+    try {
+      window.localStorage.setItem('topicedge_cbt_shuffle', String(next));
+    } catch {
+      // ignore storage errors
     }
+  };
+
+  const shuffleArray = <T,>(items: T[]): T[] => {
+    const arr = [...items];
+    for (let i = arr.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+  };
+
+  const buildSession = (pool: Question[], forceShuffle?: boolean) => {
+    const shouldShuffle = forceShuffle ?? shuffleOn;
+    const arr = shouldShuffle ? shuffleArray(pool) : [...pool];
     return questionCount > 0 ? arr.slice(0, questionCount) : arr;
+  };
+
+  const handleShuffleActiveSession = () => {
+    if (sessionQs.length <= 1) return;
+    // Keep every saved answer intact (answers are keyed by question.id).
+    const remixed = shuffleArray(sessionQs);
+    // Guarantee the visible order actually changes when possible
+    if (remixed.length > 1 && remixed[0].id === sessionQs[0].id) {
+      [remixed[0], remixed[1]] = [remixed[1], remixed[0]];
+    }
+    setSessionQs(remixed);
+    setCurrentIndex(0);
+    setShuffleNotice(true);
+    window.setTimeout(() => setShuffleNotice(false), 2000);
   };
 
   // Auto-start when navigated directly into a topic or retry queue
@@ -161,8 +196,8 @@ export function PracticeWorkspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [started, submitted, sessionQs.length, mode]);
 
-  const handleStart = () => {
-    const list = buildSession(availablePool);
+  const handleStart = (forceShuffle?: boolean) => {
+    const list = buildSession(availablePool, forceShuffle);
     setSessionQs(list);
     setCurrentIndex(0);
     setAnswers({});
@@ -333,7 +368,11 @@ export function PracticeWorkspace({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <p className="text-xs font-bold uppercase tracking-wider text-[#B45309]">
-                {mode === 'cbt'
+                {topicId === 'eng-novel'
+                  ? mode === 'cbt'
+                    ? 'JAMB Novel CBT Exam'
+                    : 'JAMB Novel Practice'
+                  : mode === 'cbt'
                   ? 'JAMB CBT Exam Simulation'
                   : mode === 'possible'
                   ? 'Possible JAMB Practice'
@@ -463,26 +502,61 @@ export function PracticeWorkspace({
             )}
           </div>
 
-          <div className="mt-5 flex flex-wrap gap-4">
-            <label className="inline-flex items-center gap-2 text-sm font-medium text-[#334155] cursor-pointer">
+          <div className="mt-5 grid gap-3 sm:grid-cols-2">
+            <label
+              className={`flex items-start gap-3 rounded-xl border p-3.5 cursor-pointer transition ${
+                shuffleOn
+                  ? 'border-[#0B1F3A] bg-[#EEF2F7]'
+                  : 'border-[#CBD5E1] bg-[#F8FAFC] hover:border-[#94A3B8]'
+              }`}
+            >
               <input
                 type="checkbox"
                 checked={shuffleOn}
-                onChange={(e) => setShuffleOn(e.target.checked)}
-                className="h-4 w-4 rounded border-[#CBD5E1] text-[#0B1F3A]"
+                onChange={(e) => toggleShufflePreference(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-[#CBD5E1] text-[#0B1F3A]"
               />
-              <Shuffle className="h-4 w-4 text-[#64748B]" />
-              Shuffle question order (on by default)
+              <div className="min-w-0">
+                <div className="inline-flex items-center gap-1.5 text-sm font-bold text-[#0B1F3A]">
+                  <Shuffle className="h-4 w-4 text-[#D4A017]" />
+                  Shuffle Questions
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-extrabold uppercase ${
+                      shuffleOn
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-slate-200 text-slate-600'
+                    }`}
+                  >
+                    {shuffleOn ? 'On' : 'Off'}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-[#475569]">
+                  Randomly mixes your question order so every practice feels fresh.
+                </p>
+              </div>
             </label>
             {mode === 'cbt' && (
-              <label className="inline-flex items-center gap-2 text-sm font-medium text-[#334155] cursor-pointer">
+              <label
+                className={`flex items-start gap-3 rounded-xl border p-3.5 cursor-pointer transition ${
+                  strictCbt
+                    ? 'border-[#0B1F3A] bg-[#EEF2F7]'
+                    : 'border-[#CBD5E1] bg-[#F8FAFC] hover:border-[#94A3B8]'
+                }`}
+              >
                 <input
                   type="checkbox"
                   checked={strictCbt}
                   onChange={(e) => setStrictCbt(e.target.checked)}
-                  className="h-4 w-4 rounded border-[#CBD5E1] text-[#0B1F3A]"
+                  className="mt-0.5 h-4 w-4 rounded border-[#CBD5E1] text-[#0B1F3A]"
                 />
-                Strict JAMB CBT mode (calculator disabled by default)
+                <div className="min-w-0">
+                  <div className="text-sm font-bold text-[#0B1F3A]">
+                    Strict JAMB CBT Mode
+                  </div>
+                  <p className="mt-0.5 text-xs text-[#475569]">
+                    Calculator disabled by default for real exam conditions.
+                  </p>
+                </div>
               </label>
             )}
           </div>
@@ -494,14 +568,28 @@ export function PracticeWorkspace({
                 {availablePool.length}
               </strong>
             </div>
-            <button
-              type="button"
-              onClick={handleStart}
-              disabled={availablePool.length === 0}
-              className="rounded-lg bg-[#0B1F3A] px-6 py-3 text-sm font-bold text-white transition hover:bg-[#132E54] disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              {mode === 'cbt' ? 'Begin CBT Exam' : 'Start Practice'}
-            </button>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  toggleShufflePreference(true);
+                  handleStart(true);
+                }}
+                disabled={availablePool.length <= 1}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#D4A017] bg-[#FFFBEB] px-4 py-3 text-sm font-bold text-[#0B1F3A] transition hover:bg-[#FEF3C7] disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <Shuffle className="h-4 w-4 text-[#B45309]" />
+                Shuffle &amp; Start
+              </button>
+              <button
+                type="button"
+                onClick={() => handleStart()}
+                disabled={availablePool.length === 0}
+                className="rounded-lg bg-[#0B1F3A] px-6 py-3 text-sm font-bold text-white transition hover:bg-[#132E54] disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {mode === 'cbt' ? 'Begin CBT Exam' : 'Start Practice'}
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -557,7 +645,17 @@ export function PracticeWorkspace({
                 {currentSubject.name}
               </span>
               <span className="rounded bg-[#EEF2F7] px-2 py-0.5 text-[11px] font-semibold text-[#334155]">
-                {mode === 'cbt' ? (strictCbt ? 'Strict CBT' : 'CBT Mode') : mode === 'possible' ? 'Possible Qs' : 'Topic Practice'}
+                {topicId === 'eng-novel' || currentQ?.topicId === 'eng-novel'
+                  ? mode === 'cbt'
+                    ? 'JAMB Novel CBT'
+                    : 'JAMB Novel'
+                  : mode === 'cbt'
+                  ? strictCbt
+                    ? 'Strict CBT'
+                    : 'CBT Mode'
+                  : mode === 'possible'
+                  ? 'Possible Qs'
+                  : 'Topic Practice'}
               </span>
             </div>
             <div className="text-xs text-[#64748B] font-mono tabular-nums">
@@ -577,6 +675,22 @@ export function PracticeWorkspace({
             <Clock className="h-3.5 w-3.5" />
             {mode === 'cbt' ? fmtTime(timeLeftSec) : fmtTime(elapsedSec)}
           </div>
+
+          {sessionQs.length > 1 && (
+            <button
+              type="button"
+              onClick={handleShuffleActiveSession}
+              title="Mix / shuffle the question order (keeps your saved answers)"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-bold transition ${
+                shuffleNotice
+                  ? 'border-emerald-400 bg-emerald-50 text-emerald-800'
+                  : 'border-[#CBD5E1] bg-white text-[#0B1F3A] hover:border-[#D4A017] hover:bg-[#FFFBEB]'
+              }`}
+            >
+              <Shuffle className="h-3.5 w-3.5 text-[#B45309]" />
+              <span className="hidden sm:inline">{shuffleNotice ? 'Shuffled!' : 'Shuffle'}</span>
+            </button>
+          )}
 
           {calculatorAllowed ? (
             <button
@@ -658,7 +772,15 @@ export function PracticeWorkspace({
               )}
               <button
                 type="button"
-                onClick={handleStart}
+                onClick={() => handleStart(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#FDE047]/60 bg-[#FDE047]/15 px-4 py-2.5 text-xs font-bold text-[#FDE047] hover:bg-[#FDE047]/25"
+              >
+                <Shuffle className="h-3.5 w-3.5" />
+                Shuffle &amp; Retake
+              </button>
+              <button
+                type="button"
+                onClick={() => handleStart()}
                 className="rounded-lg border border-white/25 bg-white/10 px-4 py-2.5 text-xs font-semibold text-white hover:bg-white/20"
               >
                 Restart Session
@@ -715,14 +837,18 @@ export function PracticeWorkspace({
                 </span>
                 <span
                   className={`rounded px-2 py-0.5 font-semibold border ${
-                    currentQ.sourceType === 'past_verified'
+                    currentQ.topicId === 'eng-novel'
+                      ? 'bg-[#0B1F3A] border-[#0B1F3A] text-[#FDE047]'
+                      : currentQ.sourceType === 'past_verified'
                       ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                       : currentQ.sourceType === 'ai_possible'
                       ? 'bg-amber-50 border-amber-200 text-amber-800'
                       : 'bg-sky-50 border-sky-200 text-sky-800'
                   }`}
                 >
-                  {currentQ.sourceType === 'past_verified'
+                  {currentQ.topicId === 'eng-novel'
+                    ? 'JAMB Novel'
+                    : currentQ.sourceType === 'past_verified'
                     ? 'Verified Past Question'
                     : currentQ.sourceType === 'ai_possible'
                     ? 'AI Predicted Practice'

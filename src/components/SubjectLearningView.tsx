@@ -24,6 +24,7 @@ import bookMathematics from '../assets/images/book_mathematics_1797858162026.jpg
 import {
   Entitlement,
   JambNovel,
+  Question,
   StudyLesson,
   SubjectId,
   SubjectMeta,
@@ -34,6 +35,7 @@ import { formatNaira, isEntitlementActive } from '../utils/topicEdgeLogic';
 import { downloadStudyLessonPdf } from '../utils/pdfQuestionTools';
 import { buildChapterSegments, SpeechSegment } from '../utils/speechText';
 import { getAuthIdToken } from '../lib/firebase';
+import { loadMergedNovels } from '../lib/novelsStore';
 import { useOnlineStatus } from '../hooks/usePWA';
 import { Logo } from './Logo';
 import { MathText } from './MathText';
@@ -66,6 +68,8 @@ interface SubjectLearningViewProps {
   subjects: SubjectMeta[];
   topics: Topic[];
   entitlements: Entitlement[];
+  questions?: Question[];
+  onBulkImportQuestions?: (list: Question[]) => void;
   isAdmin: boolean;
   initialSubjectId?: SubjectId | null;
   onUnlockSubject: (subjectId: SubjectId) => void;
@@ -78,6 +82,8 @@ export function SubjectLearningView({
   subjects,
   topics,
   entitlements,
+  questions = [],
+  onBulkImportQuestions,
   isAdmin,
   initialSubjectId = null,
   onUnlockSubject,
@@ -132,19 +138,17 @@ export function SubjectLearningView({
 
   const [jambNovels, setJambNovels] = useState<JambNovel[]>([]);
   const [selectedNovel, setSelectedNovel] = useState<JambNovel | null>(null);
+  const [selectedNovelChapterId, setSelectedNovelChapterId] = useState<string | null>(null);
   const [autoPlayNovel, setAutoPlayNovel] = useState(false);
   const [novelManagerOpen, setNovelManagerOpen] = useState(false);
 
   const loadJambNovels = useCallback(() => {
-    fetch('/api/novels')
-      .then((res) => (res.ok ? res.json() : { novels: [] }))
-      .then((data) => {
-        if (Array.isArray(data.novels)) {
-          setJambNovels(data.novels as JambNovel[]);
-        }
+    void loadMergedNovels({ includeDrafts: isAdmin })
+      .then(({ novels }) => {
+        setJambNovels(novels);
       })
       .catch(() => {});
-  }, []);
+  }, [isAdmin]);
 
   // Discover any admin-regenerated chapters cached on the server + JAMB Novels shelf
   useEffect(() => {
@@ -564,9 +568,27 @@ export function SubjectLearningView({
     return (
       <JambNovelReader
         novel={selectedNovel}
+        initialChapterId={selectedNovelChapterId}
         autoPlayFromStart={autoPlayNovel}
+        onOpenCbtPractice={() => {
+          setSelectedNovel(null);
+          setSelectedNovelChapterId(null);
+          setAutoPlayNovel(false);
+          onOpenPracticeForTopic('english', 'eng-novel');
+        }}
+        onOpenQAStudy={
+          onOpenQAForTopic
+            ? () => {
+                setSelectedNovel(null);
+                setSelectedNovelChapterId(null);
+                setAutoPlayNovel(false);
+                onOpenQAForTopic('english', 'eng-novel');
+              }
+            : undefined
+        }
         onBack={() => {
           setSelectedNovel(null);
+          setSelectedNovelChapterId(null);
           setAutoPlayNovel(false);
         }}
       />
@@ -704,8 +726,11 @@ export function SubjectLearningView({
             {isAdmin && novelManagerOpen && (
               <div className="mt-6 rounded-2xl bg-[#F8FAFC] p-4 sm:p-6 text-[#0F172A]">
                 <AdminNovelsManager
+                  questions={questions}
+                  onBulkImportQuestions={onBulkImportQuestions}
                   onNovelsChanged={loadJambNovels}
                   onOpenNovel={(novel, autoPlay) => {
+                    setSelectedNovelChapterId(null);
                     setAutoPlayNovel(Boolean(autoPlay));
                     setSelectedNovel(novel);
                     setNovelManagerOpen(false);
@@ -784,17 +809,74 @@ export function SubjectLearningView({
                         </p>
                       )}
 
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSelectedNovel(novel);
-                        }}
-                        className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#D4A017] px-4 py-2.5 text-sm font-bold text-[#071529] transition hover:bg-[#EAB308] whitespace-nowrap"
-                      >
-                        <BookOpen className="h-4 w-4" />
-                        Read Novel
-                      </button>
+                      <div className="mt-4 space-y-2">
+                        {novel.chapters.length > 0 && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="rounded-lg border border-[#1E3A5F] bg-[#071529]/80 p-2.5 space-y-1.5"
+                          >
+                            <div className="text-[11px] font-bold text-[#FDE047]">
+                              Chapters ({novel.chapters.length}) — tap to open:
+                            </div>
+                            <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                              {[...novel.chapters]
+                                .sort((a, b) => a.chapterNumber - b.chapterNumber)
+                                .map((ch) => (
+                                  <button
+                                    key={ch.id}
+                                    type="button"
+                                    title={ch.title}
+                                    onClick={() => {
+                                      setSelectedNovelChapterId(ch.id);
+                                      setAutoPlayNovel(false);
+                                      setSelectedNovel(novel);
+                                    }}
+                                    className="rounded border border-[#1E3A5F] bg-[#132B4F] px-2 py-1 text-[11px] font-bold text-[#F8FAFC] transition hover:border-[#D4A017] hover:text-[#FDE047] tabular-nums"
+                                  >
+                                    Ch. {ch.chapterNumber}
+                                  </button>
+                                ))}
+                            </div>
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedNovelChapterId(null);
+                            setAutoPlayNovel(false);
+                            setSelectedNovel(novel);
+                          }}
+                          className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#D4A017] px-4 py-2.5 text-sm font-bold text-[#071529] transition hover:bg-[#EAB308] whitespace-nowrap"
+                        >
+                          <BookOpen className="h-4 w-4" />
+                          Read Novel
+                        </button>
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenPracticeForTopic('english', 'eng-novel');
+                            }}
+                            className="inline-flex items-center justify-center rounded-lg border border-[#1E3A5F] bg-[#132B4F] px-2.5 py-2 text-xs font-bold text-[#FDE047] transition hover:border-[#D4A017] whitespace-nowrap"
+                          >
+                            CBT Practice
+                          </button>
+                          {onOpenQAForTopic && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenQAForTopic('english', 'eng-novel');
+                              }}
+                              className="inline-flex items-center justify-center rounded-lg border border-[#1E3A5F] bg-[#071529] px-2.5 py-2 text-xs font-bold text-[#F8FAFC] transition hover:border-[#D4A017] whitespace-nowrap"
+                            >
+                              Q&amp;A Study
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     </div>
                   </div>
                 ))}

@@ -4,6 +4,7 @@ import type {
   Entitlement,
   GroupMember,
   GroupMessage,
+  GroupMessageReaction,
   OptionKey,
   PaymentRecord,
   Question,
@@ -40,6 +41,8 @@ const LIVE_SESSION_COLUMNS =
 const COMP_SCORE_COLUMNS =
   'round_id, user_id, student_name, student_photo_url, phone_masked, selected_subjects, score_over_400, correct, wrong, unanswered, total, time_used_sec, subject_scores, submitted_at';
 const GROUP_MSG_COLUMNS =
+  'id, group_id, sender_uid, sender_name, sender_is_host, sender_is_official, type, text, audio_url, audio_duration_sec, media_url, file_name, file_mime, file_size_bytes, reactions, created_at';
+const GROUP_MSG_NO_REACTIONS_COLUMNS =
   'id, group_id, sender_uid, sender_name, sender_is_host, sender_is_official, type, text, audio_url, audio_duration_sec, media_url, file_name, file_mime, file_size_bytes, created_at';
 const GROUP_MSG_LEGACY_COLUMNS =
   'id, group_id, sender_uid, sender_name, sender_is_host, sender_is_official, type, text, audio_url, audio_duration_sec, created_at';
@@ -1530,12 +1533,85 @@ interface SupabaseGroupMessageRow {
   file_name?: string | null;
   file_mime?: string | null;
   file_size_bytes?: number | null;
+  reactions?: Record<string, Array<string | Partial<GroupMessageReaction>>> | null;
   created_at: string;
+}
+
+export function normalizeMessageReactions(
+  raw: unknown
+): Record<string, GroupMessageReaction[]> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result: Record<string, GroupMessageReaction[]> = {};
+  for (const [emoji, val] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanEmoji = emoji.trim();
+    if (!cleanEmoji || cleanEmoji.length > 16 || !Array.isArray(val)) continue;
+    const byUid = new Map<string, GroupMessageReaction>();
+    for (const item of val) {
+      if (typeof item === 'string') {
+        const uid = item.trim();
+        if (!uid) continue;
+        if (!byUid.has(uid)) {
+          byUid.set(uid, { uid, name: '' });
+        }
+      } else if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        const uid = typeof rec.uid === 'string' ? rec.uid.trim() : '';
+        if (!uid) continue;
+        const rawName = typeof rec.name === 'string' ? rec.name.trim().slice(0, 80) : '';
+        const safePhoto =
+          typeof rec.photoUrl === 'string' ? safePublicPhotoUrl(rec.photoUrl) || undefined : undefined;
+        const reactedAt =
+          typeof rec.reactedAt === 'number' && Number.isFinite(rec.reactedAt)
+            ? rec.reactedAt
+            : undefined;
+        const prev = byUid.get(uid);
+        byUid.set(uid, {
+          uid,
+          name: rawName || prev?.name || '',
+          ...(safePhoto || prev?.photoUrl ? { photoUrl: safePhoto || prev?.photoUrl } : {}),
+          ...(reactedAt ?? prev?.reactedAt ? { reactedAt: reactedAt ?? prev?.reactedAt } : {}),
+        });
+      }
+    }
+    const list = Array.from(byUid.values());
+    if (list.length > 0) {
+      result[cleanEmoji] = list;
+    }
+  }
+  return result;
+}
+
+function areReactionsEqual(
+  a?: Record<string, GroupMessageReaction[]>,
+  b?: Record<string, GroupMessageReaction[]>
+): boolean {
+  const normA = normalizeMessageReactions(a);
+  const normB = normalizeMessageReactions(b);
+  const keysA = Object.keys(normA).sort();
+  const keysB = Object.keys(normB).sort();
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i];
+    if (k !== keysB[i]) return false;
+    const listA = normA[k];
+    const listB = normB[k];
+    if (listA.length !== listB.length) return false;
+    for (let j = 0; j < listA.length; j += 1) {
+      if (
+        listA[j].uid !== listB[j].uid ||
+        listA[j].name !== listB[j].name
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 function mapGroupMsgRow(row: SupabaseGroupMessageRow): GroupMessage {
   const safeType: GroupMessage['type'] =
     row.type === 'voice' || row.type === 'image' || row.type === 'file' ? row.type : 'text';
+  const reactions = normalizeMessageReactions(row.reactions);
   return {
     id: row.id,
     groupId: row.group_id,
@@ -1552,8 +1628,70 @@ function mapGroupMsgRow(row: SupabaseGroupMessageRow): GroupMessage {
     fileName: row.file_name || undefined,
     fileMime: row.file_mime || undefined,
     fileSizeBytes: row.file_size_bytes ?? undefined,
+    reactions: Object.keys(reactions).length > 0 ? reactions : undefined,
     createdAt: row.created_at ? Date.parse(row.created_at) || Date.now() : Date.now(),
   };
+}
+
+// Zero-SQL permanent fallback inside the existing `public.group_messages` table:
+// Each reacted message can store its reactions JSON in a hidden row whose `group_id` is
+// `__rxn__<groupId>` (never shown in any chat feed, count, notification, or export!).
+const REACTION_GROUP_PREFIX = '__rxn__';
+const REACTION_ROW_PREFIX = 'rxn::';
+let nativeReactionsColAvailable: boolean | null = null;
+
+function reactionGroupId(groupId: string): string {
+  return `${REACTION_GROUP_PREFIX}${groupId}`;
+}
+
+function reactionRowId(messageId: string): string {
+  return `${REACTION_ROW_PREFIX}${messageId}`;
+}
+
+function isMissingReactionsColumnError(err: { message?: string; code?: string } | null): boolean {
+  if (!err) return false;
+  const msg = err.message || '';
+  const code = err.code || '';
+  if (code === '42703' || code === 'PGRST204') return true;
+  return /could not find the ['"]?reactions['"]? column|column ['"]?(?:group_messages\.)?reactions['"]? does not exist/i.test(
+    msg
+  );
+}
+
+function parseReactionSidecarText(rawText: string | null | undefined): Record<string, GroupMessageReaction[]> {
+  if (!rawText) return {};
+  try {
+    return normalizeMessageReactions(JSON.parse(rawText));
+  } catch {
+    return {};
+  }
+}
+
+async function supabaseFetchReactionSidecars(
+  groupId: string
+): Promise<Map<string, Record<string, GroupMessageReaction[]>>> {
+  const out = new Map<string, Record<string, GroupMessageReaction[]>>();
+  if (!supabase || !groupId) return out;
+  try {
+    const { data, error } = await supabase
+      .from('group_messages')
+      .select('id, text')
+      .eq('group_id', reactionGroupId(groupId))
+      .limit(500);
+    if (error || !Array.isArray(data)) return out;
+    for (const row of data as Array<{ id?: string; text?: string | null }>) {
+      if (!row?.id || !row.id.startsWith(REACTION_ROW_PREFIX)) continue;
+      const msgId = row.id.slice(REACTION_ROW_PREFIX.length);
+      if (!msgId) continue;
+      const parsed = parseReactionSidecarText(row.text);
+      if (Object.keys(parsed).length > 0) {
+        out.set(msgId, parsed);
+      }
+    }
+  } catch {
+    // ignore transient fetch errors
+  }
+  return out;
 }
 
 export async function supabaseFetchGroupMessages(
@@ -1562,14 +1700,32 @@ export async function supabaseFetchGroupMessages(
 ): Promise<GroupMessage[]> {
   if (!supabase || !groupId) return [];
   try {
+    const sidecarsPromise = supabaseFetchReactionSidecars(groupId);
+    const selectCols =
+      nativeReactionsColAvailable === false ? GROUP_MSG_NO_REACTIONS_COLUMNS : GROUP_MSG_COLUMNS;
     let q = supabase
       .from('group_messages')
-      .select(GROUP_MSG_COLUMNS)
+      .select(selectCols)
       .eq('group_id', groupId)
       .order('created_at', { ascending: true })
       .limit(sinceIso ? 50 : 120);
     if (sinceIso) q = q.gt('created_at', sinceIso);
     let { data, error } = await q;
+    if (error && isMissingReactionsColumnError(error)) {
+      nativeReactionsColAvailable = false;
+      let noReactQ = supabase
+        .from('group_messages')
+        .select(GROUP_MSG_NO_REACTIONS_COLUMNS)
+        .eq('group_id', groupId)
+        .order('created_at', { ascending: true })
+        .limit(sinceIso ? 50 : 120);
+      if (sinceIso) noReactQ = noReactQ.gt('created_at', sinceIso);
+      const retry = await noReactQ;
+      data = retry.data as typeof data;
+      error = retry.error;
+    } else if (!error && selectCols === GROUP_MSG_COLUMNS) {
+      nativeReactionsColAvailable = true;
+    }
     if (error && /media_url|file_name|file_mime|file_size_bytes/i.test(error.message || '')) {
       let legacyQ = supabase
         .from('group_messages')
@@ -1582,8 +1738,18 @@ export async function supabaseFetchGroupMessages(
       data = retry.data as typeof data;
       error = retry.error;
     }
+    const sidecars = await sidecarsPromise;
     if (error || !Array.isArray(data)) return [];
-    return (data as SupabaseGroupMessageRow[]).map(mapGroupMsgRow);
+    return (data as unknown as SupabaseGroupMessageRow[]).map((row) => {
+      const mapped = mapGroupMsgRow(row);
+      if (!mapped.reactions) {
+        const sidecar = sidecars.get(mapped.id);
+        if (sidecar && Object.keys(sidecar).length > 0) {
+          mapped.reactions = sidecar;
+        }
+      }
+      return mapped;
+    });
   } catch {
     return [];
   }
@@ -1631,7 +1797,7 @@ const activeGroupMsgChannels = new Map<string, ReturnType<SupabaseClient['channe
 
 function broadcastGroupEvent(
   groupId: string,
-  event: 'new_msg' | 'delete_msg',
+  event: 'new_msg' | 'delete_msg' | 'react_msg',
   payload: Record<string, unknown>
 ): void {
   const ch = activeGroupMsgChannels.get(groupId);
@@ -1729,13 +1895,187 @@ export async function supabaseDeleteGroupMessage(
 ): Promise<{ ok: boolean }> {
   if (!supabase || !messageId) return { ok: false };
   try {
-    const { error } = await supabase.from('group_messages').delete().eq('id', messageId);
+    const { error } = await supabase
+      .from('group_messages')
+      .delete()
+      .in('id', [messageId, reactionRowId(messageId)]);
     if (!error && groupId) {
       broadcastGroupEvent(groupId, 'delete_msg', { messageId });
     }
     return { ok: !error };
   } catch {
     return { ok: false };
+  }
+}
+
+export function toggleReactionMap(
+  current: Record<string, GroupMessageReaction[]> | undefined,
+  emoji: string,
+  user: { uid: string; name?: string; photoUrl?: string }
+): Record<string, GroupMessageReaction[]> {
+  const next = normalizeMessageReactions(current);
+  const cleanEmoji = emoji.trim();
+  const cleanUid = (user.uid || '').trim();
+  if (!cleanEmoji || !cleanUid) return next;
+  const cleanName = (user.name || '').trim().slice(0, 80);
+  const safePhoto = safePublicPhotoUrl(user.photoUrl) || undefined;
+  const existing = next[cleanEmoji] || [];
+  if (existing.some((entry) => entry.uid === cleanUid)) {
+    const filtered = existing.filter((entry) => entry.uid !== cleanUid);
+    if (filtered.length > 0) next[cleanEmoji] = filtered;
+    else delete next[cleanEmoji];
+  } else {
+    const entry: GroupMessageReaction = {
+      uid: cleanUid,
+      name: cleanName,
+      reactedAt: Date.now(),
+      ...(safePhoto ? { photoUrl: safePhoto } : {}),
+    };
+    next[cleanEmoji] = [...existing, entry];
+  }
+  return next;
+}
+
+/**
+ * Permanently toggles an emoji reaction (including the reactor's display name) on a student
+ * voice note or message in Supabase Cloud and broadcasts it in real time to all connected clients.
+ *
+ * Uses `public.group_messages.reactions` automatically when that column exists.
+ * If the column has NOT been added yet in Supabase SQL Editor, it seamlessly persists the exact
+ * same reaction JSON permanently inside a hidden Supabase Cloud row in `public.group_messages`
+ * (`group_id = '__rxn__<groupId>'`, `id = 'rxn::<messageId>'`) so reactions NEVER disappear on
+ * server restart and NEVER require running SQL manually.
+ */
+export async function supabaseToggleGroupMessageReaction(params: {
+  groupId: string;
+  messageId: string;
+  emoji: string;
+  userId: string;
+  userName?: string;
+  userPhotoUrl?: string;
+  currentReactions?: Record<string, GroupMessageReaction[]>;
+}): Promise<{
+  ok: boolean;
+  reactions?: Record<string, GroupMessageReaction[]>;
+  missingColumn?: boolean;
+  notFound?: boolean;
+  error?: string;
+}> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  const { groupId, messageId, emoji, userId, userName, userPhotoUrl } = params;
+  if (!groupId || !messageId || !emoji.trim() || !userId.trim()) {
+    return { ok: false, error: 'Missing reaction details.' };
+  }
+
+  const reactor = { uid: userId, name: userName, photoUrl: userPhotoUrl };
+
+  try {
+    // Path 1: Native `public.group_messages.reactions` jsonb column (when present)
+    if (nativeReactionsColAvailable !== false) {
+      const { data: existingRow, error: readErr } = await supabase
+        .from('group_messages')
+        .select('id, reactions')
+        .eq('id', messageId)
+        .maybeSingle();
+
+      if (!readErr) {
+        nativeReactionsColAvailable = true;
+        if (!existingRow) {
+          return {
+            ok: false,
+            notFound: true,
+            error: 'This message was not found in Supabase Cloud.',
+          };
+        }
+        const baseReactions = normalizeMessageReactions(
+          (existingRow as { reactions?: unknown }).reactions ?? params.currentReactions
+        );
+        const nextReactions = toggleReactionMap(baseReactions, emoji, reactor);
+        const { error: updateErr } = await supabase
+          .from('group_messages')
+          .update({ reactions: nextReactions })
+          .eq('id', messageId);
+
+        if (!updateErr) {
+          broadcastGroupEvent(groupId, 'react_msg', {
+            messageId,
+            reactions: nextReactions,
+          });
+          return { ok: true, reactions: nextReactions };
+        }
+        if (!isMissingReactionsColumnError(updateErr)) {
+          return { ok: false, error: updateErr.message || 'Could not save reaction to Supabase Cloud.' };
+        }
+        nativeReactionsColAvailable = false;
+      } else if (isMissingReactionsColumnError(readErr)) {
+        nativeReactionsColAvailable = false;
+      } else {
+        return { ok: false, error: readErr.message || 'Could not load current reactions.' };
+      }
+    }
+
+    // Path 2: Zero-SQL permanent Supabase Cloud sidecar row inside `public.group_messages`
+    const rxnId = reactionRowId(messageId);
+    const rxnGroupId = reactionGroupId(groupId);
+    const { data: sidecarRow, error: sidecarReadErr } = await supabase
+      .from('group_messages')
+      .select('id, text')
+      .eq('id', rxnId)
+      .maybeSingle();
+
+    if (sidecarReadErr) {
+      return { ok: false, error: sidecarReadErr.message || 'Could not load reactions from Supabase Cloud.' };
+    }
+
+    const baseSidecar = sidecarRow
+      ? parseReactionSidecarText((sidecarRow as { text?: string | null }).text)
+      : normalizeMessageReactions(params.currentReactions);
+    const nextReactions = toggleReactionMap(baseSidecar, emoji, reactor);
+
+    if (Object.keys(nextReactions).length === 0) {
+      if (sidecarRow) {
+        const { error: delErr } = await supabase
+          .from('group_messages')
+          .delete()
+          .eq('id', rxnId);
+        if (delErr) {
+          return { ok: false, error: delErr.message || 'Could not remove reaction.' };
+        }
+      }
+    } else {
+      const { error: upsertErr } = await supabase
+        .from('group_messages')
+        .upsert(
+          {
+            id: rxnId,
+            group_id: rxnGroupId,
+            sender_uid: '__rxn__',
+            sender_name: '__rxn__',
+            sender_is_host: false,
+            sender_is_official: false,
+            type: 'text',
+            text: JSON.stringify(nextReactions),
+          },
+          { onConflict: 'id' }
+        );
+      if (upsertErr) {
+        return {
+          ok: false,
+          error: upsertErr.message || 'Could not save reaction to Supabase Cloud.',
+        };
+      }
+    }
+
+    broadcastGroupEvent(groupId, 'react_msg', {
+      messageId,
+      reactions: nextReactions,
+    });
+    return { ok: true, reactions: nextReactions };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not save reaction.',
+    };
   }
 }
 
@@ -1775,7 +2115,10 @@ export function subscribeSupabaseGroupMessages(
         }
         for (const r of rows) {
           if (deletedIds.has(r.id)) continue;
-          if (!msgMap.has(r.id)) changed = true;
+          const prev = msgMap.get(r.id);
+          if (!prev || !areReactionsEqual(prev.reactions, r.reactions)) {
+            changed = true;
+          }
           msgMap.set(r.id, r);
           if (r.createdAt > latestCreatedAtMs) latestCreatedAtMs = r.createdAt;
         }
@@ -1800,6 +2143,23 @@ export function subscribeSupabaseGroupMessages(
       if (incoming.createdAt > latestCreatedAtMs) latestCreatedAtMs = incoming.createdAt;
       emitSorted();
     })
+    .on('broadcast', { event: 'react_msg' }, (ev) => {
+      const payload = ev?.payload as
+        | { messageId?: string; reactions?: unknown }
+        | undefined;
+      if (!payload?.messageId || deletedIds.has(payload.messageId)) return;
+      const existing = msgMap.get(payload.messageId);
+      if (!existing) {
+        debouncedPull.schedule();
+        return;
+      }
+      const nextReactions = normalizeMessageReactions(payload.reactions);
+      msgMap.set(payload.messageId, {
+        ...existing,
+        reactions: Object.keys(nextReactions).length > 0 ? nextReactions : undefined,
+      });
+      emitSorted();
+    })
     .on('broadcast', { event: 'delete_msg' }, (ev) => {
       const delId = (ev?.payload as { messageId?: string } | undefined)?.messageId;
       if (!delId) return;
@@ -1816,6 +2176,67 @@ export function subscribeSupabaseGroupMessages(
         filter: `group_id=eq.${groupId}`,
       },
       () => debouncedPull.schedule()
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: 'UPDATE',
+        schema: 'public',
+        table: 'group_messages',
+        filter: `group_id=eq.${groupId}`,
+      },
+      (payload) => {
+        const updated = payload?.new as SupabaseGroupMessageRow | undefined;
+        if (!updated?.id || deletedIds.has(updated.id)) return;
+        const existing = msgMap.get(updated.id);
+        if (!existing) {
+          debouncedPull.schedule();
+          return;
+        }
+        const nextReactions = normalizeMessageReactions(updated.reactions);
+        if (areReactionsEqual(existing.reactions, nextReactions)) return;
+        msgMap.set(updated.id, {
+          ...existing,
+          reactions: Object.keys(nextReactions).length > 0 ? nextReactions : undefined,
+        });
+        emitSorted();
+      }
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'group_messages',
+        filter: `group_id=eq.${reactionGroupId(groupId)}`,
+      },
+      (payload) => {
+        if (payload.eventType === 'DELETE') {
+          const oldId = String((payload?.old as { id?: string } | undefined)?.id || '');
+          if (!oldId.startsWith(REACTION_ROW_PREFIX)) return;
+          const targetMsgId = oldId.slice(REACTION_ROW_PREFIX.length);
+          const existing = msgMap.get(targetMsgId);
+          if (!existing || !existing.reactions) return;
+          msgMap.set(targetMsgId, { ...existing, reactions: undefined });
+          emitSorted();
+          return;
+        }
+        const row = payload?.new as { id?: string; text?: string | null } | undefined;
+        if (!row?.id || !row.id.startsWith(REACTION_ROW_PREFIX)) return;
+        const targetMsgId = row.id.slice(REACTION_ROW_PREFIX.length);
+        const existing = msgMap.get(targetMsgId);
+        if (!existing) {
+          debouncedPull.schedule();
+          return;
+        }
+        const nextReactions = parseReactionSidecarText(row.text);
+        if (areReactionsEqual(existing.reactions, nextReactions)) return;
+        msgMap.set(targetMsgId, {
+          ...existing,
+          reactions: Object.keys(nextReactions).length > 0 ? nextReactions : undefined,
+        });
+        emitSorted();
+      }
     )
     .on(
       'postgres_changes',
@@ -1848,7 +2269,7 @@ export function subscribeSupabaseGroupMessages(
     }
   }, 15_000);
   const onVis = () => {
-    if (document.visibilityState === 'visible') pull(true);
+    if (document.visibilityState === 'visible') pull(false);
   };
   document.addEventListener('visibilitychange', onVis);
 

@@ -9,6 +9,7 @@ import {
   Lock,
   RefreshCw,
   Search,
+  Shuffle,
   Sparkles,
 } from 'lucide-react';
 import {
@@ -50,7 +51,7 @@ interface QAStudyViewProps {
 const OPTION_KEYS: OptionKey[] = ['A', 'B', 'C', 'D'];
 const PAGE_STEP = 25;
 
-type SourceFilter = 'all' | 'past_verified' | 'demo_sample' | 'ai_possible';
+type SourceFilter = 'all' | 'jamb_novel' | 'past_verified' | 'demo_sample' | 'ai_possible';
 
 export function QAStudyView({
   subjects,
@@ -70,9 +71,11 @@ export function QAStudyView({
 }: QAStudyViewProps) {
   const [subjectId, setSubjectId] = useState<SubjectId>(initialSubjectId);
   const [topicId, setTopicId] = useState<string>(initialTopicId || 'all');
+  const [subtopicFilter, setSubtopicFilter] = useState<string>('all');
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [showAnswersDefault, setShowAnswersDefault] = useState(true);
+  const [shuffleSeed, setShuffleSeed] = useState<number>(0);
   const [toggledIds, setToggledIds] = useState<Record<string, boolean>>({});
   const [visibleCount, setVisibleCount] = useState(PAGE_STEP);
   const [aiExplanations, setAiExplanations] = useState<Record<string, string>>(() =>
@@ -123,11 +126,34 @@ export function QAStudyView({
 
   const lockedHiddenCount = Math.max(0, allApprovedForSubject.length - accessiblePool.length);
 
+  const novelSubtopics = useMemo(() => {
+    if (subjectId !== 'english' || topicId !== 'eng-novel') return [];
+    const counts = new Map<string, number>();
+    for (const q of accessiblePool) {
+      if (q.topicId !== 'eng-novel') continue;
+      const key = (q.subtopic || 'General').trim();
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    return Array.from(counts.entries()).sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }));
+  }, [accessiblePool, subjectId, topicId]);
+
   const filteredQuestions = useMemo(() => {
     const qLower = searchQuery.trim().toLowerCase();
-    return accessiblePool.filter((q) => {
+    const list = accessiblePool.filter((q) => {
       if (topicId !== 'all' && q.topicId !== topicId) return false;
-      if (sourceFilter !== 'all' && q.sourceType !== sourceFilter) return false;
+      if (topicId === 'eng-novel' && subtopicFilter !== 'all' && (q.subtopic || 'General').trim() !== subtopicFilter) {
+        return false;
+      }
+      if (sourceFilter === 'jamb_novel' && q.topicId !== 'eng-novel') return false;
+      if (sourceFilter === 'ai_possible' && (q.sourceType !== 'ai_possible' || q.topicId === 'eng-novel')) return false;
+      if (
+        sourceFilter !== 'all' &&
+        sourceFilter !== 'jamb_novel' &&
+        sourceFilter !== 'ai_possible' &&
+        q.sourceType !== sourceFilter
+      ) {
+        return false;
+      }
       if (qLower) {
         const hay = `${q.text} ${q.options.A} ${q.options.B} ${q.options.C} ${q.options.D} ${
           q.explanation
@@ -136,7 +162,20 @@ export function QAStudyView({
       }
       return true;
     });
-  }, [accessiblePool, topicId, sourceFilter, searchQuery]);
+    if (shuffleSeed === 0 || list.length <= 1) return list;
+    // Fisher-Yates shuffle seeded by shuffleSeed so re-renders stay stable until clicked again
+    const copy = [...list];
+    let seed = shuffleSeed >>> 0;
+    const nextRand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    for (let i = copy.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(nextRand() * (i + 1));
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy;
+  }, [accessiblePool, topicId, subtopicFilter, sourceFilter, searchQuery, shuffleSeed]);
 
   const visibleQuestions = filteredQuestions.slice(0, visibleCount);
 
@@ -155,6 +194,17 @@ export function QAStudyView({
   const handleSubjectChange = (sid: SubjectId) => {
     setSubjectId(sid);
     setTopicId('all');
+    setSubtopicFilter('all');
+    setSourceFilter('all');
+    setSearchQuery('');
+    setVisibleCount(PAGE_STEP);
+    setToggledIds({});
+  };
+
+  const handleSelectJambNovel = () => {
+    setSubjectId('english');
+    setTopicId('eng-novel');
+    setSubtopicFilter('all');
     setSourceFilter('all');
     setSearchQuery('');
     setVisibleCount(PAGE_STEP);
@@ -223,9 +273,10 @@ export function QAStudyView({
     }
   };
 
-  const formatSourceLabel = (sourceType: Question['sourceType']) => {
-    if (sourceType === 'past_verified') return 'Verified Past';
-    if (sourceType === 'ai_possible') return 'Possible Practice';
+  const formatSourceLabel = (q: Question) => {
+    if (q.topicId === 'eng-novel') return 'JAMB Novel';
+    if (q.sourceType === 'past_verified') return 'Verified Past';
+    if (q.sourceType === 'ai_possible') return 'Possible Practice';
     return 'Sample Demo';
   };
 
@@ -297,10 +348,10 @@ export function QAStudyView({
             </div>
           </div>
 
-          {/* Subject Switcher */}
+          {/* Subject Switcher + JAMB Novel Shortcut */}
           <div className="mt-5 flex flex-wrap gap-2">
             {subjects.map((subj) => {
-              const active = subj.id === subjectId;
+              const active = subj.id === subjectId && topicId !== 'eng-novel';
               return (
                 <button
                   key={subj.id}
@@ -316,6 +367,18 @@ export function QAStudyView({
                 </button>
               );
             })}
+            <button
+              type="button"
+              onClick={handleSelectJambNovel}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition whitespace-nowrap ${
+                subjectId === 'english' && topicId === 'eng-novel'
+                  ? 'bg-[#FDE047] text-[#071529] ring-2 ring-[#D4A017]'
+                  : 'border border-[#D4A017]/70 bg-[#132E54] text-[#FDE047] hover:bg-[#D4A017] hover:text-[#071529]'
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              JAMB Novel
+            </button>
           </div>
         </div>
       </section>
@@ -361,6 +424,7 @@ export function QAStudyView({
               value={topicId}
               onChange={(e) => {
                 setTopicId(e.target.value);
+                setSubtopicFilter('all');
                 setVisibleCount(PAGE_STEP);
               }}
               className="w-full rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-3 py-2 text-xs font-semibold text-[#0B1F3A]"
@@ -374,6 +438,26 @@ export function QAStudyView({
                 </option>
               ))}
             </select>
+            {subjectId === 'english' && topicId === 'eng-novel' && novelSubtopics.length > 0 && (
+              <select
+                value={subtopicFilter}
+                onChange={(e) => {
+                  setSubtopicFilter(e.target.value);
+                  setVisibleCount(PAGE_STEP);
+                }}
+                aria-label="Filter JAMB Novel chapter"
+                className="mt-2 w-full rounded-lg border border-[#D4A017] bg-[#FFFDF4] px-3 py-1.5 text-xs font-semibold text-[#0B1F3A]"
+              >
+                <option value="all">
+                  All Chapters ({novelSubtopics.reduce((acc, [, n]) => acc + n, 0)})
+                </option>
+                {novelSubtopics.map(([label, cnt]) => (
+                  <option key={label} value={label}>
+                    {label} ({cnt})
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
 
           <div className="md:col-span-2">
@@ -389,6 +473,9 @@ export function QAStudyView({
               className="w-full rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-3 py-2 text-xs font-semibold text-[#0B1F3A]"
             >
               <option value="all">{isUnlocked ? 'All Approved' : 'Demo Preview (10 max)'}</option>
+              {subjectId === 'english' && (
+                <option value="jamb_novel">JAMB Novel</option>
+              )}
               <option value="demo_sample">Sample Demo</option>
               <option value="past_verified" disabled={!isUnlocked}>
                 Verified Past{!isUnlocked ? ' (Locked)' : ''}
@@ -418,7 +505,7 @@ export function QAStudyView({
             </div>
           </div>
 
-          <div className="md:col-span-3">
+          <div className="md:col-span-3 flex flex-col gap-1.5">
             <button
               type="button"
               onClick={handleToggleGlobalAnswers}
@@ -440,6 +527,40 @@ export function QAStudyView({
                 </>
               )}
             </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={filteredQuestions.length <= 1}
+                onClick={() => {
+                  setShuffleSeed((prev) => {
+                    const next = Date.now() ^ Math.floor(Math.random() * 1e9);
+                    return next === prev ? prev + 1 : next || 1;
+                  });
+                  setVisibleCount(PAGE_STEP);
+                }}
+                className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-bold transition disabled:opacity-40 ${
+                  shuffleSeed > 0
+                    ? 'border-[#D4A017] bg-[#FFFBEB] text-[#0B1F3A] hover:bg-[#FEF3C7]'
+                    : 'border-[#CBD5E1] bg-white text-[#0B1F3A] hover:border-[#D4A017] hover:bg-[#FFFBEB]'
+                }`}
+              >
+                <Shuffle className="h-3.5 w-3.5 text-[#B45309]" />
+                {shuffleSeed > 0 ? 'Shuffle Again' : 'Shuffle Questions'}
+              </button>
+              {shuffleSeed > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShuffleSeed(0);
+                    setVisibleCount(PAGE_STEP);
+                  }}
+                  title="Restore original question order"
+                  className="rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-2.5 py-1.5 text-[11px] font-semibold text-[#475569] hover:bg-slate-100"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
@@ -506,8 +627,14 @@ export function QAStudyView({
                       <span className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-2 py-1 font-semibold text-[#334155]">
                         {topicName}
                       </span>
-                      <span className="rounded-md bg-amber-50 border border-amber-200 px-2 py-1 font-semibold text-amber-900">
-                        {formatSourceLabel(q.sourceType)}
+                      <span
+                        className={`rounded-md border px-2 py-1 font-semibold ${
+                          q.topicId === 'eng-novel'
+                            ? 'bg-[#0B1F3A] border-[#0B1F3A] text-[#FDE047]'
+                            : 'bg-amber-50 border-amber-200 text-amber-900'
+                        }`}
+                      >
+                        {formatSourceLabel(q)}
                       </span>
                     </div>
 

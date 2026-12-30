@@ -58,7 +58,7 @@ export function SubjectDetailView({
   onOpenLearning,
   onOpenQAStudy,
 }: SubjectDetailViewProps) {
-  const [tab, setTab] = useState<'topics' | 'possible'>('topics');
+  const [tab, setTab] = useState<'topics' | 'novel' | 'possible'>('topics');
   const [selectedTopicId, setSelectedTopicId] = useState<string | null>(null);
   const now = Date.now();
 
@@ -72,8 +72,15 @@ export function SubjectDetailView({
     entitlements.find((e) => e.subjectId === subject.id);
   const isUnlocked = isAdmin || isEntitlementActive(ent, now);
 
+  const novelQuestions = questions.filter(
+    (q) => q.subjectId === subject.id && q.topicId === 'eng-novel' && q.status === 'approved'
+  );
   const possibleQuestions = questions.filter(
-    (q) => q.subjectId === subject.id && q.sourceType === 'ai_possible' && q.status === 'approved'
+    (q) =>
+      q.subjectId === subject.id &&
+      q.sourceType === 'ai_possible' &&
+      q.topicId !== 'eng-novel' &&
+      q.status === 'approved'
   );
 
   const selectedTopic = subjectTopics.find((t) => t.id === selectedTopicId) || null;
@@ -129,6 +136,11 @@ export function SubjectDetailView({
               <span>
                 Sample Demo: <strong>{stats.demoSampleCount}</strong>
               </span>
+              {subject.id === 'english' && (
+                <span className="text-[#0B1F3A]">
+                  JAMB Novel: <strong>{stats.jambNovelCount}</strong>
+                </span>
+              )}
               <span>
                 Possible Practice: <strong>{stats.possibleCount}</strong>
               </span>
@@ -182,7 +194,7 @@ export function SubjectDetailView({
       </div>
 
       {/* Tabs */}
-      <div className="mt-6 flex border-b border-[#CBD5E1] gap-6">
+      <div className="mt-6 flex flex-wrap border-b border-[#CBD5E1] gap-6">
         <button
           type="button"
           onClick={() => setTab('topics')}
@@ -194,6 +206,20 @@ export function SubjectDetailView({
         >
           Syllabus Topics ({subjectTopics.length})
         </button>
+        {subject.id === 'english' && (
+          <button
+            type="button"
+            onClick={() => setTab('novel')}
+            className={`inline-flex items-center gap-1.5 pb-3 text-sm font-bold border-b-2 transition ${
+              tab === 'novel'
+                ? 'border-[#0B1F3A] text-[#0B1F3A]'
+                : 'border-transparent text-[#64748B] hover:text-[#0B1F3A]'
+            }`}
+          >
+            <BookOpen className="h-4 w-4 text-[#D4A017]" />
+            JAMB Novel ({novelQuestions.length})
+          </button>
+        )}
         <button
           type="button"
           onClick={() => setTab('possible')}
@@ -208,7 +234,90 @@ export function SubjectDetailView({
         </button>
       </div>
 
-      {tab === 'topics' ? (
+      {tab === 'novel' && subject.id === 'english' ? (
+        <div className="mt-6 space-y-4">
+          <div className="rounded-2xl border border-[#D4A017]/60 bg-white p-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <div className="inline-flex items-center gap-1.5 rounded bg-[#0B1F3A] px-2.5 py-0.5 text-[11px] font-bold text-[#FDE047] mb-2">
+                  <BookOpen className="h-3.5 w-3.5" />
+                  JAMB Novel Questions
+                </div>
+                <h2 className="font-display text-xl font-bold text-[#0B1F3A]">
+                  Use of English — JAMB Novel ({novelQuestions.length} Questions)
+                </h2>
+                <p className="mt-1 text-sm text-[#475569]">
+                  Practise chapter questions, vocabulary, synonyms, and comprehension strictly from
+                  the recommended JAMB novel — separate from Possible Practice.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2.5 shrink-0">
+                {onOpenQAStudy && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenQAStudy('english', 'eng-novel')}
+                    disabled={novelQuestions.length === 0}
+                    className="inline-flex items-center gap-2 rounded-lg border border-[#0B1F3A] bg-white px-4 py-2.5 text-sm font-bold text-[#0B1F3A] hover:bg-[#F6F8FB] disabled:opacity-40"
+                  >
+                    <BookOpen className="h-4 w-4 text-[#D4A017]" />
+                    Study Novel Q&amp;A
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onStartTopicPractice('english', 'eng-novel')}
+                  disabled={novelQuestions.length === 0}
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#0B1F3A] px-5 py-2.5 text-sm font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-40"
+                >
+                  <Play className="h-4 w-4" />
+                  Start JAMB Novel CBT
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {novelQuestions.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-10 text-center text-sm text-[#64748B]">
+              No JAMB Novel questions published yet. Generate chapter questions inside Admin Dashboard → JAMB Novels.
+            </div>
+          ) : (() => {
+            const chapterCounts = new Map<string, number>();
+            for (const q of novelQuestions) {
+              const label = (q.subtopic || 'General').trim();
+              chapterCounts.set(label, (chapterCounts.get(label) || 0) + 1);
+            }
+            const sortedChapters = Array.from(chapterCounts.entries()).sort((a, b) =>
+              a[0].localeCompare(b[0], undefined, { numeric: true })
+            );
+            return (
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {sortedChapters.map(([chapterLabel, count]) => (
+                  <div
+                    key={chapterLabel}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-[#CBD5E1] bg-white p-4"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate text-sm font-bold text-[#0B1F3A]">
+                        {chapterLabel}
+                      </div>
+                      <div className="text-xs font-mono text-[#64748B] tabular-nums">
+                        {count} JAMB Novel {count === 1 ? 'Q' : 'Qs'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onStartTopicPractice('english', 'eng-novel', chapterLabel)}
+                      className="shrink-0 rounded-lg bg-[#0B1F3A] px-3 py-1.5 text-xs font-bold text-[#FDE047] hover:bg-[#132E54]"
+                    >
+                      Practise
+                    </button>
+                  </div>
+                ))}
+              </div>
+            );
+          })()}
+        </div>
+      ) : tab === 'topics' ? (
         <div className="mt-6 space-y-5">
           {!isUnlocked && (
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-xl border border-[#D4A017]/60 bg-[#FEFCE8] px-5 py-4">
@@ -241,7 +350,7 @@ export function SubjectDetailView({
                     q.subjectId === subject.id &&
                     q.topicId === topic.id &&
                     q.status === 'approved' &&
-                    q.sourceType !== 'ai_possible'
+                    (topic.id === 'eng-novel' || q.sourceType !== 'ai_possible')
                 );
                 const mastery = masteryList.find((m) => m.topicId === topic.id);
                 const accessible = isUnlocked || topic.isFree;
@@ -382,7 +491,7 @@ export function SubjectDetailView({
                         q.topicId === selectedTopic.id &&
                         q.subtopic.toLowerCase() === sub.toLowerCase() &&
                         q.status === 'approved' &&
-                        q.sourceType !== 'ai_possible'
+                        (selectedTopic.id === 'eng-novel' || q.sourceType !== 'ai_possible')
                     ).length;
                     const accessible = isUnlocked || selectedTopic.isFree;
                     return (
