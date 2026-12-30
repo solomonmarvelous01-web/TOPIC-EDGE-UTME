@@ -286,10 +286,15 @@ export function HomePage({
                       style={{ width: `${pctVerified}%` }}
                     />
                   </div>
-                  <div className="flex items-center justify-between text-[11px] text-[#64748B]">
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-[#64748B]">
                     <span>{topicCount} syllabus topics</span>
                     <span>
                       {stats.demoSampleCount} Sample Demo · {stats.freeCount} Free
+                      {subject.id === 'english' && stats.jambNovelCount > 0 && (
+                        <>
+                          {' '}· <strong className="text-[#0B1F3A]">{stats.jambNovelCount} JAMB Novel</strong>
+                        </>
+                      )}
                     </span>
                   </div>
                 </div>

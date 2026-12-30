@@ -24,6 +24,7 @@ import {
   formatAccessDetail,
   formatNaira,
   isEntitlementActive,
+  isJambNovelQuestion,
 } from '../utils/topicEdgeLogic';
 import { MathText } from './MathText';
 
@@ -73,13 +74,13 @@ export function SubjectDetailView({
   const isUnlocked = isAdmin || isEntitlementActive(ent, now);
 
   const novelQuestions = questions.filter(
-    (q) => q.subjectId === subject.id && q.topicId === 'eng-novel' && q.status === 'approved'
+    (q) => q.subjectId === subject.id && isJambNovelQuestion(q) && q.status === 'approved'
   );
   const possibleQuestions = questions.filter(
     (q) =>
       q.subjectId === subject.id &&
       q.sourceType === 'ai_possible' &&
-      q.topicId !== 'eng-novel' &&
+      !isJambNovelQuestion(q) &&
       q.status === 'approved'
   );
 
@@ -348,9 +349,12 @@ export function SubjectDetailView({
                 const qList = questions.filter(
                   (q) =>
                     q.subjectId === subject.id &&
-                    q.topicId === topic.id &&
                     q.status === 'approved' &&
-                    (topic.id === 'eng-novel' || q.sourceType !== 'ai_possible')
+                    (topic.id === 'eng-novel'
+                      ? isJambNovelQuestion(q)
+                      : q.topicId === topic.id &&
+                        q.sourceType !== 'ai_possible' &&
+                        !isJambNovelQuestion(q))
                 );
                 const mastery = masteryList.find((m) => m.topicId === topic.id);
                 const accessible = isUnlocked || topic.isFree;

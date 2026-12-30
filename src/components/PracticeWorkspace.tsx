@@ -22,7 +22,7 @@ import {
   SubjectMeta,
   Topic,
 } from '../types';
-import { AI_POSSIBLE_DISCLAIMER } from '../utils/topicEdgeLogic';
+import { AI_POSSIBLE_DISCLAIMER, isJambNovelQuestion } from '../utils/topicEdgeLogic';
 import { getPublicSourceReference, isPlaceholderExplanation } from '../utils/explanationUtils';
 import {
   fetchShortExplanation,
@@ -117,7 +117,7 @@ export function PracticeWorkspace({
     }
     return questions.filter((q) => {
       if (q.subjectId !== subjectId || q.status !== 'approved') return false;
-      if (mode === 'possible' && (q.sourceType !== 'ai_possible' || q.topicId === 'eng-novel')) {
+      if (mode === 'possible' && (q.sourceType !== 'ai_possible' || isJambNovelQuestion(q))) {
         return false;
       }
       if (!isUnlocked && !q.isFree) return false;
@@ -444,25 +444,46 @@ export function PracticeWorkspace({
               </div>
             )}
 
-            {activeTopicObj && (
-              <div>
-                <label className="block text-xs font-bold uppercase tracking-wider text-[#475569] mb-1.5">
-                  Subtopic (Optional)
-                </label>
-                <select
-                  value={subtopicFilter}
-                  onChange={(e) => setSubtopicFilter(e.target.value)}
-                  className="w-full rounded-lg border border-[#CBD5E1] bg-white px-3.5 py-2.5 text-sm font-medium text-[#0B1F3A] focus:border-[#0B1F3A] focus:outline-none"
-                >
-                  <option value="all">All Subtopics</option>
-                  {activeTopicObj.subtopics.map((sub) => (
-                    <option key={sub} value={sub}>
-                      {sub}
+            {activeTopicObj && (() => {
+              const dynamicSubs =
+                activeTopicObj.id === 'eng-novel'
+                  ? Array.from(
+                      new Set([
+                        ...questions
+                          .filter(
+                            (q) =>
+                              q.subjectId === subjectId &&
+                              q.topicId === 'eng-novel' &&
+                              q.status === 'approved' &&
+                              q.subtopic?.trim()
+                          )
+                          .map((q) => q.subtopic.trim()),
+                        ...activeTopicObj.subtopics,
+                      ])
+                    ).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+                  : activeTopicObj.subtopics;
+              return (
+                <div>
+                  <label className="block text-xs font-bold uppercase tracking-wider text-[#475569] mb-1.5">
+                    {activeTopicObj.id === 'eng-novel' ? 'Novel Chapter (Optional)' : 'Subtopic (Optional)'}
+                  </label>
+                  <select
+                    value={subtopicFilter}
+                    onChange={(e) => setSubtopicFilter(e.target.value)}
+                    className="w-full rounded-lg border border-[#CBD5E1] bg-white px-3.5 py-2.5 text-sm font-medium text-[#0B1F3A] focus:border-[#0B1F3A] focus:outline-none"
+                  >
+                    <option value="all">
+                      {activeTopicObj.id === 'eng-novel' ? 'All Novel Chapters' : 'All Subtopics'}
                     </option>
-                  ))}
-                </select>
-              </div>
-            )}
+                    {dynamicSubs.map((sub) => (
+                      <option key={sub} value={sub}>
+                        {sub}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              );
+            })()}
 
             <div>
               <label className="block text-xs font-bold uppercase tracking-wider text-[#475569] mb-1.5">
@@ -645,7 +666,7 @@ export function PracticeWorkspace({
                 {currentSubject.name}
               </span>
               <span className="rounded bg-[#EEF2F7] px-2 py-0.5 text-[11px] font-semibold text-[#334155]">
-                {topicId === 'eng-novel' || currentQ?.topicId === 'eng-novel'
+                {topicId === 'eng-novel' || (currentQ && isJambNovelQuestion(currentQ))
                   ? mode === 'cbt'
                     ? 'JAMB Novel CBT'
                     : 'JAMB Novel'
@@ -837,7 +858,7 @@ export function PracticeWorkspace({
                 </span>
                 <span
                   className={`rounded px-2 py-0.5 font-semibold border ${
-                    currentQ.topicId === 'eng-novel'
+                    isJambNovelQuestion(currentQ)
                       ? 'bg-[#0B1F3A] border-[#0B1F3A] text-[#FDE047]'
                       : currentQ.sourceType === 'past_verified'
                       ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
@@ -846,7 +867,7 @@ export function PracticeWorkspace({
                       : 'bg-sky-50 border-sky-200 text-sky-800'
                   }`}
                 >
-                  {currentQ.topicId === 'eng-novel'
+                  {isJambNovelQuestion(currentQ)
                     ? 'JAMB Novel'
                     : currentQ.sourceType === 'past_verified'
                     ? 'Verified Past Question'

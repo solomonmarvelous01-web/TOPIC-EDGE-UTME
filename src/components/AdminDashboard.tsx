@@ -3053,6 +3053,11 @@ export function AdminDashboard({
                           <span className="ml-1.5 text-[10px] text-[#64748B]">
                             ({st.possibleFreeCount} free · {st.possibleLockedCount} locked)
                           </span>
+                          {s.id === 'english' && st.jambNovelCount > 0 && (
+                            <div className="mt-0.5 text-[10px] font-sans font-bold text-[#0B1F3A]">
+                              + {st.jambNovelCount.toLocaleString()} JAMB Novel
+                            </div>
+                          )}
                         </td>
                         <td className="px-4 py-3">{st.pendingReviewCount}</td>
                         <td className="px-4 py-3 text-[#475569]">{st.remainingToTarget.toLocaleString()}</td>
@@ -4959,7 +4964,9 @@ export function AdminDashboard({
                 <div
                   key={q.id}
                   className={`flex flex-col sm:flex-row sm:items-start justify-between gap-3 rounded-xl border border-l-4 p-4 transition ${
-                    q.sourceType === 'past_verified'
+                    q.topicId === 'eng-novel'
+                      ? 'border-l-[#D4A017]'
+                      : q.sourceType === 'past_verified'
                       ? 'border-l-emerald-500'
                       : q.sourceType === 'ai_possible'
                       ? 'border-l-indigo-500'

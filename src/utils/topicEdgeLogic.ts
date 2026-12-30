@@ -140,6 +140,15 @@ export function canAccessQuestion(
 export const POSSIBLE_TARGET_PER_SUBJECT = 200;
 export const FREE_POSSIBLE_PREVIEW_COUNT = 2;
 
+export function isJambNovelQuestion(
+  q: Pick<Question, 'subjectId' | 'topicId' | 'sourceReference' | 'subtopic'>
+): boolean {
+  if (q.topicId === 'eng-novel') return true;
+  if (q.subjectId !== 'english') return false;
+  const hay = `${q.sourceReference || ''} ${q.subtopic || ''}`.toLowerCase();
+  return hay.includes('jamb novel') || hay.includes('wounds of wind');
+}
+
 export function computeSubjectStats(
   subjectId: SubjectId,
   questions: Question[],
@@ -149,10 +158,10 @@ export function computeSubjectStats(
   const subQs = questions.filter((q) => q.subjectId === subjectId && q.status === 'approved');
   const verifiedPastCount = subQs.filter((q) => q.sourceType === 'past_verified').length;
   const demoSampleCount = subQs.filter((q) => q.sourceType === 'demo_sample').length;
-  const jambNovelList = subQs.filter((q) => q.topicId === 'eng-novel');
+  const jambNovelList = subQs.filter((q) => isJambNovelQuestion(q));
   const jambNovelCount = jambNovelList.length;
   const possibleList = subQs.filter(
-    (q) => q.sourceType === 'ai_possible' && q.topicId !== 'eng-novel'
+    (q) => q.sourceType === 'ai_possible' && !isJambNovelQuestion(q)
   );
   const possibleCount = possibleList.length;
   const possibleFreeCount = possibleList.filter((q) => q.isFree).length;

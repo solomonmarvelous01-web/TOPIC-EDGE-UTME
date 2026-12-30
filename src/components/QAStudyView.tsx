@@ -27,7 +27,7 @@ import {
   loadAllCachedExplanations,
   warmExplanationCacheFromServer,
 } from '../utils/explanationCache';
-import { formatNaira, isEntitlementActive } from '../utils/topicEdgeLogic';
+import { formatNaira, isEntitlementActive, isJambNovelQuestion } from '../utils/topicEdgeLogic';
 import { useOnlineStatus } from '../hooks/usePWA';
 import { MathText } from './MathText';
 
@@ -144,8 +144,8 @@ export function QAStudyView({
       if (topicId === 'eng-novel' && subtopicFilter !== 'all' && (q.subtopic || 'General').trim() !== subtopicFilter) {
         return false;
       }
-      if (sourceFilter === 'jamb_novel' && q.topicId !== 'eng-novel') return false;
-      if (sourceFilter === 'ai_possible' && (q.sourceType !== 'ai_possible' || q.topicId === 'eng-novel')) return false;
+      if (sourceFilter === 'jamb_novel' && !isJambNovelQuestion(q)) return false;
+      if (sourceFilter === 'ai_possible' && (q.sourceType !== 'ai_possible' || isJambNovelQuestion(q))) return false;
       if (
         sourceFilter !== 'all' &&
         sourceFilter !== 'jamb_novel' &&
@@ -274,7 +274,7 @@ export function QAStudyView({
   };
 
   const formatSourceLabel = (q: Question) => {
-    if (q.topicId === 'eng-novel') return 'JAMB Novel';
+    if (isJambNovelQuestion(q)) return 'JAMB Novel';
     if (q.sourceType === 'past_verified') return 'Verified Past';
     if (q.sourceType === 'ai_possible') return 'Possible Practice';
     return 'Sample Demo';
@@ -629,7 +629,7 @@ export function QAStudyView({
                       </span>
                       <span
                         className={`rounded-md border px-2 py-1 font-semibold ${
-                          q.topicId === 'eng-novel'
+                          isJambNovelQuestion(q)
                             ? 'bg-[#0B1F3A] border-[#0B1F3A] text-[#FDE047]'
                             : 'bg-amber-50 border-amber-200 text-amber-900'
                         }`}
