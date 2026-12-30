@@ -3886,6 +3886,7 @@ function buildSupabaseChapterPayload(chapter: JambNovelChapter) {
 export async function supabaseFetchJambNovels(includeDrafts: boolean): Promise<{
   novels: JambNovel[];
   tableMissing: boolean;
+  error?: string;
 }> {
   if (!supabase) return { novels: [], tableMissing: false };
   try {
@@ -3900,14 +3901,18 @@ export async function supabaseFetchJambNovels(includeDrafts: boolean): Promise<{
     const { data, error } = await q;
     if (error) {
       if (isMissingRelationError(error)) {
-        return { novels: [], tableMissing: true };
+        return { novels: [], tableMissing: true, error: error.message };
       }
-      return { novels: [], tableMissing: false };
+      return { novels: [], tableMissing: false, error: error.message };
     }
     const rows = (data || []) as unknown as SupabaseJambNovelRow[];
     return { novels: rows.map(mapSupabaseNovelRow), tableMissing: false };
-  } catch {
-    return { novels: [], tableMissing: false };
+  } catch (err) {
+    return {
+      novels: [],
+      tableMissing: false,
+      error: err instanceof Error ? err.message : 'Supabase novels fetch failed.',
+    };
   }
 }
 
@@ -4005,7 +4010,7 @@ export async function supabaseUpsertJambNovelChaptersBatch(
   const novelRes = await supabaseUpsertJambNovel(updatedNovel);
   if (!novelRes.ok) return novelRes;
   try {
-    const CHUNK = 15;
+    const CHUNK = 3;
     for (let i = 0; i < chapters.length; i += CHUNK) {
       const slice = chapters.slice(i, i + CHUNK).map(buildSupabaseChapterPayload);
       const { error } = await supabase
@@ -4078,6 +4083,22 @@ export async function supabaseDeleteJambNovelChapter(
       error: err instanceof Error ? err.message : 'Supabase chapter delete failed.',
     };
   }
+}
+
+export function supabaseSubscribeJambNovels(onChange: () => void): () => void {
+  if (!supabase) return () => {};
+  const client = supabase;
+  const channel = client
+    .channel('jamb-novels-live')
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'jamb_novels' },
+      () => onChange()
+    )
+    .subscribe();
+  return () => {
+    void client.removeChannel(channel);
+  };
 }
 
 

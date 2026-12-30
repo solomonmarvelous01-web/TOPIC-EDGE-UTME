@@ -36,6 +36,7 @@ import { downloadStudyLessonPdf } from '../utils/pdfQuestionTools';
 import { buildChapterSegments, SpeechSegment } from '../utils/speechText';
 import { getAuthIdToken } from '../lib/firebase';
 import { loadMergedNovels } from '../lib/novelsStore';
+import { supabaseSubscribeJambNovels } from '../lib/supabase';
 import { useOnlineStatus } from '../hooks/usePWA';
 import { Logo } from './Logo';
 import { MathText } from './MathText';
@@ -161,6 +162,15 @@ export function SubjectLearningView({
       })
       .catch(() => {});
     loadJambNovels();
+    const unsubNovels = supabaseSubscribeJambNovels(() => {
+      loadJambNovels();
+    });
+    const onFocus = () => loadJambNovels();
+    window.addEventListener('focus', onFocus);
+    return () => {
+      unsubNovels();
+      window.removeEventListener('focus', onFocus);
+    };
   }, [loadJambNovels]);
 
   // Load available browser English voices (prioritising on-device voices so Voice Mode works offline!)
@@ -754,6 +764,13 @@ export function SubjectLearningView({
                     ? 'Click "Add / Manage Novels" above to upload the front cover photo and chapters of any released JAMB novel.'
                     : 'Recommended JAMB novels and chapters will appear here as soon as they are uploaded.'}
                 </p>
+                <button
+                  type="button"
+                  onClick={() => loadJambNovels()}
+                  className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-[#1E3A5F] bg-[#132B4F] px-3.5 py-2 text-xs font-bold text-[#FDE047] transition hover:border-[#D4A017]"
+                >
+                  Refresh Novels
+                </button>
               </div>
             ) : (
               <div className="mt-8 grid gap-8 sm:grid-cols-2 lg:grid-cols-3">

@@ -96,18 +96,21 @@ export function AdminNovelsManager({
   const [errorMsg, setErrorMsg] = useState('');
   const [syncingCloud, setSyncingCloud] = useState(false);
   const [sqlCopied, setSqlCopied] = useState(false);
+  const [showSqlPanel, setShowSqlPanel] = useState(false);
   const [cloudStats, setCloudStats] = useState<{
     firestoreNovels: number;
     firestoreChapters: number;
     supabaseNovels: number;
     supabaseChapters: number;
     supabaseTableMissing: boolean;
+    supabaseError?: string;
   }>({
     firestoreNovels: 0,
     firestoreChapters: 0,
     supabaseNovels: 0,
     supabaseChapters: 0,
     supabaseTableMissing: false,
+    supabaseError: undefined,
   });
 
   // Novel form state (create or edit)
@@ -220,6 +223,7 @@ export function AdminNovelsManager({
           supabaseCount,
           supabaseChapterCount,
           supabaseTableMissing,
+          supabaseError,
         } = await loadMergedNovels({
           includeDrafts: true,
           headers,
@@ -231,7 +235,11 @@ export function AdminNovelsManager({
           supabaseNovels: supabaseCount,
           supabaseChapters: supabaseChapterCount,
           supabaseTableMissing,
+          supabaseError,
         });
+        if (supabaseTableMissing || supabaseError) {
+          setShowSqlPanel(true);
+        }
         setSelectedNovelId((prev) => {
           if (prev && list.some((n) => n.id === prev)) return prev;
           return list[0]?.id ?? null;
@@ -265,6 +273,7 @@ export function AdminNovelsManager({
               supabaseNovels: refreshed.supabaseCount,
               supabaseChapters: refreshed.supabaseChapterCount,
               supabaseTableMissing: refreshed.supabaseTableMissing || anyMissing,
+              supabaseError: refreshed.supabaseError,
             });
           }
         }
@@ -291,26 +300,35 @@ export function AdminNovelsManager({
       let sbOkCount = 0;
       let totalChaptersPushed = 0;
       let missingTable = false;
+      let lastCloudError: string | undefined;
       for (const n of novels) {
         const res = await healNovelToCloudIfNeeded(n, headers);
         if (res.firestoreOk) fsOkCount += 1;
         if (res.supabaseOk) sbOkCount += 1;
         if (res.supabaseTableMissing) missingTable = true;
+        if (res.error && !lastCloudError) lastCloudError = res.error;
         totalChaptersPushed += res.chaptersSynced;
       }
       const refreshed = await loadMergedNovels({ includeDrafts: true, headers });
       setNovels(refreshed.novels);
+      const effectiveError = lastCloudError || refreshed.supabaseError;
       setCloudStats({
         firestoreNovels: refreshed.cloudCount,
         firestoreChapters: refreshed.cloudChapterCount,
         supabaseNovels: refreshed.supabaseCount,
         supabaseChapters: refreshed.supabaseChapterCount,
         supabaseTableMissing: refreshed.supabaseTableMissing || missingTable,
+        supabaseError: effectiveError,
       });
+      if (missingTable || effectiveError) {
+        setShowSqlPanel(true);
+      }
       if (sbOkCount === 0 && fsOkCount === 0) {
         setErrorMsg(
           missingTable
-            ? 'Run the short Supabase SQL snippet below once, then click Sync All to Cloud again.'
+            ? 'Run the Supabase SQL snippet below once, then click Sync All to Cloud again.'
+            : effectiveError
+            ? `Cloud sync error: ${effectiveError}`
             : 'Could not reach cloud storage. Sign in as Admin and verify your internet connection.'
         );
       } else {
@@ -321,7 +339,9 @@ export function AdminNovelsManager({
           `Synced ${novels.length} novel${novels.length === 1 ? '' : 's'} and ${totalChaptersPushed} chapter${
             totalChaptersPushed === 1 ? '' : 's'
           } to ${targets.join(' & ')}!${
-            missingTable ? ' (Run the SQL below once to enable Supabase Cloud too.)' : ' Refresh your live website on Chrome to see them.'
+            missingTable
+              ? ' (Run the SQL below once to enable Supabase Cloud too.)'
+              : ' Refresh your live website on Chrome to see them.'
           }`
         );
       }
@@ -1502,22 +1522,38 @@ export function AdminNovelsManager({
               </span>
             )}
           </div>
-          <button
-            type="button"
-            disabled={syncingCloud || novels.length === 0}
-            onClick={() => void handleSyncAllToCloud()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3.5 py-2 text-xs font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
-          >
-            {syncingCloud ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Cloud className="h-3.5 w-3.5" />
-            )}
-            {syncingCloud ? 'Syncing…' : 'Sync All to Cloud'}
-          </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSqlPanel((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-xs font-bold text-[#0B1F3A] hover:bg-[#F1F5F9]"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                {showSqlPanel ? 'Hide SQL' : 'Supabase SQL'}
+              </button>
+              <button
+                type="button"
+                disabled={syncingCloud || novels.length === 0}
+                onClick={() => void handleSyncAllToCloud()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3.5 py-2 text-xs font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
+              >
+                {syncingCloud ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Cloud className="h-3.5 w-3.5" />
+                )}
+                {syncingCloud ? 'Syncing…' : 'Sync All to Cloud'}
+              </button>
+            </div>
         </div>
 
-        {isSupabaseConfigured && cloudStats.supabaseTableMissing && (
+        {cloudStats.supabaseError && !cloudStats.supabaseTableMissing && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[11px] font-semibold text-red-800">
+            Supabase notice: {cloudStats.supabaseError}
+          </div>
+        )}
+
+        {(showSqlPanel || (isSupabaseConfigured && cloudStats.supabaseTableMissing)) && (
           <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-[11px] font-semibold text-amber-900">
@@ -1532,7 +1568,7 @@ export function AdminNovelsManager({
                 {sqlCopied ? 'Copied!' : 'Copy SQL'}
               </button>
             </div>
-            <pre className="max-h-28 overflow-auto rounded bg-[#071529] p-2.5 text-[10px] leading-relaxed text-[#E2E8F0]">
+            <pre className="max-h-36 overflow-auto rounded bg-[#071529] p-2.5 text-[10px] leading-relaxed text-[#E2E8F0]">
               {JAMB_NOVELS_SUPABASE_SQL}
             </pre>
           </div>

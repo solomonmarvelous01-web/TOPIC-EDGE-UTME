@@ -1063,6 +1063,10 @@ create policy "jamb_novels_open_all" on public.jamb_novels for all using (true) 
 drop policy if exists "jamb_novel_chapters_open_all" on public.jamb_novel_chapters;
 create policy "jamb_novel_chapters_open_all" on public.jamb_novel_chapters for all using (true) with check (true);
 
+grant usage on schema public to anon, authenticated;
+grant select, insert, update, delete on public.jamb_novels to anon, authenticated;
+grant select, insert, update, delete on public.jamb_novel_chapters to anon, authenticated;
+
 do $$
 begin
   begin

@@ -512,3 +512,143 @@ export function validateBulkRows(
     duplicateCount,
   };
 }
+
+const OPTION_KEYS: OptionKey[] = ['A', 'B', 'C', 'D'];
+
+export function hasLetterDependentOption(options: Record<OptionKey, string>): boolean {
+  const combined = OPTION_KEYS.map((k) => String(options[k] || '').trim()).join(' | ');
+  if (/\b(all|none|both|neither)\s+(of\s+)?(the\s+)?(above|below|these|those|them|options)\b/i.test(combined)) {
+    return true;
+  }
+  if (/\b(both|neither|either)\s+[abcd]\s*(and|or|nor|&|,)\s*[abcd]\b/i.test(combined)) {
+    return true;
+  }
+  if (/\boptions?\s+[abcd]\s*(and|or|&|,)\s*[abcd]\b/i.test(combined)) {
+    return true;
+  }
+  if (/^\s*([abcd])\s*(and|&|or)\s*([abcd])(\s+only)?\.?\s*$/i.test(combined)) {
+    return true;
+  }
+  for (const k of OPTION_KEYS) {
+    const val = String(options[k] || '').trim();
+    if (/^\s*(all|none|both|neither)\s+(above|below|of them|of these|of the above|of the below)\b/i.test(val)) {
+      return true;
+    }
+    if (/^\s*([abcd])\s*(,|&|and|or)\s*([abcd])(\s*(,|&|and|or)\s*([abcd]))?(\s+only)?\.?\s*$/i.test(val)) {
+      return true;
+    }
+    if (/^\s*(only|except)\s+(option\s+)?[abcd]\b/i.test(val)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function fisherYatesShuffle<T>(items: T[]): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+export function shuffleQuestionOptionsBalanced(questions: Question[]): {
+  questions: Question[];
+  shuffledCount: number;
+  skippedCount: number;
+  distribution: Record<OptionKey, number>;
+} {
+  const eligibleIndices: number[] = [];
+  for (let i = 0; i < questions.length; i += 1) {
+    const q = questions[i];
+    if (
+      q &&
+      q.options &&
+      OPTION_KEYS.every((k) => String(q.options[k] || '').trim().length > 0) &&
+      OPTION_KEYS.includes(q.correctAnswer) &&
+      !hasLetterDependentOption(q.options)
+    ) {
+      eligibleIndices.push(i);
+    }
+  }
+
+  // Build an evenly balanced, shuffled pool of target slots across A, B, C, D
+  const targetSlots: OptionKey[] = [];
+  while (targetSlots.length < eligibleIndices.length) {
+    const block = fisherYatesShuffle(OPTION_KEYS);
+    for (const k of block) {
+      if (targetSlots.length < eligibleIndices.length) {
+        targetSlots.push(k);
+      }
+    }
+  }
+  const shuffledTargets = fisherYatesShuffle(targetSlots);
+
+  const slotByIndex = new Map<number, OptionKey>();
+  eligibleIndices.forEach((qIdx, pos) => {
+    slotByIndex.set(qIdx, shuffledTargets[pos]);
+  });
+
+  let shuffledCount = 0;
+  let skippedCount = 0;
+  const distribution: Record<OptionKey, number> = { A: 0, B: 0, C: 0, D: 0 };
+
+  const out = questions.map((q, idx) => {
+    const targetKey = slotByIndex.get(idx);
+    if (!targetKey) {
+      skippedCount += 1;
+      if (q && OPTION_KEYS.includes(q.correctAnswer)) {
+        distribution[q.correctAnswer] += 1;
+      }
+      return q;
+    }
+
+    const correctKey = q.correctAnswer;
+    const correctText = q.options[correctKey];
+    const distractors = fisherYatesShuffle(
+      OPTION_KEYS.filter((k) => k !== correctKey).map((k) => q.options[k])
+    );
+
+    const nextOptions: Record<OptionKey, string> = { A: '', B: '', C: '', D: '' };
+    let dIdx = 0;
+    for (const k of OPTION_KEYS) {
+      if (k === targetKey) {
+        nextOptions[k] = correctText;
+      } else {
+        nextOptions[k] = distractors[dIdx];
+        dIdx += 1;
+      }
+    }
+
+    // Keep placeholder explanations in sync with the new answer letter
+    let nextExplanation = q.explanation;
+    if (
+      typeof nextExplanation === 'string' &&
+      /^Correct answer is\s+[ABCD]\b/i.test(nextExplanation.trim())
+    ) {
+      nextExplanation = nextExplanation.replace(
+        /^(\s*Correct answer is\s+)[ABCD](\b)/i,
+        `$1${targetKey}$2`
+      );
+    }
+
+    shuffledCount += 1;
+    distribution[targetKey] += 1;
+
+    return {
+      ...q,
+      options: nextOptions,
+      correctAnswer: targetKey,
+      explanation: nextExplanation,
+    };
+  });
+
+  return {
+    questions: out,
+    shuffledCount,
+    skippedCount,
+    distribution,
+  };
+}
+

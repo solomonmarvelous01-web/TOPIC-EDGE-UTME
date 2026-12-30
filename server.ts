@@ -1670,6 +1670,136 @@ async function startServer() {
     }
   });
 
+  // Server-side AI verification & answer picking for bulk-uploaded MCQs (verified owner admin)
+  app.post('/api/ai/verify-bulk-answers', async (req: Request, res: Response) => {
+    const ownerEmail = await verifyOwnerAdminRequest(req);
+    if (!ownerEmail) {
+      res.status(403).json({
+        error: 'Access denied. Only the verified owner administrator can verify bulk answers.',
+      });
+      return;
+    }
+    if (!aiClient) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured on the server. Add it in Settings > Secrets to verify answers with AI.',
+      });
+      return;
+    }
+
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    const safeSubject = String(req.body?.subjectId || '').toLowerCase();
+    const subjectLabel = ALLOWED_SUBJECTS.has(safeSubject)
+      ? safeSubject === 'english'
+        ? 'English Language'
+        : safeSubject.charAt(0).toUpperCase() + safeSubject.slice(1)
+      : 'JAMB UTME';
+
+    interface VerifyBulkItemInput {
+      index: number;
+      text: string;
+      options: { A: string; B: string; C: string; D: string };
+    }
+
+    const items: VerifyBulkItemInput[] = rawItems
+      .slice(0, 30)
+      .map((x: Record<string, unknown>, fallbackIdx: number) => {
+        const opts = (x?.options || {}) as Record<string, unknown>;
+        return {
+          index: Number.isInteger(x?.index) ? Number(x.index) : fallbackIdx,
+          text: String(x?.text || '').trim().slice(0, 1200),
+          options: {
+            A: String(opts.A || '').trim().slice(0, 400),
+            B: String(opts.B || '').trim().slice(0, 400),
+            C: String(opts.C || '').trim().slice(0, 400),
+            D: String(opts.D || '').trim().slice(0, 400),
+          },
+        };
+      })
+      .filter(
+        (x: VerifyBulkItemInput) =>
+          x.text.length > 0 && x.options.A && x.options.B && x.options.C && x.options.D
+      );
+
+    if (items.length === 0) {
+      res.json({ results: [] });
+      return;
+    }
+
+    try {
+      const promptLines = items.map(
+        (it) =>
+          `[${it.index}] ${it.text}\nA) ${it.options.A}\nB) ${it.options.B}\nC) ${it.options.C}\nD) ${it.options.D}`
+      );
+      const prompt = [
+        `Subject: ${subjectLabel}`,
+        'Solve every multiple-choice question independently from first principles and select the ONE factually, mathematically, grammatically, or scientifically correct option letter ("A", "B", "C", or "D").',
+        'For calculations, double-check arithmetic and units carefully. For English Language, apply standard British/JAMB UTME grammar, vocabulary, stress, and comprehension rules.',
+        'Include a crisp 1-sentence explanation proving why the selected option is right (use clean $...$ LaTeX if math/science formulas appear). Refer to the answer concept or value directly rather than mentioning option letters like A, B, C, or D so the explanation stays accurate if options are shuffled.',
+        '',
+        ...promptLines,
+      ].join('\n');
+
+      const interaction = await aiClient.interactions.create({
+        model: 'gemini-helium',
+        input: prompt,
+        system_instruction:
+          'You are an expert Nigerian JAMB UTME chief examiner. Your job is to determine the strictly correct answer option (A, B, C, or D) for every submitted question with maximum accuracy and give a brief 1-sentence justification.',
+        generation_config: { thinking_level: 'medium' },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                index: { type: 'integer', description: 'Exact numeric index matching [index] in the prompt.' },
+                correctAnswer: {
+                  type: 'string',
+                  enum: ['A', 'B', 'C', 'D'],
+                  description: 'The single unambiguously correct option letter.',
+                },
+                explanation: {
+                  type: 'string',
+                  description: 'Concise 1-sentence explanation why this option is correct.',
+                },
+              },
+              required: ['index', 'correctAnswer', 'explanation'],
+            },
+          },
+        },
+      });
+
+      const rawText = (interaction.output_text || '[]').trim();
+      const cleaned = rawText
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim();
+      const parsed = JSON.parse(cleaned);
+      const allowedIndices = new Set(items.map((i) => i.index));
+      const results = (Array.isArray(parsed) ? parsed : [])
+        .map((row: Record<string, unknown>) => {
+          const idx = Number(row?.index);
+          const ans = String(row?.correctAnswer || '').trim().toUpperCase();
+          const exp = String(row?.explanation || '').trim().slice(0, 600);
+          if (!Number.isInteger(idx) || !allowedIndices.has(idx)) return null;
+          if (!['A', 'B', 'C', 'D'].includes(ans)) return null;
+          return { index: idx, correctAnswer: ans as 'A' | 'B' | 'C' | 'D', explanation: exp };
+        })
+        .filter((r): r is { index: number; correctAnswer: 'A' | 'B' | 'C' | 'D'; explanation: string } => Boolean(r));
+
+      res.json({ results });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'AI answer verification failed.';
+      console.error('AI bulk answer verify error:', msg);
+      res.status(502).json({
+        error: `AI answer verification failed: ${msg.slice(0, 200)}`,
+      });
+    }
+  });
+
   // ---------------------------------------------------------------------------
   // AI Subject Learning Mode — Textbook Chapters with Persistent Shared Cache
   // ---------------------------------------------------------------------------

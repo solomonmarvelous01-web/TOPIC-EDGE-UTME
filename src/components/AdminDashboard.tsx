@@ -31,6 +31,7 @@ import {
   RotateCw,
   Search,
   ShieldCheck,
+  Shuffle,
   Sparkles,
   Star,
   Trash2,
@@ -87,6 +88,7 @@ import {
   formatNaira,
   getPaymentSubjectIds,
   isEntitlementActive,
+  shuffleQuestionOptionsBalanced,
   validateBulkRows,
 } from '../utils/topicEdgeLogic';
 import { getAuthIdToken } from '../lib/firebase';
@@ -488,6 +490,8 @@ export function AdminDashboard({
   const [bulkFileName, setBulkFileName] = useState('');
   const [bulkResult, setBulkResult] = useState<BulkValidationResult | null>(null);
   const [bulkImportAsDraft, setBulkImportAsDraft] = useState(true);
+  const [bulkAiVerifyAnswers, setBulkAiVerifyAnswers] = useState(true);
+  const [bulkShuffleOptions, setBulkShuffleOptions] = useState(true);
   const [bulkMsg, setBulkMsg] = useState('');
   const [bulkError, setBulkError] = useState('');
   const [bulkInputTab, setBulkInputTab] = useState<'pdf' | 'paste' | 'sheet'>('pdf');
@@ -501,6 +505,9 @@ export function AdminDashboard({
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
   const [aiSortingBusy, setAiSortingBusy] = useState(false);
   const [aiSortProgress, setAiSortProgress] = useState('');
+  const [aiVerifyingAnswersBusy, setAiVerifyingAnswersBusy] = useState(false);
+  const [aiVerifyProgress, setAiVerifyProgress] = useState('');
+  const verifiedBulkQIdsRef = useRef<Set<string>>(new Set());
   const [showBulkValidPreview, setShowBulkValidPreview] = useState(false);
   const [payingReferralId, setPayingReferralId] = useState<string | null>(null);
   const [unlockModalOpen, setUnlockModalOpen] = useState(false);
@@ -1389,6 +1396,170 @@ export function AdminDashboard({
     }
   };
 
+  const runAiVerifyBulkAnswers = async (
+    targetQuestions: Question[],
+    subjectFallback: SubjectId,
+    tokenOverride?: string,
+    opts?: {
+      updatePreview?: boolean;
+      force?: boolean;
+      onAuthRetry?: (token: string) => Promise<void> | void;
+    }
+  ): Promise<{
+    questions: Question[];
+    verifiedCount: number;
+    correctedCount: number;
+    authRequired?: boolean;
+    error?: string;
+  }> => {
+    if (targetQuestions.length === 0) {
+      return { questions: targetQuestions, verifiedCount: 0, correctedCount: 0 };
+    }
+    const force = Boolean(opts?.force);
+    const pendingIndices: number[] = [];
+    targetQuestions.forEach((q, idx) => {
+      if (force || !verifiedBulkQIdsRef.current.has(q.id)) {
+        pendingIndices.push(idx);
+      }
+    });
+    if (pendingIndices.length === 0) {
+      return { questions: targetQuestions, verifiedCount: 0, correctedCount: 0 };
+    }
+
+    setAiVerifyingAnswersBusy(true);
+    setBulkError('');
+    const CHUNK = 20;
+    const verdictMap = new Map<
+      number,
+      { correctAnswer: OptionKey; explanation: string }
+    >();
+    let verifiedCount = 0;
+
+    try {
+      const headers = await getAdminAuthHeaders(tokenOverride);
+      for (let start = 0; start < pendingIndices.length; start += CHUNK) {
+        const sliceIndices = pendingIndices.slice(start, start + CHUNK);
+        const end = start + sliceIndices.length;
+        setAiVerifyProgress(
+          `AI checking answers: ${end} / ${pendingIndices.length}…`
+        );
+        const payloadItems = sliceIndices.map((qIdx) => {
+          const q = targetQuestions[qIdx];
+          return {
+            index: qIdx,
+            text: q.text,
+            options: q.options,
+          };
+        });
+
+        const resp = await fetch('/api/ai/verify-bulk-answers', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            subjectId: targetQuestions[sliceIndices[0]]?.subjectId || subjectFallback,
+            items: payloadItems,
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          if (resp.status === 401 || resp.status === 403) {
+            if (opts?.onAuthRetry) {
+              promptAdminUnlock(
+                opts.onAuthRetry,
+                'Confirm your Admin password once to verify uploaded answers with AI.'
+              );
+            }
+            return {
+              questions: targetQuestions,
+              verifiedCount,
+              correctedCount: 0,
+              authRequired: true,
+              error: data.error || 'Admin confirmation required.',
+            };
+          }
+          throw new Error(data.error || 'AI answer verification failed.');
+        }
+
+        const results = Array.isArray(data.results) ? data.results : [];
+        results.forEach(
+          (r: { index?: number; correctAnswer?: string; explanation?: string }) => {
+            const letter = String(r?.correctAnswer || '').toUpperCase() as OptionKey;
+            if (
+              typeof r?.index === 'number' &&
+              (['A', 'B', 'C', 'D'] as OptionKey[]).includes(letter)
+            ) {
+              verdictMap.set(r.index, {
+                correctAnswer: letter,
+                explanation: String(r.explanation || '').trim(),
+              });
+              verifiedCount += 1;
+            }
+          }
+        );
+      }
+
+      let correctedCount = 0;
+      const verifiedQuestions = targetQuestions.map((q, idx) => {
+        const verdict = verdictMap.get(idx);
+        if (!verdict) return q;
+        verifiedBulkQIdsRef.current.add(q.id);
+        const answerChanged = q.correctAnswer !== verdict.correctAnswer;
+        if (answerChanged) correctedCount += 1;
+        const shouldReplaceExp =
+          Boolean(verdict.explanation) &&
+          (answerChanged || isPlaceholderExplanation(q.explanation));
+        return {
+          ...q,
+          correctAnswer: verdict.correctAnswer,
+          explanation: shouldReplaceExp ? verdict.explanation : q.explanation,
+        };
+      });
+
+      if (opts?.updatePreview) {
+        const byId = new Map<string, Question>();
+        verifiedQuestions.forEach((q) => byId.set(q.id, q));
+        setBulkResult((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            validQuestions: prev.validQuestions.map((q) => byId.get(q.id) || q),
+          };
+        });
+        setShowBulkValidPreview(true);
+        setBulkMsg(
+          `AI checked ${verifiedCount} of ${pendingIndices.length} answer(s)${
+            correctedCount > 0
+              ? ` and corrected ${correctedCount} wrong/missing key(s).`
+              : ' — all uploaded answer keys matched.'
+          } Review below or click Shuffle Answers (A–D) before confirming.`
+        );
+      }
+
+      return {
+        questions: verifiedQuestions,
+        verifiedCount,
+        correctedCount,
+      };
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'AI answer verification failed. Original answer keys were kept.';
+      if (opts?.updatePreview) {
+        setBulkError(msg);
+      }
+      return {
+        questions: targetQuestions,
+        verifiedCount,
+        correctedCount: 0,
+        error: msg,
+      };
+    } finally {
+      setAiVerifyingAnswersBusy(false);
+      setAiVerifyProgress('');
+    }
+  };
+
   const runParsedRowsValidation = (
     rows: Array<Record<string, unknown>>,
     sourceLabel: string
@@ -1947,11 +2118,36 @@ export function AdminDashboard({
 
       const importTime = Date.now();
       const targetStatus: QuestionStatus = bulkImportAsDraft ? 'draft' : 'approved';
-      const questionsToSave: Question[] = readyQuestions.map((q, idx) => ({
+      const rawQuestionsToSave: Question[] = readyQuestions.map((q, idx) => ({
         ...q,
         status: targetStatus,
         createdAt: importTime + idx,
       }));
+      let processedQuestions = rawQuestionsToSave;
+      let verifyOutcome:
+        | { verifiedCount: number; correctedCount: number; error?: string }
+        | null = null;
+      if (bulkAiVerifyAnswers) {
+        setBulkPdfProgress(
+          `AI verifying answers for ${rawQuestionsToSave.length} question(s)…`
+        );
+        const vRes = await runAiVerifyBulkAnswers(
+          rawQuestionsToSave,
+          bulkSubj,
+          tokenOverride,
+          { updatePreview: false, force: true }
+        );
+        processedQuestions = vRes.questions;
+        verifyOutcome = {
+          verifiedCount: vRes.verifiedCount,
+          correctedCount: vRes.correctedCount,
+          error: vRes.error,
+        };
+      }
+      const shuffleOutcome = bulkShuffleOptions
+        ? shuffleQuestionOptionsBalanced(processedQuestions)
+        : null;
+      const questionsToSave = shuffleOutcome ? shuffleOutcome.questions : processedQuestions;
 
       onBulkImport(questionsToSave);
       setSelectedPdfFile(null);
@@ -1967,6 +2163,23 @@ export function AdminDashboard({
       const notes: string[] = [`${elapsedSec}s`];
       if (usedAiExtraction) notes.push('Read with AI');
       else notes.push('Fast Parse');
+      if (verifyOutcome) {
+        if (verifyOutcome.error && verifyOutcome.verifiedCount === 0) {
+          notes.push('AI answer check skipped (kept uploaded keys)');
+        } else {
+          notes.push(
+            `AI checked ${verifyOutcome.verifiedCount} answer(s)${
+              verifyOutcome.correctedCount > 0
+                ? ` (${verifyOutcome.correctedCount} corrected)`
+                : ''
+            }`
+          );
+        }
+      }
+      if (shuffleOutcome && shuffleOutcome.shuffledCount > 0) {
+        const d = shuffleOutcome.distribution;
+        notes.push(`Answers shuffled A:${d.A} B:${d.B} C:${d.C} D:${d.D}`);
+      }
       if (expectedTotal > questionsToSave.length + validationRes.duplicateCount) {
         notes.push(`file appears to have ~${expectedTotal} questions`);
       }
@@ -2190,17 +2403,39 @@ export function AdminDashboard({
     setBulkResult(null);
     setBulkFileName('');
     bulkFileMetaRef.current = null;
+    verifiedBulkQIdsRef.current.clear();
     setShowBulkValidPreview(false);
   };
 
-  const handleConfirmBulkImport = () => {
+  const handleConfirmBulkImport = async (tokenOverride?: string) => {
     if (!bulkResult || bulkResult.validQuestions.length === 0) return;
     const importTime = Date.now();
-    const mapped = bulkResult.validQuestions.map((q, idx) => ({
+    const rawMapped = bulkResult.validQuestions.map((q, idx) => ({
       ...q,
       status: bulkImportAsDraft ? ('draft' as QuestionStatus) : q.status,
       createdAt: importTime + idx,
     }));
+    let processedMapped = rawMapped;
+    let verifyNote = '';
+    if (bulkAiVerifyAnswers) {
+      const vRes = await runAiVerifyBulkAnswers(rawMapped, bulkSubj, tokenOverride, {
+        updatePreview: false,
+        onAuthRetry: (tok) => handleConfirmBulkImport(tok),
+      });
+      if (vRes.authRequired) return;
+      processedMapped = vRes.questions;
+      if (vRes.verifiedCount > 0) {
+        verifyNote = ` AI checked ${vRes.verifiedCount} answer(s)${
+          vRes.correctedCount > 0 ? ` (${vRes.correctedCount} corrected)` : ''
+        }.`;
+      } else if (vRes.error) {
+        verifyNote = ' AI answer check skipped (kept uploaded keys).';
+      }
+    }
+    const shuffleOutcome = bulkShuffleOptions
+      ? shuffleQuestionOptionsBalanced(processedMapped)
+      : null;
+    const mapped = shuffleOutcome ? shuffleOutcome.questions : processedMapped;
     onBulkImport(mapped);
     const meta = bulkFileMetaRef.current;
     if (meta && meta.name) {
@@ -2229,20 +2464,25 @@ export function AdminDashboard({
       bulkMode === 'topic' && selectedBulkTopics.length === 1
         ? `${getSubjectName(bulkSubj)} → ${selectedBulkTopics[0].name}`
         : `${bulkDestinationBreakdown.length} topic group(s)`;
+    const shuffleNote =
+      shuffleOutcome && shuffleOutcome.shuffledCount > 0
+        ? ` Answers shuffled & balanced (A:${shuffleOutcome.distribution.A} · B:${shuffleOutcome.distribution.B} · C:${shuffleOutcome.distribution.C} · D:${shuffleOutcome.distribution.D}).`
+        : '';
     setBulkError('');
     setBulkMsg(
-      `Imported ${mapped.length} questions into ${summary} (${bulkImportAsDraft ? 'saved as Draft for your review' : 'keeping row status'}).${
+      `Imported ${mapped.length} questions into ${summary} (${bulkImportAsDraft ? 'saved as Draft for your review' : 'keeping row status'}).${verifyNote}${shuffleNote}${
         missingSummary.length > 0
           ? ` Writing summary explanations for ${missingSummary.length} question(s) in the background…`
           : ''
       }`
     );
+    verifiedBulkQIdsRef.current.clear();
     setBulkResult(null);
     setBulkFileName('');
     setBulkPasteText('');
     setShowBulkValidPreview(false);
     if (missingSummary.length > 0) {
-      void handleGenerateExplanationsForList(missingSummary, undefined, undefined, {
+      void handleGenerateExplanationsForList(missingSummary, undefined, tokenOverride, {
         background: true,
       });
     }
@@ -5889,14 +6129,44 @@ export function AdminDashboard({
                 </div>
               )}
 
-              <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#334155]">
-                <input
-                  type="checkbox"
-                  checked={bulkImportAsDraft}
-                  onChange={(e) => setBulkImportAsDraft(e.target.checked)}
-                />
-                Import all valid rows as Draft for administrator review
-              </label>
+              <div className="space-y-2">
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#334155]">
+                  <input
+                    type="checkbox"
+                    checked={bulkImportAsDraft}
+                    onChange={(e) => setBulkImportAsDraft(e.target.checked)}
+                  />
+                  Import all valid rows as Draft for administrator review
+                </label>
+                <label className="flex items-start gap-2 text-xs font-semibold text-[#0B1F3A]">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={bulkAiVerifyAnswers}
+                    onChange={(e) => setBulkAiVerifyAnswers(e.target.checked)}
+                  />
+                  <span>
+                    Verify &amp; pick the right answer (A–D) with AI on upload
+                    <span className="block text-[11px] font-normal text-[#64748B]">
+                      AI solves each uploaded question first to fix any wrong or missing answer keys and add a short explanation — right before options are shuffled.
+                    </span>
+                  </span>
+                </label>
+                <label className="flex items-start gap-2 text-xs font-semibold text-[#0B1F3A]">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={bulkShuffleOptions}
+                    onChange={(e) => setBulkShuffleOptions(e.target.checked)}
+                  />
+                  <span>
+                    Shuffle &amp; balance all answer options (A, B, C, D) automatically on upload
+                    <span className="block text-[11px] font-normal text-[#64748B]">
+                      Even if all uploaded answers are on the same letter (e.g., all A), options are redistributed evenly across A–D. Questions like &ldquo;All/None of the above&rdquo; or &ldquo;Both A and B&rdquo; are kept intact.
+                    </span>
+                  </span>
+                </label>
+              </div>
             </div>
 
             {bulkError && (
@@ -5936,6 +6206,13 @@ export function AdminDashboard({
               </div>
             )}
 
+            {aiVerifyingAnswersBusy && (
+              <div className="flex items-center gap-2 rounded-lg border border-sky-300 bg-sky-50 p-3 text-xs font-bold text-[#0B1F3A]">
+                <Sparkles className="h-4 w-4 animate-pulse text-sky-600" />
+                <span>{aiVerifyProgress || 'AI is checking and picking the right answers (A–D)…'}</span>
+              </div>
+            )}
+
             {bulkResult && (
               <div className="rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] p-4 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
@@ -5945,18 +6222,81 @@ export function AdminDashboard({
                     <div className="text-red-700">Failed: <strong>{bulkResult.failedRows.length}</strong></div>
                     <div className="text-amber-700">Duplicates: <strong>{bulkResult.duplicateCount}</strong></div>
                   </div>
-                  {bulkResult.validQuestions.length > 0 && bulkMode !== 'mixed' && (
-                    <button
-                      type="button"
-                      disabled={aiSortingBusy}
-                      onClick={() => void runAiAutoSortTopics(bulkResult.validQuestions, bulkSubj)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3 py-1.5 text-xs font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
-                    >
-                      <Wand2 className="h-3.5 w-3.5" />
-                      {aiSortingBusy ? 'AI Sorting…' : 'AI Auto-Sort Topics Now'}
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {bulkResult.validQuestions.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={aiVerifyingAnswersBusy}
+                        onClick={() =>
+                          void runAiVerifyBulkAnswers(
+                            bulkResult.validQuestions,
+                            bulkSubj,
+                            undefined,
+                            {
+                              updatePreview: true,
+                              force: true,
+                              onAuthRetry: (tok) => {
+                                void runAiVerifyBulkAnswers(
+                                  bulkResult.validQuestions,
+                                  bulkSubj,
+                                  tok,
+                                  { updatePreview: true, force: true }
+                                );
+                              },
+                            }
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-sky-300 bg-sky-50 px-3 py-1.5 text-xs font-bold text-[#0B1F3A] hover:bg-sky-100 disabled:opacity-50"
+                      >
+                        <Sparkles className={`h-3.5 w-3.5 text-sky-600 ${aiVerifyingAnswersBusy ? 'animate-pulse' : ''}`} />
+                        {aiVerifyingAnswersBusy ? 'AI Checking…' : 'Verify Answers with AI'}
+                      </button>
+                    )}
+                    {bulkResult.validQuestions.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={aiVerifyingAnswersBusy}
+                        onClick={() => {
+                          setBulkResult((prev) => {
+                            if (!prev) return prev;
+                            const res = shuffleQuestionOptionsBalanced(prev.validQuestions);
+                            return { ...prev, validQuestions: res.questions };
+                          });
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#D4A017] bg-[#FFFBEB] px-3 py-1.5 text-xs font-bold text-[#0B1F3A] hover:bg-[#FEF3C7] disabled:opacity-50"
+                      >
+                        <Shuffle className="h-3.5 w-3.5" />
+                        Shuffle Answers (A–D)
+                      </button>
+                    )}
+                    {bulkResult.validQuestions.length > 0 && bulkMode !== 'mixed' && (
+                      <button
+                        type="button"
+                        disabled={aiSortingBusy}
+                        onClick={() => void runAiAutoSortTopics(bulkResult.validQuestions, bulkSubj)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3 py-1.5 text-xs font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
+                      >
+                        <Wand2 className="h-3.5 w-3.5" />
+                        {aiSortingBusy ? 'AI Sorting…' : 'AI Auto-Sort Topics Now'}
+                      </button>
+                    )}
+                  </div>
                 </div>
+                {bulkResult.validQuestions.length > 0 && (() => {
+                  const counts = { A: 0, B: 0, C: 0, D: 0 };
+                  bulkResult.validQuestions.forEach((q) => {
+                    if (q.correctAnswer in counts) counts[q.correctAnswer] += 1;
+                  });
+                  return (
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-[#334155]">
+                      <span className="font-sans font-semibold text-[#64748B]">Answer spread:</span>
+                      <span className="rounded bg-white border border-[#CBD5E1] px-2 py-0.5 font-bold">A: {counts.A}</span>
+                      <span className="rounded bg-white border border-[#CBD5E1] px-2 py-0.5 font-bold">B: {counts.B}</span>
+                      <span className="rounded bg-white border border-[#CBD5E1] px-2 py-0.5 font-bold">C: {counts.C}</span>
+                      <span className="rounded bg-white border border-[#CBD5E1] px-2 py-0.5 font-bold">D: {counts.D}</span>
+                    </div>
+                  );
+                })()}
 
                 {/* Subject & Topic Destination Breakdown */}
                 {bulkDestinationBreakdown.length > 0 && (
@@ -6112,11 +6452,13 @@ export function AdminDashboard({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={bulkResult.validQuestions.length === 0}
-                    onClick={handleConfirmBulkImport}
+                    disabled={bulkResult.validQuestions.length === 0 || aiVerifyingAnswersBusy}
+                    onClick={() => void handleConfirmBulkImport()}
                     className="rounded-lg bg-[#0B1F3A] px-4 py-2 text-xs font-bold text-[#FDE047] disabled:opacity-40"
                   >
-                    Confirm Upload ({bulkResult.validQuestions.length} Valid)
+                    {aiVerifyingAnswersBusy
+                      ? aiVerifyProgress || 'AI Verifying Answers…'
+                      : `Confirm Upload (${bulkResult.validQuestions.length} Valid)`}
                   </button>
                   {bulkResult.failedRows.length > 0 && (
                     <button

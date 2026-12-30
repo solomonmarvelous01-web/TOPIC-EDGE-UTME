@@ -558,6 +558,7 @@ export async function loadMergedNovels(options: {
   supabaseCount: number;
   supabaseChapterCount: number;
   supabaseTableMissing: boolean;
+  supabaseError?: string;
   serverCount: number;
   localCount: number;
 }> {
@@ -569,7 +570,7 @@ export async function loadMergedNovels(options: {
     fetchNovelsFromFirestore(includeDrafts),
     isSupabaseConfigured
       ? supabaseFetchJambNovels(includeDrafts)
-      : Promise.resolve({ novels: [] as JambNovel[], tableMissing: false }),
+      : Promise.resolve({ novels: [] as JambNovel[], tableMissing: false, error: undefined }),
     fetch(url, options.headers ? { headers: options.headers } : undefined).then(async (r) => {
       if (!r.ok) return [] as JambNovel[];
       const data = await r.json().catch(() => ({}));
@@ -580,7 +581,9 @@ export async function loadMergedNovels(options: {
   const localList = localRes.status === 'fulfilled' ? localRes.value : [];
   const cloudList = cloudRes.status === 'fulfilled' ? cloudRes.value : [];
   const supaData =
-    supaRes.status === 'fulfilled' ? supaRes.value : { novels: [] as JambNovel[], tableMissing: false };
+    supaRes.status === 'fulfilled'
+      ? supaRes.value
+      : { novels: [] as JambNovel[], tableMissing: false, error: undefined };
   const supaList = supaData.novels;
   const serverList = serverRes.status === 'fulfilled' ? serverRes.value : [];
 
@@ -609,6 +612,7 @@ export async function loadMergedNovels(options: {
     supabaseCount: supaList.length,
     supabaseChapterCount: countChapters(supaList),
     supabaseTableMissing: Boolean(supaData.tableMissing),
+    supabaseError: supaData.error,
     serverCount: serverList.length,
     localCount: localList.length,
   };
@@ -740,4 +744,21 @@ drop policy if exists "jamb_novels_open_all" on public.jamb_novels;
 create policy "jamb_novels_open_all" on public.jamb_novels for all using (true) with check (true);
 drop policy if exists "jamb_novel_chapters_open_all" on public.jamb_novel_chapters;
 create policy "jamb_novel_chapters_open_all" on public.jamb_novel_chapters for all using (true) with check (true);
+
+grant usage on schema public to anon, authenticated;
+grant select, insert, update, delete on public.jamb_novels to anon, authenticated;
+grant select, insert, update, delete on public.jamb_novel_chapters to anon, authenticated;
+
+do $$
+begin
+  begin
+    alter publication supabase_realtime add table public.jamb_novels;
+  exception when duplicate_object then null;
+  end;
+  begin
+    alter publication supabase_realtime add table public.jamb_novel_chapters;
+  exception when duplicate_object then null;
+  end;
+end $$;
+
 notify pgrst, 'reload schema';`;
