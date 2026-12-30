@@ -5,6 +5,10 @@ import type {
   GroupMember,
   GroupMessage,
   GroupMessageReaction,
+  JambNovel,
+  JambNovelChapter,
+  JambNovelChapterMeta,
+  JambNovelStatus,
   OptionKey,
   PaymentRecord,
   Question,
@@ -3747,6 +3751,335 @@ export async function supabaseSetStudyGroupPostMode(params: {
     };
   }
 }
+
+// =========================================================================
+// JAMB Recommended Novels & Chapters (Supabase Cloud Permanent Storage)
+// =========================================================================
+
+interface SupabaseJambNovelRow {
+  id: string;
+  title: string;
+  author?: string | null;
+  exam_year?: string | null;
+  description?: string | null;
+  cover_url?: string | null;
+  status?: string | null;
+  chapters_json?: unknown;
+  created_at?: number | string | null;
+  updated_at?: number | string | null;
+}
+
+interface SupabaseJambNovelChapterRow {
+  id: string;
+  novel_id: string;
+  chapter_number?: number | null;
+  title?: string | null;
+  summary?: string | null;
+  content?: string | null;
+  word_count?: number | null;
+  source_file_name?: string | null;
+  status?: string | null;
+  created_at?: number | string | null;
+  updated_at?: number | string | null;
+}
+
+function isMissingRelationError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    code === 'PGRST205' ||
+    code === '42P01' ||
+    msg.includes('could not find the table') ||
+    (msg.includes('relation') && msg.includes('does not exist'))
+  );
+}
+
+function normalizeCoverForSupabase(rawCover: string | undefined): string {
+  const val = String(rawCover || '').trim();
+  if (!val) return '';
+  if (val.startsWith('data:image/') && val.length <= 450_000) return val;
+  if (val.startsWith('https://') && val.length <= 600) return val;
+  return '';
+}
+
+function mapSupabaseNovelRow(row: SupabaseJambNovelRow): JambNovel {
+  const rawChapters = Array.isArray(row.chapters_json) ? row.chapters_json : [];
+  const chapters: JambNovelChapterMeta[] = rawChapters
+    .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
+    .map((c) => ({
+      id: String(c.id || ''),
+      novelId: String(c.novelId || row.id),
+      chapterNumber: Math.max(1, Number(c.chapterNumber) || 1),
+      title: String(c.title || `Chapter ${c.chapterNumber || 1}`),
+      summary: String(c.summary || ''),
+      wordCount: Math.max(0, Number(c.wordCount) || 0),
+      sourceFileName: c.sourceFileName ? String(c.sourceFileName) : undefined,
+      status: (c.status === 'draft' ? 'draft' : 'published') as JambNovelStatus,
+      createdAt: Number(c.createdAt) || Date.now(),
+      updatedAt: Number(c.updatedAt) || Date.now(),
+    }))
+    .filter((c) => c.id.length > 0)
+    .sort((a, b) => a.chapterNumber - b.chapterNumber);
+
+  return {
+    id: String(row.id),
+    title: String(row.title || 'Untitled Novel'),
+    author: String(row.author || ''),
+    examYear: String(row.exam_year || ''),
+    description: String(row.description || ''),
+    coverUrl: String(row.cover_url || ''),
+    status: (row.status === 'draft' ? 'draft' : 'published') as JambNovelStatus,
+    chapters,
+    createdAt: Number(row.created_at) || Date.now(),
+    updatedAt: Number(row.updated_at) || Date.now(),
+  };
+}
+
+function buildSupabaseNovelPayload(novel: JambNovel) {
+  const chapters = [...(Array.isArray(novel.chapters) ? novel.chapters : [])]
+    .sort((a, b) => a.chapterNumber - b.chapterNumber)
+    .slice(0, 200)
+    .map((c) => ({
+      id: String(c.id),
+      novelId: String(novel.id),
+      chapterNumber: Math.max(1, Math.min(500, Math.round(Number(c.chapterNumber) || 1))),
+      title: String(c.title || `Chapter ${c.chapterNumber || 1}`).trim().slice(0, 200),
+      summary: String(c.summary || '').trim().slice(0, 1500),
+      wordCount: Math.max(0, Math.round(Number(c.wordCount) || 0)),
+      sourceFileName: c.sourceFileName ? String(c.sourceFileName).slice(0, 200) : undefined,
+      status: (c.status === 'draft' ? 'draft' : 'published') as JambNovelStatus,
+      createdAt: Number(c.createdAt) || Date.now(),
+      updatedAt: Number(c.updatedAt) || Date.now(),
+    }));
+
+  return {
+    id: String(novel.id),
+    title: String(novel.title || 'Untitled Novel').trim().slice(0, 160),
+    author: String(novel.author || '').trim().slice(0, 120),
+    exam_year: String(novel.examYear || '').trim().slice(0, 40),
+    description: String(novel.description || '').trim().slice(0, 2000),
+    cover_url: normalizeCoverForSupabase(novel.coverUrl),
+    status: (novel.status === 'draft' ? 'draft' : 'published') as JambNovelStatus,
+    chapters_json: chapters,
+    created_at: Number(novel.createdAt) || Date.now(),
+    updated_at: Number(novel.updatedAt) || Date.now(),
+  };
+}
+
+function buildSupabaseChapterPayload(chapter: JambNovelChapter) {
+  return {
+    id: String(chapter.id),
+    novel_id: String(chapter.novelId),
+    chapter_number: Math.max(1, Math.min(500, Math.round(Number(chapter.chapterNumber) || 1))),
+    title: String(chapter.title || `Chapter ${chapter.chapterNumber || 1}`).trim().slice(0, 200),
+    summary: String(chapter.summary || '').trim().slice(0, 1500),
+    content: String(chapter.content || ''),
+    word_count: Math.max(0, Math.round(Number(chapter.wordCount) || 0)),
+    source_file_name: String(chapter.sourceFileName || '').slice(0, 200),
+    status: (chapter.status === 'draft' ? 'draft' : 'published') as JambNovelStatus,
+    created_at: Number(chapter.createdAt) || Date.now(),
+    updated_at: Number(chapter.updatedAt) || Date.now(),
+  };
+}
+
+export async function supabaseFetchJambNovels(includeDrafts: boolean): Promise<{
+  novels: JambNovel[];
+  tableMissing: boolean;
+}> {
+  if (!supabase) return { novels: [], tableMissing: false };
+  try {
+    let q = supabase
+      .from('jamb_novels')
+      .select('id, title, author, exam_year, description, cover_url, status, chapters_json, created_at, updated_at')
+      .order('updated_at', { ascending: false })
+      .limit(100);
+    if (!includeDrafts) {
+      q = q.eq('status', 'published');
+    }
+    const { data, error } = await q;
+    if (error) {
+      if (isMissingRelationError(error)) {
+        return { novels: [], tableMissing: true };
+      }
+      return { novels: [], tableMissing: false };
+    }
+    const rows = (data || []) as unknown as SupabaseJambNovelRow[];
+    return { novels: rows.map(mapSupabaseNovelRow), tableMissing: false };
+  } catch {
+    return { novels: [], tableMissing: false };
+  }
+}
+
+export async function supabaseFetchJambNovelChapter(
+  novelId: string,
+  chapterId: string
+): Promise<JambNovelChapter | null> {
+  if (!supabase) return null;
+  try {
+    const { data, error } = await supabase
+      .from('jamb_novel_chapters')
+      .select('id, novel_id, chapter_number, title, summary, content, word_count, source_file_name, status, created_at, updated_at')
+      .eq('novel_id', novelId)
+      .eq('id', chapterId)
+      .maybeSingle();
+    if (error || !data) return null;
+    const row = data as unknown as SupabaseJambNovelChapterRow;
+    if (typeof row.content !== 'string') return null;
+    return {
+      id: String(row.id),
+      novelId: String(row.novel_id),
+      chapterNumber: Math.max(1, Number(row.chapter_number) || 1),
+      title: String(row.title || `Chapter ${row.chapter_number || 1}`),
+      summary: String(row.summary || ''),
+      content: row.content,
+      wordCount: Math.max(0, Number(row.word_count) || 0),
+      sourceFileName: row.source_file_name ? String(row.source_file_name) : undefined,
+      status: (row.status === 'draft' ? 'draft' : 'published') as JambNovelStatus,
+      createdAt: Number(row.created_at) || Date.now(),
+      updatedAt: Number(row.updated_at) || Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function supabaseUpsertJambNovel(novel: JambNovel): Promise<{
+  ok: boolean;
+  tableMissing?: boolean;
+  error?: string;
+}> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  try {
+    const { error } = await supabase
+      .from('jamb_novels')
+      .upsert(buildSupabaseNovelPayload(novel), { onConflict: 'id' });
+    if (error) {
+      return {
+        ok: false,
+        tableMissing: isMissingRelationError(error),
+        error: error.message,
+      };
+    }
+    return { ok: true, tableMissing: false };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Supabase novel save failed.',
+    };
+  }
+}
+
+export async function supabaseUpsertJambNovelChapter(
+  chapter: JambNovelChapter,
+  updatedNovel: JambNovel
+): Promise<{ ok: boolean; tableMissing?: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  const novelRes = await supabaseUpsertJambNovel(updatedNovel);
+  if (!novelRes.ok) return novelRes;
+  try {
+    const { error } = await supabase
+      .from('jamb_novel_chapters')
+      .upsert(buildSupabaseChapterPayload(chapter), { onConflict: 'id' });
+    if (error) {
+      return {
+        ok: false,
+        tableMissing: isMissingRelationError(error),
+        error: error.message,
+      };
+    }
+    return { ok: true, tableMissing: false };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Supabase chapter save failed.',
+    };
+  }
+}
+
+export async function supabaseUpsertJambNovelChaptersBatch(
+  chapters: JambNovelChapter[],
+  updatedNovel: JambNovel
+): Promise<{ ok: boolean; tableMissing?: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  const novelRes = await supabaseUpsertJambNovel(updatedNovel);
+  if (!novelRes.ok) return novelRes;
+  try {
+    const CHUNK = 15;
+    for (let i = 0; i < chapters.length; i += CHUNK) {
+      const slice = chapters.slice(i, i + CHUNK).map(buildSupabaseChapterPayload);
+      const { error } = await supabase
+        .from('jamb_novel_chapters')
+        .upsert(slice, { onConflict: 'id' });
+      if (error) {
+        return {
+          ok: false,
+          tableMissing: isMissingRelationError(error),
+          error: error.message,
+        };
+      }
+    }
+    return { ok: true, tableMissing: false };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Supabase batch chapter save failed.',
+    };
+  }
+}
+
+export async function supabaseDeleteJambNovel(novelId: string): Promise<{
+  ok: boolean;
+  tableMissing?: boolean;
+  error?: string;
+}> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  try {
+    const { error } = await supabase.from('jamb_novels').delete().eq('id', novelId);
+    if (error) {
+      return {
+        ok: false,
+        tableMissing: isMissingRelationError(error),
+        error: error.message,
+      };
+    }
+    return { ok: true, tableMissing: false };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Supabase novel delete failed.',
+    };
+  }
+}
+
+export async function supabaseDeleteJambNovelChapter(
+  novelId: string,
+  chapterId: string,
+  updatedNovel: JambNovel
+): Promise<{ ok: boolean; tableMissing?: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: getSupabaseConfigError() };
+  try {
+    const { error } = await supabase
+      .from('jamb_novel_chapters')
+      .delete()
+      .eq('novel_id', novelId)
+      .eq('id', chapterId);
+    if (error) {
+      return {
+        ok: false,
+        tableMissing: isMissingRelationError(error),
+        error: error.message,
+      };
+    }
+    return supabaseUpsertJambNovel(updatedNovel);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Supabase chapter delete failed.',
+    };
+  }
+}
+
 
 
 

@@ -1,7 +1,8 @@
 // Unified JAMB Novels persistence layer:
-// 1. Firebase Firestore (/jamb_novels & /jamb_novels/{novelId}/chapters) — permanent cloud truth across restarts, devices, AI Studio & Vercel
-// 2. IndexedDB + localStorage — zero-data-loss local backup & instant loading even offline or across container restarts
-// 3. Express server API (/api/novels) — merged seamlessly so server disk and cloud stay in sync
+// 1. Supabase Cloud (public.jamb_novels & public.jamb_novel_chapters) — permanent live website truth across GitHub/Vercel/Chrome/phones
+// 2. Firebase Firestore (/jamb_novels & /jamb_novels/{novelId}/chapters) — dual cloud mirror across restarts & devices
+// 3. IndexedDB + localStorage — zero-data-loss local backup & instant loading offline
+// 4. Express server API (/api/novels) — merged seamlessly so server disk and cloud stay in sync
 
 import {
   collection,
@@ -15,6 +16,16 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { auth, db, isBootstrappedAdminEmail } from './firebase';
+import {
+  isSupabaseConfigured,
+  supabaseDeleteJambNovel,
+  supabaseDeleteJambNovelChapter,
+  supabaseFetchJambNovelChapter,
+  supabaseFetchJambNovels,
+  supabaseUpsertJambNovel,
+  supabaseUpsertJambNovelChapter,
+  supabaseUpsertJambNovelChaptersBatch,
+} from './supabase';
 import { JambNovel, JambNovelChapter, JambNovelChapterMeta, JambNovelStatus } from '../types';
 
 const LS_NOVELS_KEY = 'topicedge_jamb_novels_meta_v1';
@@ -385,6 +396,11 @@ export async function deleteChapterFromFirestore(
   }
 }
 
+function isPortableCoverUrl(url?: string): boolean {
+  const val = String(url || '').trim();
+  return val.startsWith('data:image/') || val.startsWith('https://');
+}
+
 function mergeNovelLists(lists: JambNovel[][]): JambNovel[] {
   const byId = new Map<string, JambNovel>();
   for (const list of lists) {
@@ -407,9 +423,14 @@ function mergeNovelLists(lists: JambNovel[][]): JambNovel[] {
         (nextCount === existingCount && (Number(n.updatedAt) || 0) >= (Number(existing.updatedAt) || 0));
       const winner = chooseNext ? n : existing;
       const loser = chooseNext ? existing : n;
+      const bestCover = isPortableCoverUrl(winner.coverUrl)
+        ? winner.coverUrl
+        : isPortableCoverUrl(loser.coverUrl)
+        ? loser.coverUrl
+        : winner.coverUrl || loser.coverUrl || '';
       byId.set(n.id, {
         ...winner,
-        coverUrl: winner.coverUrl || loser.coverUrl || '',
+        coverUrl: bestCover,
         description: winner.description || loser.description || '',
         author: winner.author || loser.author || '',
         examYear: winner.examYear || loser.examYear || '',
@@ -443,16 +464,112 @@ export async function fetchNovelsFromFirestore(includeDrafts: boolean): Promise<
   }
 }
 
+export interface CloudNovelSyncResult {
+  ok: boolean;
+  firestoreOk: boolean;
+  supabaseOk: boolean;
+  supabaseTableMissing: boolean;
+  error?: string;
+}
+
+export async function syncNovelToCloud(novel: JambNovel): Promise<CloudNovelSyncResult> {
+  const [fsRes, sbRes] = await Promise.all([
+    syncNovelToFirestore(novel),
+    isSupabaseConfigured
+      ? supabaseUpsertJambNovel(novel)
+      : Promise.resolve({ ok: false, tableMissing: false, error: 'supabase-not-configured' }),
+  ]);
+  return {
+    ok: fsRes.ok || sbRes.ok,
+    firestoreOk: fsRes.ok,
+    supabaseOk: sbRes.ok,
+    supabaseTableMissing: Boolean(sbRes.tableMissing),
+    error: !fsRes.ok && !sbRes.ok ? sbRes.error || fsRes.error : undefined,
+  };
+}
+
+export async function syncChapterToCloud(
+  chapter: JambNovelChapter,
+  updatedNovel: JambNovel
+): Promise<CloudNovelSyncResult> {
+  const [fsRes, sbRes] = await Promise.all([
+    syncChapterToFirestore(chapter, updatedNovel),
+    isSupabaseConfigured
+      ? supabaseUpsertJambNovelChapter(chapter, updatedNovel)
+      : Promise.resolve({ ok: false, tableMissing: false, error: 'supabase-not-configured' }),
+  ]);
+  return {
+    ok: fsRes.ok || sbRes.ok,
+    firestoreOk: fsRes.ok,
+    supabaseOk: sbRes.ok,
+    supabaseTableMissing: Boolean(sbRes.tableMissing),
+    error: !fsRes.ok && !sbRes.ok ? sbRes.error || fsRes.error : undefined,
+  };
+}
+
+export async function syncChaptersBatchToCloud(
+  chapters: JambNovelChapter[],
+  updatedNovel: JambNovel
+): Promise<CloudNovelSyncResult> {
+  const [fsRes, sbRes] = await Promise.all([
+    syncChaptersBatchToFirestore(chapters, updatedNovel),
+    isSupabaseConfigured
+      ? supabaseUpsertJambNovelChaptersBatch(chapters, updatedNovel)
+      : Promise.resolve({ ok: false, tableMissing: false, error: 'supabase-not-configured' }),
+  ]);
+  return {
+    ok: fsRes.ok || sbRes.ok,
+    firestoreOk: fsRes.ok,
+    supabaseOk: sbRes.ok,
+    supabaseTableMissing: Boolean(sbRes.tableMissing),
+    error: !fsRes.ok && !sbRes.ok ? sbRes.error || fsRes.error : undefined,
+  };
+}
+
+export async function deleteNovelFromCloud(novelId: string, chapterIds: string[]): Promise<boolean> {
+  const [fsOk, sbRes] = await Promise.all([
+    deleteNovelFromFirestore(novelId, chapterIds),
+    isSupabaseConfigured ? supabaseDeleteJambNovel(novelId) : Promise.resolve({ ok: false }),
+  ]);
+  return fsOk || sbRes.ok;
+}
+
+export async function deleteChapterFromCloud(
+  novelId: string,
+  chapterId: string,
+  updatedNovel: JambNovel
+): Promise<boolean> {
+  const [fsOk, sbRes] = await Promise.all([
+    deleteChapterFromFirestore(novelId, chapterId, updatedNovel),
+    isSupabaseConfigured
+      ? supabaseDeleteJambNovelChapter(novelId, chapterId, updatedNovel)
+      : Promise.resolve({ ok: false }),
+  ]);
+  return fsOk || sbRes.ok;
+}
+
 export async function loadMergedNovels(options: {
   includeDrafts?: boolean;
   headers?: Record<string, string>;
-}): Promise<{ novels: JambNovel[]; cloudCount: number; serverCount: number; localCount: number }> {
+}): Promise<{
+  novels: JambNovel[];
+  cloudCount: number;
+  cloudChapterCount: number;
+  supabaseCount: number;
+  supabaseChapterCount: number;
+  supabaseTableMissing: boolean;
+  serverCount: number;
+  localCount: number;
+}> {
   const includeDrafts = Boolean(options.includeDrafts);
   const url = includeDrafts ? '/api/novels?includeDrafts=1' : '/api/novels';
 
-  const [localRes, cloudRes, serverRes] = await Promise.allSettled([
+  const [localRes, cloudRes, supaRes, serverRes] = await Promise.allSettled([
     readLocalNovelsCache(),
     fetchNovelsFromFirestore(includeDrafts),
+    isSupabaseConfigured
+      ? supabaseFetchJambNovels(includeDrafts)
+      : Promise.resolve({ novels: [] as JambNovel[], tableMissing: false }),
     fetch(url, options.headers ? { headers: options.headers } : undefined).then(async (r) => {
       if (!r.ok) return [] as JambNovel[];
       const data = await r.json().catch(() => ({}));
@@ -462,19 +579,36 @@ export async function loadMergedNovels(options: {
 
   const localList = localRes.status === 'fulfilled' ? localRes.value : [];
   const cloudList = cloudRes.status === 'fulfilled' ? cloudRes.value : [];
+  const supaData =
+    supaRes.status === 'fulfilled' ? supaRes.value : { novels: [] as JambNovel[], tableMissing: false };
+  const supaList = supaData.novels;
   const serverList = serverRes.status === 'fulfilled' ? serverRes.value : [];
 
-  const merged = mergeNovelLists([cloudList, serverList, localList]).filter((n) =>
-    includeDrafts ? true : n.status === 'published'
-  );
+  const merged = mergeNovelLists([supaList, cloudList, serverList, localList])
+    .filter((n) => (includeDrafts ? true : n.status === 'published'))
+    .map((n) =>
+      includeDrafts
+        ? n
+        : {
+            ...n,
+            chapters: (n.chapters || []).filter((c) => c.status === 'published'),
+          }
+    );
 
   if (merged.length > 0) {
     void saveLocalNovelsCache(merged);
   }
 
+  const countChapters = (arr: JambNovel[]) =>
+    arr.reduce((sum, n) => sum + (Array.isArray(n.chapters) ? n.chapters.length : 0), 0);
+
   return {
     novels: merged,
     cloudCount: cloudList.length,
+    cloudChapterCount: countChapters(cloudList),
+    supabaseCount: supaList.length,
+    supabaseChapterCount: countChapters(supaList),
+    supabaseTableMissing: Boolean(supaData.tableMissing),
     serverCount: serverList.length,
     localCount: localList.length,
   };
@@ -491,7 +625,20 @@ export async function loadNovelChapterContent(
     return local;
   }
 
-  // 2) Try Firebase Firestore (permanent cloud source across restarts & Vercel!)
+  // 2) Try Supabase Cloud (works everywhere including GitHub/Vercel/Chrome!)
+  if (isSupabaseConfigured) {
+    try {
+      const sbCh = await supabaseFetchJambNovelChapter(novelId, chapterId);
+      if (sbCh && sbCh.content && sbCh.content.trim().length > 0) {
+        void saveLocalChapter(sbCh);
+        return sbCh;
+      }
+    } catch {
+      // fall through to Firestore
+    }
+  }
+
+  // 3) Try Firebase Firestore (permanent dual cloud source across restarts & devices!)
   try {
     const snap = await getDoc(doc(db, 'jamb_novels', sanitizeId(novelId), 'chapters', sanitizeId(chapterId)));
     if (snap.exists()) {
@@ -505,7 +652,7 @@ export async function loadNovelChapterContent(
     console.warn('Firestore chapter fetch skipped:', err instanceof Error ? err.message : err);
   }
 
-  // 3) Fallback to Express server API
+  // 4) Fallback to Express server API
   try {
     const resp = await fetch(
       `/api/novels/${encodeURIComponent(novelId)}/chapters/${encodeURIComponent(chapterId)}`,
@@ -541,12 +688,56 @@ export async function healNovelToFirestoreIfNeeded(
   novel: JambNovel,
   headers?: Record<string, string>
 ): Promise<boolean> {
-  if (!isFirestoreAdminSignedIn()) return false;
-  const chapters = await loadAllLocalOrCloudChaptersForNovel(novel, headers);
-  if (chapters.length > 0) {
-    const res = await syncChaptersBatchToFirestore(chapters, novel);
-    return res.ok;
-  }
-  const res = await syncNovelToFirestore(novel);
+  const res = await healNovelToCloudIfNeeded(novel, headers);
   return res.ok;
 }
+
+export async function healNovelToCloudIfNeeded(
+  novel: JambNovel,
+  headers?: Record<string, string>
+): Promise<CloudNovelSyncResult & { chaptersSynced: number }> {
+  const chapters = await loadAllLocalOrCloudChaptersForNovel(novel, headers);
+  if (chapters.length > 0) {
+    const res = await syncChaptersBatchToCloud(chapters, novel);
+    return { ...res, chaptersSynced: chapters.length };
+  }
+  const res = await syncNovelToCloud(novel);
+  return { ...res, chaptersSynced: 0 };
+}
+
+export const JAMB_NOVELS_SUPABASE_SQL = `create table if not exists public.jamb_novels (
+  id text primary key,
+  title text not null,
+  author text not null default '',
+  exam_year text not null default '',
+  description text not null default '',
+  cover_url text not null default '',
+  status text not null default 'published' check (status in ('draft', 'published')),
+  chapters_json jsonb not null default '[]'::jsonb,
+  created_at bigint not null default (extract(epoch from now()) * 1000)::bigint,
+  updated_at bigint not null default (extract(epoch from now()) * 1000)::bigint
+);
+create index if not exists idx_jamb_novels_status_updated on public.jamb_novels (status, updated_at desc);
+
+create table if not exists public.jamb_novel_chapters (
+  id text primary key,
+  novel_id text not null references public.jamb_novels(id) on delete cascade,
+  chapter_number integer not null default 1 check (chapter_number >= 1 and chapter_number <= 500),
+  title text not null default '',
+  summary text not null default '',
+  content text not null default '',
+  word_count integer not null default 0,
+  source_file_name text not null default '',
+  status text not null default 'published' check (status in ('draft', 'published')),
+  created_at bigint not null default (extract(epoch from now()) * 1000)::bigint,
+  updated_at bigint not null default (extract(epoch from now()) * 1000)::bigint
+);
+create index if not exists idx_jamb_novel_chapters_novel_num on public.jamb_novel_chapters (novel_id, chapter_number asc);
+
+alter table public.jamb_novels enable row level security;
+alter table public.jamb_novel_chapters enable row level security;
+drop policy if exists "jamb_novels_open_all" on public.jamb_novels;
+create policy "jamb_novels_open_all" on public.jamb_novels for all using (true) with check (true);
+drop policy if exists "jamb_novel_chapters_open_all" on public.jamb_novel_chapters;
+create policy "jamb_novel_chapters_open_all" on public.jamb_novel_chapters for all using (true) with check (true);
+notify pgrst, 'reload schema';`;

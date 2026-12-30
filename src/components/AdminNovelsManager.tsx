@@ -2,7 +2,10 @@ import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from '
 import {
   BookOpen,
   Camera,
+  Check,
   CheckCircle2,
+  Cloud,
+  Copy,
   ExternalLink,
   FileText,
   Image as ImageIcon,
@@ -18,12 +21,13 @@ import {
 } from 'lucide-react';
 import { JambNovel, JambNovelChapter, JambNovelChapterMeta, JambNovelStatus, Question } from '../types';
 import { optimizeImageForUpload } from '../utils/imageOptimize';
-import { auth, getAuthIdToken, isBootstrappedAdminEmail } from '../lib/firebase';
+import { getAuthIdToken } from '../lib/firebase';
 import { isSupabaseConfigured, supabaseGetValidAccessToken } from '../lib/supabase';
 import {
-  deleteChapterFromFirestore,
-  deleteNovelFromFirestore,
-  healNovelToFirestoreIfNeeded,
+  JAMB_NOVELS_SUPABASE_SQL,
+  deleteChapterFromCloud,
+  deleteNovelFromCloud,
+  healNovelToCloudIfNeeded,
   loadAllLocalOrCloudChaptersForNovel,
   loadMergedNovels,
   loadNovelChapterContent,
@@ -31,9 +35,9 @@ import {
   removeLocalNovel,
   saveLocalChapter,
   saveLocalNovel,
-  syncChapterToFirestore,
-  syncChaptersBatchToFirestore,
-  syncNovelToFirestore,
+  syncChapterToCloud,
+  syncChaptersBatchToCloud,
+  syncNovelToCloud,
 } from '../lib/novelsStore';
 
 interface DetectedJambNovel {
@@ -90,6 +94,21 @@ export function AdminNovelsManager({
   const [selectedNovelId, setSelectedNovelId] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [syncingCloud, setSyncingCloud] = useState(false);
+  const [sqlCopied, setSqlCopied] = useState(false);
+  const [cloudStats, setCloudStats] = useState<{
+    firestoreNovels: number;
+    firestoreChapters: number;
+    supabaseNovels: number;
+    supabaseChapters: number;
+    supabaseTableMissing: boolean;
+  }>({
+    firestoreNovels: 0,
+    firestoreChapters: 0,
+    supabaseNovels: 0,
+    supabaseChapters: 0,
+    supabaseTableMissing: false,
+  });
 
   // Novel form state (create or edit)
   const [novelFormOpen, setNovelFormOpen] = useState(false);
@@ -194,21 +213,59 @@ export function AdminNovelsManager({
       setLoading(true);
       try {
         const headers = await resolveHeaders(tokenOverride);
-        const { novels: list, cloudCount, serverCount, localCount } = await loadMergedNovels({
+        const {
+          novels: list,
+          cloudCount,
+          cloudChapterCount,
+          supabaseCount,
+          supabaseChapterCount,
+          supabaseTableMissing,
+        } = await loadMergedNovels({
           includeDrafts: true,
           headers,
         });
         setNovels(list);
+        setCloudStats({
+          firestoreNovels: cloudCount,
+          firestoreChapters: cloudChapterCount,
+          supabaseNovels: supabaseCount,
+          supabaseChapters: supabaseChapterCount,
+          supabaseTableMissing,
+        });
         setSelectedNovelId((prev) => {
           if (prev && list.some((n) => n.id === prev)) return prev;
           return list[0]?.id ?? null;
         });
-        // Auto-heal any novel saved locally or on server disk into permanent Firestore cloud storage
-        const fbUser = auth.currentUser;
-        const canHeal = Boolean(fbUser && isBootstrappedAdminEmail(fbUser.email, fbUser.emailVerified));
-        if (canHeal && list.length > 0 && cloudCount < Math.max(serverCount, localCount, list.length)) {
+        const totalChapters = list.reduce(
+          (sum, n) => sum + (Array.isArray(n.chapters) ? n.chapters.length : 0),
+          0
+        );
+        const needsFirestoreHeal =
+          list.length > 0 && (cloudCount < list.length || cloudChapterCount < totalChapters);
+        const needsSupabaseHeal =
+          isSupabaseConfigured &&
+          !supabaseTableMissing &&
+          list.length > 0 &&
+          (supabaseCount < list.length || supabaseChapterCount < totalChapters);
+
+        // Auto-heal any novel or partial chapter saved locally or on server disk into permanent cloud storage
+        if (needsFirestoreHeal || needsSupabaseHeal) {
+          let anyMissing = supabaseTableMissing;
+          let syncedAny = false;
           for (const n of list) {
-            void healNovelToFirestoreIfNeeded(n, headers);
+            const healRes = await healNovelToCloudIfNeeded(n, headers);
+            if (healRes.supabaseTableMissing) anyMissing = true;
+            if (healRes.ok) syncedAny = true;
+          }
+          if (syncedAny || anyMissing) {
+            const refreshed = await loadMergedNovels({ includeDrafts: true, headers });
+            setCloudStats({
+              firestoreNovels: refreshed.cloudCount,
+              firestoreChapters: refreshed.cloudChapterCount,
+              supabaseNovels: refreshed.supabaseCount,
+              supabaseChapters: refreshed.supabaseChapterCount,
+              supabaseTableMissing: refreshed.supabaseTableMissing || anyMissing,
+            });
           }
         }
       } catch {
@@ -219,6 +276,72 @@ export function AdminNovelsManager({
     },
     [resolveHeaders]
   );
+
+  const handleSyncAllToCloud = async () => {
+    setErrorMsg('');
+    setStatusMsg('');
+    if (novels.length === 0) {
+      setErrorMsg('No JAMB novels found in this browser yet to sync.');
+      return;
+    }
+    setSyncingCloud(true);
+    try {
+      const headers = await resolveHeaders();
+      let fsOkCount = 0;
+      let sbOkCount = 0;
+      let totalChaptersPushed = 0;
+      let missingTable = false;
+      for (const n of novels) {
+        const res = await healNovelToCloudIfNeeded(n, headers);
+        if (res.firestoreOk) fsOkCount += 1;
+        if (res.supabaseOk) sbOkCount += 1;
+        if (res.supabaseTableMissing) missingTable = true;
+        totalChaptersPushed += res.chaptersSynced;
+      }
+      const refreshed = await loadMergedNovels({ includeDrafts: true, headers });
+      setNovels(refreshed.novels);
+      setCloudStats({
+        firestoreNovels: refreshed.cloudCount,
+        firestoreChapters: refreshed.cloudChapterCount,
+        supabaseNovels: refreshed.supabaseCount,
+        supabaseChapters: refreshed.supabaseChapterCount,
+        supabaseTableMissing: refreshed.supabaseTableMissing || missingTable,
+      });
+      if (sbOkCount === 0 && fsOkCount === 0) {
+        setErrorMsg(
+          missingTable
+            ? 'Run the short Supabase SQL snippet below once, then click Sync All to Cloud again.'
+            : 'Could not reach cloud storage. Sign in as Admin and verify your internet connection.'
+        );
+      } else {
+        const targets: string[] = [];
+        if (sbOkCount > 0) targets.push(`Supabase (${sbOkCount}/${novels.length})`);
+        if (fsOkCount > 0) targets.push(`Firebase (${fsOkCount}/${novels.length})`);
+        setStatusMsg(
+          `Synced ${novels.length} novel${novels.length === 1 ? '' : 's'} and ${totalChaptersPushed} chapter${
+            totalChaptersPushed === 1 ? '' : 's'
+          } to ${targets.join(' & ')}!${
+            missingTable ? ' (Run the SQL below once to enable Supabase Cloud too.)' : ' Refresh your live website on Chrome to see them.'
+          }`
+        );
+      }
+      onNovelsChanged?.();
+    } catch {
+      setErrorMsg('Sync failed due to a network issue. Please try again.');
+    } finally {
+      setSyncingCloud(false);
+    }
+  };
+
+  const handleCopyNovelsSql = async () => {
+    try {
+      await navigator.clipboard.writeText(JAMB_NOVELS_SUPABASE_SQL);
+      setSqlCopied(true);
+      setTimeout(() => setSqlCopied(false), 2500);
+    } catch {
+      setErrorMsg('Could not copy automatically. Select the SQL code box and copy manually.');
+    }
+  };
 
   useEffect(() => {
     void loadNovels();
@@ -378,7 +501,10 @@ export function AdminNovelsManager({
             updatedAt: now,
           };
       await saveLocalNovel(saved);
-      const cloudRes = await syncNovelToFirestore(saved);
+      const cloudRes = await syncNovelToCloud(saved);
+      if (cloudRes.supabaseTableMissing) {
+        setCloudStats((prev) => ({ ...prev, supabaseTableMissing: true }));
+      }
       setNovels((prev) => {
         const idx = prev.findIndex((n) => n.id === saved.id);
         if (idx >= 0) {
@@ -392,7 +518,14 @@ export function AdminNovelsManager({
       setNovelFormOpen(false);
       setStatusMsg(
         `${editingNovelId ? `Updated "${saved.title}".` : `Added "${saved.title}"! Now upload or snap chapters below.`}${
-          cloudRes.ok ? ' Synced permanently to cloud.' : ''
+          cloudRes.ok
+            ? ` Synced permanently to ${[
+                cloudRes.supabaseOk ? 'Supabase' : '',
+                cloudRes.firestoreOk ? 'Firebase' : '',
+              ]
+                .filter(Boolean)
+                .join(' & ')}.`
+            : ' Saved locally — click Sync All to Cloud once connected.'
         }`
       );
       onNovelsChanged?.();
@@ -419,7 +552,7 @@ export function AdminNovelsManager({
       const targetNovel = novels.find((n) => n.id === novelId);
       const chapterIds = (targetNovel?.chapters || []).map((c) => c.id);
       await removeLocalNovel(novelId);
-      await deleteNovelFromFirestore(novelId, chapterIds);
+      await deleteNovelFromCloud(novelId, chapterIds);
       setNovels((prev) => {
         const next = prev.filter((n) => n.id !== novelId);
         if (selectedNovelId === novelId) {
@@ -618,7 +751,10 @@ export function AdminNovelsManager({
       }
       await saveLocalNovel(updatedNovel);
       await saveLocalChapter(fullCh);
-      const cloudRes = await syncChapterToFirestore(fullCh, updatedNovel);
+      const cloudRes = await syncChapterToCloud(fullCh, updatedNovel);
+      if (cloudRes.supabaseTableMissing) {
+        setCloudStats((prev) => ({ ...prev, supabaseTableMissing: true }));
+      }
       const syncedCloud = cloudRes.ok;
       setNovels((prev) => prev.map((n) => (n.id === updatedNovel.id ? updatedNovel : n)));
       setStatusMsg(
@@ -626,7 +762,16 @@ export function AdminNovelsManager({
           editingChapterId
             ? `Updated Chapter ${chNumber} of "${updatedNovel.title}".`
             : `Saved Chapter ${chNumber} of "${updatedNovel.title}"!`
-        }${syncedCloud ? ' Synced permanently to cloud.' : ''}`
+        }${
+          syncedCloud
+            ? ` Synced permanently to ${[
+                cloudRes.supabaseOk ? 'Supabase' : '',
+                cloudRes.firestoreOk ? 'Firebase' : '',
+              ]
+                .filter(Boolean)
+                .join(' & ')}.`
+            : ''
+        }`
       );
       resetChapterForm(updatedNovel);
       onNovelsChanged?.();
@@ -676,7 +821,7 @@ export function AdminNovelsManager({
           };
       await removeLocalChapter(meta.novelId, meta.id);
       await saveLocalNovel(updatedNovel);
-      await deleteChapterFromFirestore(meta.novelId, meta.id, updatedNovel);
+      await deleteChapterFromCloud(meta.novelId, meta.id, updatedNovel);
       setNovels((prev) => prev.map((n) => (n.id === updatedNovel.id ? updatedNovel : n)));
       if (editingChapterId === meta.id) {
         resetChapterForm(updatedNovel);
@@ -791,7 +936,10 @@ export function AdminNovelsManager({
               updatedAt: now,
             };
       await saveLocalNovel(saved);
-      await syncNovelToFirestore(saved);
+      const addCloudRes = await syncNovelToCloud(saved);
+      if (addCloudRes.supabaseTableMissing) {
+        setCloudStats((prev) => ({ ...prev, supabaseTableMissing: true }));
+      }
       setNovels((prev) => [saved, ...prev]);
       setSelectedNovelId(saved.id);
       resetChapterForm(saved);
@@ -949,7 +1097,10 @@ export function AdminNovelsManager({
         };
       }
       await saveLocalNovel(updatedNovel);
-      const cloudRes = await syncChaptersBatchToFirestore(fullChaptersToPersist, updatedNovel);
+      const cloudRes = await syncChaptersBatchToCloud(fullChaptersToPersist, updatedNovel);
+      if (cloudRes.supabaseTableMissing) {
+        setCloudStats((prev) => ({ ...prev, supabaseTableMissing: true }));
+      }
       setNovels((prev) => prev.map((n) => (n.id === updatedNovel.id ? updatedNovel : n)));
       const savedCount = Number(data.savedCount) || splitPreview.length;
       setSplitPreview([]);
@@ -960,7 +1111,14 @@ export function AdminNovelsManager({
       resetChapterForm(updatedNovel);
       setStatusMsg(
         `Saved all ${savedCount} chapters of "${updatedNovel.title}" verbatim${
-          cloudRes.ok ? ' & synced permanently to cloud!' : ' (saved locally in this browser — sign in with Google Admin to sync to all student devices).'
+          cloudRes.ok
+            ? ` & synced permanently to ${[
+                cloudRes.supabaseOk ? 'Supabase' : '',
+                cloudRes.firestoreOk ? 'Firebase' : '',
+              ]
+                .filter(Boolean)
+                .join(' & ')}!`
+            : ' (saved locally in this browser — run Sync All to Cloud so they appear on the live website).'
         } Students can now read or play Chapter 1 through Chapter ${updatedNovel.chapters.length}.`
       );
       onNovelsChanged?.();
@@ -1311,6 +1469,74 @@ export function AdminNovelsManager({
             </button>
           )}
         </div>
+      </div>
+
+      {/* Live Website Cloud Sync Strip */}
+      <div className="rounded-xl border border-[#CBD5E1] bg-[#F8FAFC] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3 text-xs text-[#334155]">
+            <span className="inline-flex items-center gap-1.5 font-bold text-[#0B1F3A]">
+              <Cloud className="h-4 w-4 text-[#0B1F3A]" />
+              Live Website Sync
+            </span>
+            <span className="rounded bg-white border border-[#CBD5E1] px-2 py-0.5 font-semibold">
+              Here: {novels.length} novel{novels.length === 1 ? '' : 's'} ·{' '}
+              {novels.reduce((s, n) => s + (n.chapters?.length || 0), 0)} ch
+            </span>
+            <span className="rounded bg-white border border-[#CBD5E1] px-2 py-0.5 font-semibold">
+              Firebase: {cloudStats.firestoreNovels} novel{cloudStats.firestoreNovels === 1 ? '' : 's'} ·{' '}
+              {cloudStats.firestoreChapters} ch
+            </span>
+            {isSupabaseConfigured && (
+              <span
+                className={`rounded border px-2 py-0.5 font-semibold ${
+                  cloudStats.supabaseTableMissing
+                    ? 'border-amber-300 bg-amber-50 text-amber-900'
+                    : 'border-[#CBD5E1] bg-white text-[#334155]'
+                }`}
+              >
+                Supabase:{' '}
+                {cloudStats.supabaseTableMissing
+                  ? 'SQL setup needed'
+                  : `${cloudStats.supabaseNovels} novel${cloudStats.supabaseNovels === 1 ? '' : 's'} · ${cloudStats.supabaseChapters} ch`}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            disabled={syncingCloud || novels.length === 0}
+            onClick={() => void handleSyncAllToCloud()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B1F3A] px-3.5 py-2 text-xs font-bold text-[#FDE047] hover:bg-[#132E54] disabled:opacity-50"
+          >
+            {syncingCloud ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Cloud className="h-3.5 w-3.5" />
+            )}
+            {syncingCloud ? 'Syncing…' : 'Sync All to Cloud'}
+          </button>
+        </div>
+
+        {isSupabaseConfigured && cloudStats.supabaseTableMissing && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] font-semibold text-amber-900">
+                Paste this SQL into Supabase → SQL Editor → Run once so every novel &amp; chapter shows live on your GitHub/Chrome website, then click <strong>Sync All to Cloud</strong>.
+              </p>
+              <button
+                type="button"
+                onClick={() => void handleCopyNovelsSql()}
+                className="inline-flex items-center gap-1 rounded bg-[#0B1F3A] px-2.5 py-1 text-[11px] font-bold text-[#FDE047] hover:bg-[#132E54]"
+              >
+                {sqlCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                {sqlCopied ? 'Copied!' : 'Copy SQL'}
+              </button>
+            </div>
+            <pre className="max-h-28 overflow-auto rounded bg-[#071529] p-2.5 text-[10px] leading-relaxed text-[#E2E8F0]">
+              {JAMB_NOVELS_SUPABASE_SQL}
+            </pre>
+          </div>
+        )}
       </div>
 
       {/* AI Detect Latest Official JAMB Novel Results Panel */}

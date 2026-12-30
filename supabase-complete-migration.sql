@@ -1018,3 +1018,61 @@ begin
     end;
   end loop;
 end $$;
+
+-- -------------------------------------------------------------------------
+-- 15. JAMB Recommended Novels & Chapters (Permanent Live Website Storage)
+-- -------------------------------------------------------------------------
+create table if not exists public.jamb_novels (
+  id text primary key,
+  title text not null,
+  author text not null default '',
+  exam_year text not null default '',
+  description text not null default '',
+  cover_url text not null default '',
+  status text not null default 'published' check (status in ('draft', 'published')),
+  chapters_json jsonb not null default '[]'::jsonb,
+  created_at bigint not null default (extract(epoch from now()) * 1000)::bigint,
+  updated_at bigint not null default (extract(epoch from now()) * 1000)::bigint
+);
+
+create index if not exists idx_jamb_novels_status_updated on public.jamb_novels (status, updated_at desc);
+
+create table if not exists public.jamb_novel_chapters (
+  id text primary key,
+  novel_id text not null references public.jamb_novels(id) on delete cascade,
+  chapter_number integer not null default 1 check (chapter_number >= 1 and chapter_number <= 500),
+  title text not null default '',
+  summary text not null default '',
+  content text not null default '',
+  word_count integer not null default 0,
+  source_file_name text not null default '',
+  status text not null default 'published' check (status in ('draft', 'published')),
+  created_at bigint not null default (extract(epoch from now()) * 1000)::bigint,
+  updated_at bigint not null default (extract(epoch from now()) * 1000)::bigint
+);
+
+create index if not exists idx_jamb_novel_chapters_novel_num
+  on public.jamb_novel_chapters (novel_id, chapter_number asc);
+
+alter table public.jamb_novels enable row level security;
+alter table public.jamb_novel_chapters enable row level security;
+
+drop policy if exists "jamb_novels_open_all" on public.jamb_novels;
+create policy "jamb_novels_open_all" on public.jamb_novels for all using (true) with check (true);
+
+drop policy if exists "jamb_novel_chapters_open_all" on public.jamb_novel_chapters;
+create policy "jamb_novel_chapters_open_all" on public.jamb_novel_chapters for all using (true) with check (true);
+
+do $$
+begin
+  begin
+    alter publication supabase_realtime add table public.jamb_novels;
+  exception when duplicate_object then null;
+  end;
+  begin
+    alter publication supabase_realtime add table public.jamb_novel_chapters;
+  exception when duplicate_object then null;
+  end;
+end $$;
+
+notify pgrst, 'reload schema';
