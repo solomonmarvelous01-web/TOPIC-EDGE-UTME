@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
+  BookOpen,
   CheckCircle2,
   ChevronRight,
   Clock,
   Crown,
+  Eye,
   Gift,
   Grid,
   Loader2,
@@ -43,18 +45,28 @@ import {
   COMPETITION_DURATION_MINUTES,
   COMPETITION_DURATION_SECONDS,
   COMPETITION_ENGLISH_COUNT,
+  COMPETITION_ENGLISH_NOVEL_COUNT,
+  COMPETITION_ENGLISH_VERIFIED_COUNT,
+  COMPETITION_NO_REPEAT_WEEKS,
   COMPETITION_OTHER_SUBJECT_COUNT,
   COMPETITION_PRIZE_NAIRA,
   COMPETITION_QUESTION_SECONDS,
   COMPETITION_TOTAL_QUESTIONS,
+  ELECTIVE_COMPETITION_SUBJECTS,
+  buildAutoWeeklyCompetitionRound,
+  buildDefaultCompetitionSubjects,
   buildWeeklyQuizQuestions,
   formatCompetitionWeekLabel,
   formatMmSs,
   formatSubjectFull,
   formatSubjectShort,
   getNextSaturdayTimestamp,
+  getPreviousSaturdayRoundId,
+  getSaturdayRoundId,
   getSaturdayWindowStatus,
   getSubjectQuestionAllocation,
+  isCompetitionElectiveLocked,
+  isRoundForCurrentSaturday,
   maskPhoneNumber,
   normalizeCompetitionSubjects,
   scoreCompetitionAttempt,
@@ -70,12 +82,15 @@ import {
   isSupabaseConfigured,
   subscribeSupabaseCompetitionScores,
   supabaseFetchCompetitionThresholds,
+  supabaseHasSubmittedCompetitionScore,
   supabaseSubmitCompetitionScore,
   supabaseUpdateWinnerPhone,
   type SupabaseCompetitionEntry,
 } from '../lib/supabase';
 import { isValidPhoneNumber, normalizePhoneNumber } from '../utils/jambReadiness';
+import { isJambNovelQuestion } from '../utils/topicEdgeLogic';
 import { CompetitionPieChart } from './CompetitionPieChart';
+import { CompetitionQuestionReview } from './CompetitionQuestionReview';
 
 interface CompetitionPanelProps {
   user: UserProfile | null;
@@ -84,7 +99,9 @@ interface CompetitionPanelProps {
   rounds: CompetitionRound[];
   allQuestions: Question[];
   cloudUsers?: UserProfile[];
+  unlockedSubjectIds?: Set<SubjectId>;
   onRequireSignIn?: () => void;
+  onGoPricing?: () => void;
 }
 
 function getInitials(name: string): string {
@@ -279,12 +296,73 @@ export function CompetitionPanel({
   rounds,
   allQuestions,
   cloudUsers = [],
+  unlockedSubjectIds,
   onRequireSignIn,
+  onGoPricing,
 }: CompetitionPanelProps) {
-  const activeRound = useMemo(() => {
-    if (rounds.length === 0) return null;
-    return rounds.find((r) => r.status === 'active') || rounds[0];
-  }, [rounds]);
+  // Live 1-second countdown tick for Saturday 12:00 AM – 11:59 PM WAT window (zero Firestore polling!)
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => clearInterval(t);
+  }, []);
+  const saturdayWindow = useMemo(() => getSaturdayWindowStatus(nowMs), [nowMs]);
+  const currentSatId = useMemo(() => getSaturdayRoundId(saturdayWindow.opensAtMs), [saturdayWindow.opensAtMs]);
+  // Gather question IDs from the last 4 weeks of saved rounds (full month) so questions
+  // never repeat within a month and continue advancing into unseen questions across the whole bank.
+  const recentRoundQuestionIds = useMemo(() => {
+    const pastRounds = rounds
+      .filter((r) => r.id !== currentSatId && !isRoundForCurrentSaturday(r, saturdayWindow.opensAtMs))
+      .sort((a, b) => b.startsAt - a.startsAt)
+      .slice(0, COMPETITION_NO_REPEAT_WEEKS);
+    const ids = new Set<string>();
+    for (const r of pastRounds) {
+      for (const q of r.subjectPool) ids.add(q.id);
+    }
+    return Array.from(ids);
+  }, [rounds, currentSatId, saturdayWindow.opensAtMs]);
+
+  // Auto-prepared, deterministically shuffled weekly round for THIS Saturday.
+  // Deals disjoint weekly slices so Weeks 1–4+ (and beyond until the whole bank is used) never repeat.
+  const preparedWeeklyRound = useMemo(
+    () => buildAutoWeeklyCompetitionRound(allQuestions, saturdayWindow.opensAtMs, recentRoundQuestionIds),
+    [allQuestions, saturdayWindow.opensAtMs, recentRoundQuestionIds]
+  );
+
+  // Prefer a manually published/saved round matching THIS exact Saturday ID first, then any active round in this week's window;
+  // otherwise automatically serve preparedWeeklyRound so Competition is never blank.
+  const publishedThisWeekRound = useMemo(
+    () =>
+      rounds.find((r) => r.id === currentSatId) ||
+      rounds.find((r) => isRoundForCurrentSaturday(r, saturdayWindow.opensAtMs)) ||
+      null,
+    [rounds, currentSatId, saturdayWindow.opensAtMs]
+  );
+
+  const activeRound = publishedThisWeekRound || preparedWeeklyRound;
+
+  // Automatic zero-click upload: when the owner opens the hub before/on Saturday and this
+  // week's verified pool isn't in Firestore yet, save it automatically with no button click.
+  const autoUploadedSatRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!isAdmin || !isCloudSignedIn || !preparedWeeklyRound || publishedThisWeekRound) return;
+    if (preparedWeeklyRound.subjectPool.length === 0) return;
+    if (autoUploadedSatRef.current.has(preparedWeeklyRound.id)) return;
+    autoUploadedSatRef.current.add(preparedWeeklyRound.id);
+    void saveCompetitionRound({
+      id: preparedWeeklyRound.id,
+      title: preparedWeeklyRound.title,
+      weekLabel: preparedWeeklyRound.weekLabel,
+      status: 'active',
+      durationMinutes: preparedWeeklyRound.durationMinutes,
+      totalQuestions: preparedWeeklyRound.totalQuestions,
+      englishCount: preparedWeeklyRound.englishCount,
+      prizeNaira: preparedWeeklyRound.prizeNaira,
+      startsAt: preparedWeeklyRound.startsAt,
+      endsAt: preparedWeeklyRound.endsAt,
+      subjectPool: preparedWeeklyRound.subjectPool,
+    });
+  }, [isAdmin, isCloudSignedIn, preparedWeeklyRound, publishedThisWeekRound]);
 
   // Latest crowned winner across rounds (for spotlight card)
   const latestWinnerRound = useMemo(() => {
@@ -293,14 +371,24 @@ export function CompetitionPanel({
 
   const [selectedRoundId, setSelectedRoundId] = useState<string>('');
   useEffect(() => {
-    if (activeRound && (!selectedRoundId || !rounds.some((r) => r.id === selectedRoundId))) {
+    if (!activeRound) return;
+    const isKnownPast = Boolean(selectedRoundId && rounds.some((r) => r.id === selectedRoundId));
+    if (!selectedRoundId || (!isKnownPast && selectedRoundId !== activeRound.id)) {
       setSelectedRoundId(activeRound.id);
     }
   }, [activeRound, rounds, selectedRoundId]);
 
-  const currentRound = useMemo(
-    () => rounds.find((r) => r.id === selectedRoundId) || activeRound,
-    [rounds, selectedRoundId, activeRound]
+  const currentRound = useMemo(() => {
+    if (selectedRoundId) {
+      if (activeRound && activeRound.id === selectedRoundId) return activeRound;
+      const found = rounds.find((r) => r.id === selectedRoundId);
+      if (found) return found;
+    }
+    return activeRound;
+  }, [rounds, selectedRoundId, activeRound]);
+
+  const isAutoPreparedRound = Boolean(
+    currentRound && !rounds.some((r) => r.id === currentRound.id)
   );
 
   // Live leaderboard subscription (Supabase Realtime + Firestore combined)
@@ -354,40 +442,98 @@ export function CompetitionPanel({
     [entries, user]
   );
 
-  // Live 1-second countdown tick for Saturday 12:00 AM – 11:59 PM WAT window (zero Firestore polling!)
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    const t = setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => clearInterval(t);
-  }, []);
-  const saturdayWindow = useMemo(() => getSaturdayWindowStatus(nowMs), [nowMs]);
+  // Strict one-attempt-per-round lock across localStorage + Supabase + Firestore
+  const submitLockKey = currentRound?.id && user?.uid
+    ? `topicedge_comp_submitted_${currentRound.id}_${user.uid}`
+    : '';
+  const [localSubmittedLock, setLocalSubmittedLock] = useState(false);
+  const [checkingAttemptLock, setCheckingAttemptLock] = useState(false);
 
-  // Subject selection state (pick 4 of 5, English default & highlighted for 25 Qs)
-  const [selectedSubjects, setSelectedSubjects] = useState<SubjectId[]>([
-    'english',
-    'biology',
-    'chemistry',
-    'physics',
-  ]);
+  useEffect(() => {
+    if (!submitLockKey) {
+      setLocalSubmittedLock(false);
+      return;
+    }
+    try {
+      setLocalSubmittedLock(window.localStorage.getItem(submitLockKey) === '1');
+    } catch {
+      setLocalSubmittedLock(false);
+    }
+  }, [submitLockKey]);
+
+  useEffect(() => {
+    if (myEntry && submitLockKey) {
+      setLocalSubmittedLock(true);
+      try {
+        window.localStorage.setItem(submitLockKey, '1');
+      } catch {
+        // ignore storage restrictions
+      }
+    }
+  }, [myEntry, submitLockKey]);
+
+  const hasAlreadySubmitted = Boolean(myEntry || localSubmittedLock);
+
+  const unlockedSet = useMemo(
+    () => unlockedSubjectIds ?? new Set<SubjectId>(),
+    [unlockedSubjectIds]
+  );
+  const paidElectiveCount = useMemo(
+    () => ELECTIVE_COMPETITION_SUBJECTS.filter((s) => unlockedSet.has(s)).length,
+    [unlockedSet]
+  );
+  const paidSubjectsKey = useMemo(
+    () => Array.from(unlockedSet).sort().join(','),
+    [unlockedSet]
+  );
+
+  // Subject selection state: English is ALWAYS general & locked ON (40 Qs); pick 3 of the remaining 4 (20 Qs each)
+  const [selectedSubjects, setSelectedSubjects] = useState<SubjectId[]>(() =>
+    buildDefaultCompetitionSubjects(unlockedSet, isAdmin)
+  );
+  const userTouchedSubjectsRef = useRef(false);
+  const [subjectHint, setSubjectHint] = useState('');
+
+  useEffect(() => {
+    if (userTouchedSubjectsRef.current) return;
+    setSelectedSubjects(buildDefaultCompetitionSubjects(unlockedSet, isAdmin));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paidSubjectsKey, isAdmin]);
+
   const allocation = useMemo(
     () => getSubjectQuestionAllocation(selectedSubjects),
     [selectedSubjects]
   );
 
   const toggleSubject = (sid: SubjectId) => {
+    if (sid === 'english') {
+      setSubjectHint('English Language is general and compulsory for every contestant (40 Qs).');
+      return;
+    }
+    if (isCompetitionElectiveLocked(sid, unlockedSet, isAdmin)) {
+      setSubjectHint(
+        `${formatSubjectFull(sid)} is not in your paid subjects. Pick from your paid subjects or unlock more.`
+      );
+      return;
+    }
+    userTouchedSubjectsRef.current = true;
+    setSubjectHint('');
     setSelectedSubjects((prev) => {
-      if (prev.includes(sid)) {
-        if (prev.length <= 1) return prev;
-        return prev.filter((s) => s !== sid);
+      const withEnglish = prev.includes('english') ? prev : ['english' as SubjectId, ...prev];
+      if (withEnglish.includes(sid)) {
+        // Keep English + at least 1 elective while student swaps subjects
+        if (withEnglish.length <= 2) return normalizeCompetitionSubjects(withEnglish);
+        return normalizeCompetitionSubjects(withEnglish.filter((s) => s !== sid));
       }
-      if (prev.length >= 4) {
-        // Keep English if already chosen; replace last non-English subject
-        const next = [...prev];
-        const replaceIdx = next[next.length - 1] === 'english' ? next.length - 2 : next.length - 1;
-        next[Math.max(0, replaceIdx)] = sid;
+      if (withEnglish.length >= 4) {
+        // Always keep English locked; replace the last non-English elective that isn't paid (if possible)
+        const electives = withEnglish.filter((s) => s !== 'english');
+        const unpaidIdx = electives.findIndex((s) => !unlockedSet.has(s));
+        const replaceTarget = unpaidIdx >= 0 ? electives[unpaidIdx] : electives[electives.length - 1];
+        const next = ['english' as SubjectId, ...electives.filter((s) => s !== replaceTarget), sid];
         return normalizeCompetitionSubjects(next);
       }
-      return normalizeCompetitionSubjects([...prev, sid]);
+      return normalizeCompetitionSubjects([...withEnglish, sid]);
     });
   };
 
@@ -483,6 +629,16 @@ export function CompetitionPanel({
       }
     }
 
+    const scoreSaved = savedAny;
+    if (scoreSaved && submitLockKey) {
+      setLocalSubmittedLock(true);
+      try {
+        window.localStorage.setItem(submitLockKey, '1');
+      } catch {
+        // ignore storage errors
+      }
+    }
+
     setSubmitting(false);
     if (!savedAny) {
       setSubmitError(lastErr || 'Could not save your score to the leaderboard.');
@@ -531,19 +687,42 @@ export function CompetitionPanel({
     setConfirmSubmitOpen(false);
   };
 
-  const startCompetition = () => {
+  const startCompetition = async () => {
     if (!user || (!isCloudSignedIn && !isSupabaseConfigured)) {
       onRequireSignIn?.();
       return;
     }
     if (!currentRound) return;
+    if (hasAlreadySubmitted) {
+      setSubmitError('You have already submitted for this weekly competition. Only one attempt is allowed — you cannot replay this round.');
+      return;
+    }
     if (!saturdayWindow.isOpen && !isAdmin) {
       setSubmitError(
         `The weekly competition is strictly open every Saturday from 12:00 AM to 11:59 PM WAT. Opens in ${saturdayWindow.countdownLabel}.`
       );
       return;
     }
-    if (selectedSubjects.length !== 4) return;
+    if (selectedSubjects.length !== 4) {
+      setSubmitError('Please select 4 subjects total (English Language is included + choose 3 other subjects) to start.');
+      return;
+    }
+    // Live server-side check so a student cannot replay from another tab, cleared cache, or second device
+    if (isSupabaseConfigured) {
+      setCheckingAttemptLock(true);
+      const alreadyInDb = await supabaseHasSubmittedCompetitionScore(currentRound.id, user.uid);
+      setCheckingAttemptLock(false);
+      if (alreadyInDb) {
+        setLocalSubmittedLock(true);
+        try {
+          if (submitLockKey) window.localStorage.setItem(submitLockKey, '1');
+        } catch {
+          // ignore
+        }
+        setSubmitError('You have already submitted for this weekly competition. Only one attempt is allowed — you cannot replay this round.');
+        return;
+      }
+    }
     const built = buildWeeklyQuizQuestions(currentRound.subjectPool, selectedSubjects);
     if (built.length === 0) {
       setSubmitError('This round does not have questions loaded yet.');
@@ -621,38 +800,17 @@ export function CompetitionPanel({
     }
   };
 
+  const [showAdminReview, setShowAdminReview] = useState(false);
+
   const handlePublishNewRound = async () => {
     if (!isAdmin || adminBusy) return;
     setAdminBusy(true);
     setAdminError('');
-    setAdminStatusMsg('Generating 3 tough AI questions per subject (15 total)...');
+    setAdminStatusMsg('Shuffling 100% verified JAMB questions + Wounds to Wings novel (English 25+15)...');
     try {
-      const idToken = await auth.currentUser?.getIdToken();
-      if (!idToken) {
-        setAdminError('Please sign in again as the TopicEdge UTME owner.');
-        setAdminBusy(false);
-        setAdminStatusMsg('');
-        return;
-      }
-
-      const aiRes = await fetch('/api/competition/generate-tough-questions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-      });
-      const aiData = (await aiRes.json()) as {
-        questions?: CompetitionQuestion[];
-        error?: string;
-      };
-      if (!aiRes.ok || !Array.isArray(aiData.questions)) {
-        throw new Error(aiData.error || 'Could not generate tough AI questions.');
-      }
-
-      setAdminStatusMsg('Mixing with verified past questions and publishing round...');
-
-      // Build canonical pool: 40 English + 20 each for Bio/Chem/Phys/Math (100 Qs per student)
+      const salt = `reshuffle-${Date.now()}`;
+      const prevUsedSet = new Set(recentRoundQuestionIds);
+      const pool: CompetitionQuestion[] = [];
       const targetPerSubject: Record<SubjectId, number> = {
         english: COMPETITION_ENGLISH_COUNT,
         biology: COMPETITION_OTHER_SUBJECT_COUNT,
@@ -660,54 +818,81 @@ export function CompetitionPanel({
         physics: COMPETITION_OTHER_SUBJECT_COUNT,
         mathematics: COMPETITION_OTHER_SUBJECT_COUNT,
       };
-      const pool: CompetitionQuestion[] = [];
+
+      const toCompQ = (q: Question, forceSource: 'past_verified' | 'jamb_novel'): CompetitionQuestion => ({
+        id: q.id,
+        subjectId: q.subjectId,
+        text: q.text,
+        options: { ...q.options },
+        correctAnswer: q.correctAnswer,
+        explanation: q.explanation || '',
+        sourceType: forceSource,
+        examYear: q.examYear,
+      });
 
       for (const subj of ALL_COMPETITION_SUBJECTS) {
-        const aiForSubj = aiData.questions.filter((q) => q.subjectId === subj).slice(0, 3);
-        const needPast = Math.max(0, targetPerSubject[subj] - aiForSubj.length);
+        const needed = targetPerSubject[subj];
+        const approvedSubj = allQuestions.filter((q) => q.subjectId === subj && q.status === 'approved');
+        if (subj === 'english') {
+          const novelAll = approvedSubj.filter((q) => isJambNovelQuestion(q));
+          const verifiedEng = approvedSubj.filter(
+            (q) => !isJambNovelQuestion(q) && q.sourceType === 'past_verified'
+          );
+          const demoEng = approvedSubj.filter(
+            (q) => !isJambNovelQuestion(q) && q.sourceType === 'demo_sample'
+          );
 
-        const approvedPast = allQuestions.filter(
-          (q) =>
-            q.subjectId === subj &&
-            q.status === 'approved' &&
-            q.sourceType === 'past_verified' &&
-            !q.imageUrl // Keep round document compact and under Firestore 1 MB limit
-        );
-        const fallbackApproved = allQuestions.filter(
-          (q) => q.subjectId === subj && q.status === 'approved' && !q.imageUrl
-        );
-        const sourceCandidates = approvedPast.length >= needPast ? approvedPast : fallbackApproved;
+          const pickedNovel = [
+            ...shuffleQuestionsForStudent(novelAll.filter((q) => !prevUsedSet.has(q.id)).map((q) => toCompQ(q, 'jamb_novel')), `${currentSatId}:novel-f:${salt}`),
+            ...shuffleQuestionsForStudent(novelAll.filter((q) => prevUsedSet.has(q.id)).map((q) => toCompQ(q, 'jamb_novel')), `${currentSatId}:novel-r:${salt}`),
+          ].slice(0, COMPETITION_ENGLISH_NOVEL_COUNT);
 
-        // Shuffle deterministically per new round so each week gets fresh questions
-        const shuffled = [...sourceCandidates].sort(() => Math.random() - 0.5);
-        const pickedPast: CompetitionQuestion[] = shuffled.slice(0, needPast).map((q) => ({
-          id: q.id,
-          subjectId: q.subjectId,
-          text: q.text,
-          options: { ...q.options },
-          correctAnswer: q.correctAnswer,
-          explanation: q.explanation || '',
-          sourceType: 'past_verified',
-          examYear: q.examYear,
-        }));
+          const verifiedNeed = Math.max(COMPETITION_ENGLISH_VERIFIED_COUNT, needed - pickedNovel.length);
+          const pickedVerified = [
+            ...shuffleQuestionsForStudent(verifiedEng.filter((q) => !q.imageUrl && !prevUsedSet.has(q.id)).map((q) => toCompQ(q, 'past_verified')), `${currentSatId}:eng-vf:${salt}`),
+            ...shuffleQuestionsForStudent(verifiedEng.filter((q) => Boolean(q.imageUrl) && !prevUsedSet.has(q.id)).map((q) => toCompQ(q, 'past_verified')), `${currentSatId}:eng-vfi:${salt}`),
+            ...shuffleQuestionsForStudent(verifiedEng.filter((q) => !q.imageUrl && prevUsedSet.has(q.id)).map((q) => toCompQ(q, 'past_verified')), `${currentSatId}:eng-vr:${salt}`),
+            ...shuffleQuestionsForStudent(demoEng.map((q) => toCompQ(q, 'past_verified')), `${currentSatId}:eng-d:${salt}`),
+          ].slice(0, verifiedNeed);
 
-        pool.push(...aiForSubj, ...pickedPast);
+          pool.push(...pickedVerified, ...pickedNovel);
+        } else {
+          const verifiedSubj = approvedSubj.filter((q) => q.sourceType === 'past_verified');
+          const demoSubj = approvedSubj.filter((q) => q.sourceType === 'demo_sample');
+          const pickedPast = [
+            ...shuffleQuestionsForStudent(verifiedSubj.filter((q) => !q.imageUrl && !prevUsedSet.has(q.id)).map((q) => toCompQ(q, 'past_verified')), `${currentSatId}:${subj}-vf:${salt}`),
+            ...shuffleQuestionsForStudent(verifiedSubj.filter((q) => Boolean(q.imageUrl) && !prevUsedSet.has(q.id)).map((q) => toCompQ(q, 'past_verified')), `${currentSatId}:${subj}-vfi:${salt}`),
+            ...shuffleQuestionsForStudent(verifiedSubj.filter((q) => !q.imageUrl && prevUsedSet.has(q.id)).map((q) => toCompQ(q, 'past_verified')), `${currentSatId}:${subj}-vr:${salt}`),
+            ...shuffleQuestionsForStudent(demoSubj.map((q) => toCompQ(q, 'past_verified')), `${currentSatId}:${subj}-d:${salt}`),
+          ].slice(0, needed);
+          pool.push(...pickedPast);
+        }
       }
 
-      const nextSat = getNextSaturdayTimestamp();
-      const roundId = `comp-${Date.now()}`;
+      if (pool.length === 0) {
+        throw new Error('No approved uploaded JAMB questions found yet. Sync or upload questions first.');
+      }
+
+      const nextSat = getNextSaturdayTimestamp(nowMs);
+      const roundId = currentSatId;
       const weekLabel = formatCompetitionWeekLabel(nextSat);
+      const engCount = Math.min(COMPETITION_ENGLISH_COUNT, pool.filter((q) => q.subjectId === 'english').length);
+      const otherCounts = ELECTIVE_COMPETITION_SUBJECTS
+        .map((s) => Math.min(COMPETITION_OTHER_SUBJECT_COUNT, pool.filter((q) => q.subjectId === s).length))
+        .sort((a, b) => b - a);
+      const totalQuestions = Math.max(1, engCount + (otherCounts[0] || 0) + (otherCounts[1] || 0) + (otherCounts[2] || 0));
+
       const saveRes = await saveCompetitionRound({
         id: roundId,
         title: roundTitleInput.trim() || 'Saturday UTME Challenge',
         weekLabel,
         status: 'active',
-        durationMinutes: COMPETITION_DURATION_MINUTES,
-        totalQuestions: COMPETITION_TOTAL_QUESTIONS,
-        englishCount: COMPETITION_ENGLISH_COUNT,
+        durationMinutes: Math.ceil((totalQuestions * COMPETITION_QUESTION_SECONDS) / 60),
+        totalQuestions,
+        englishCount: engCount,
         prizeNaira: COMPETITION_PRIZE_NAIRA,
-        startsAt: Date.now(),
-        endsAt: nextSat + 14 * 60 * 60 * 1000,
+        startsAt: saturdayWindow.opensAtMs,
+        endsAt: saturdayWindow.closesAtMs,
         subjectPool: pool,
       });
 
@@ -716,12 +901,41 @@ export function CompetitionPanel({
       }
 
       setSelectedRoundId(roundId);
-      setAdminStatusMsg(`Published! ${pool.length} shared questions are now live.`);
+      setShowAdminReview(true);
+      setAdminStatusMsg(`Ready! ${pool.length} verified questions shuffled & locked for ${weekLabel}. Review every question below before Saturday!`);
     } catch (err) {
-      setAdminError(err instanceof Error ? err.message : 'Could not publish competition round.');
+      setAdminError(err instanceof Error ? err.message : 'Could not prepare verified competition round.');
       setAdminStatusMsg('');
     } finally {
       setAdminBusy(false);
+    }
+  };
+
+  const handleSavePreparedRound = async (targetRound: CompetitionRound) => {
+    if (!isAdmin || adminBusy) return;
+    setAdminBusy(true);
+    setAdminError('');
+    setAdminStatusMsg('Saving this week’s shuffled question pool for everyone...');
+    const res = await saveCompetitionRound({
+      id: targetRound.id,
+      title: roundTitleInput.trim() || targetRound.title,
+      weekLabel: targetRound.weekLabel,
+      status: 'active',
+      durationMinutes: targetRound.durationMinutes,
+      totalQuestions: targetRound.totalQuestions,
+      englishCount: targetRound.englishCount,
+      prizeNaira: targetRound.prizeNaira,
+      startsAt: targetRound.startsAt,
+      endsAt: targetRound.endsAt,
+      subjectPool: targetRound.subjectPool,
+    });
+    setAdminBusy(false);
+    if (res.ok) {
+      setSelectedRoundId(targetRound.id);
+      setAdminStatusMsg(`Saved! ${targetRound.subjectPool.length} shared questions locked for ${targetRound.weekLabel}.`);
+    } else {
+      setAdminError(res.error || 'Could not save prepared round.');
+      setAdminStatusMsg('');
     }
   };
 
@@ -731,6 +945,25 @@ export function CompetitionPanel({
     setAdminError('');
     setAdminStatusMsg(`Synthesizing Nigerian male AI congratulatory voice note for ${leader.studentName}...`);
     try {
+      // Ensure an auto-prepared round exists in Firestore before updating its winner field
+      if (!rounds.some((r) => r.id === targetRound.id)) {
+        const initRes = await saveCompetitionRound({
+          id: targetRound.id,
+          title: targetRound.title,
+          weekLabel: targetRound.weekLabel,
+          status: 'active',
+          durationMinutes: targetRound.durationMinutes,
+          totalQuestions: targetRound.totalQuestions,
+          englishCount: targetRound.englishCount,
+          prizeNaira: targetRound.prizeNaira,
+          startsAt: targetRound.startsAt,
+          endsAt: targetRound.endsAt,
+          subjectPool: targetRound.subjectPool,
+        });
+        if (!initRes.ok) {
+          throw new Error(initRes.error || 'Could not initialize this week’s round before crowning.');
+        }
+      }
       const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
 
       let voiceUrl: string | undefined;
@@ -875,14 +1108,19 @@ export function CompetitionPanel({
               <span className="rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-bold text-white">
                 {formatSubjectShort(q.subjectId)}
               </span>
-              {q.sourceType === 'ai_tough' ? (
+              {q.sourceType === 'jamb_novel' ? (
+                <span className="inline-flex items-center gap-1 rounded-lg bg-violet-100 px-2.5 py-1 text-[11px] font-bold text-violet-800">
+                  <BookOpen className="h-3 w-3" />
+                  Wounds to Wings Novel
+                </span>
+              ) : q.sourceType === 'ai_tough' ? (
                 <span className="inline-flex items-center gap-1 rounded-lg bg-amber-100 px-2.5 py-1 text-[11px] font-bold text-amber-800">
                   <Sparkles className="h-3 w-3" />
-                  Tough Challenge
+                  Challenge
                 </span>
               ) : (
                 <span className="rounded-lg bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700">
-                  Verified Past {q.examYear ? `(${q.examYear})` : ''}
+                  Verified JAMB {q.examYear ? `(${q.examYear})` : ''}
                 </span>
               )}
             </div>
@@ -1221,7 +1459,8 @@ export function CompetitionPanel({
             </span>
           </div>
           <p className="mt-1 text-xs text-slate-300">
-            Creates a shared Saturday round with <strong>3 tough AI questions per subject</strong> + verified past questions (100 Qs: English 40 + 3×20 · 66m 40s · 40s per Q · /400).
+            <strong>4 subjects per contestant</strong> · <strong>100% uploaded verified JAMB questions</strong> (zero AI): English (40 Qs:{' '}
+            <strong>{COMPETITION_ENGLISH_VERIFIED_COUNT} Verified + {COMPETITION_ENGLISH_NOVEL_COUNT} Wounds to Wings Novel</strong>) + 3 other chosen subjects (<strong>20 Verified each</strong>) = <strong>100 Qs</strong> · Rotates fresh every week (no repeats for 4+ weeks) · 1 attempt only.
           </p>
 
           <div className="mt-3 flex flex-col gap-2 sm:flex-row">
@@ -1242,15 +1481,40 @@ export function CompetitionPanel({
               {adminBusy ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
-                <Sparkles className="h-3.5 w-3.5" />
+                <RefreshCw className="h-3.5 w-3.5" />
               )}
-              Publish New Round
+              Reshuffle Verified Round
             </button>
           </div>
 
           {currentRound && (
             <div className="mt-3 flex flex-wrap gap-2">
-              {currentRound.status !== 'active' && (
+              <button
+                type="button"
+                onClick={() => setShowAdminReview((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11px] font-extrabold transition ${
+                  showAdminReview
+                    ? 'bg-sky-400 text-slate-950'
+                    : 'bg-sky-600 text-white hover:bg-sky-500'
+                }`}
+              >
+                <Eye className="h-3.5 w-3.5" />
+                {showAdminReview
+                  ? 'Hide Pre-Day Review'
+                  : `Review & Edit All Questions (${currentRound.subjectPool.length})`}
+              </button>
+              {isAutoPreparedRound && (
+                <button
+                  type="button"
+                  disabled={adminBusy}
+                  onClick={() => void handleSavePreparedRound(currentRound)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-500 disabled:opacity-60"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Lock This Week&apos;s Pool
+                </button>
+              )}
+              {currentRound.status !== 'active' && !isAutoPreparedRound && (
                 <button
                   type="button"
                   disabled={adminBusy}
@@ -1271,7 +1535,7 @@ export function CompetitionPanel({
                   Close & Crown #1 ({topLeader.studentName})
                 </button>
               )}
-              {currentRound.status === 'active' && !topLeader && (
+              {currentRound.status === 'active' && !topLeader && !isAutoPreparedRound && (
                 <button
                   type="button"
                   disabled={adminBusy}
@@ -1282,6 +1546,39 @@ export function CompetitionPanel({
                 </button>
               )}
             </div>
+          )}
+
+          {showAdminReview && currentRound && (
+            <CompetitionQuestionReview
+              round={currentRound}
+              allQuestions={allQuestions}
+              isAutoPrepared={isAutoPreparedRound}
+              onSaveUpdatedPool={async (updatedPool, message) => {
+                setAdminBusy(true);
+                setAdminError('');
+                const saveRes = await saveCompetitionRound({
+                  id: currentRound.id,
+                  title: roundTitleInput.trim() || currentRound.title,
+                  weekLabel: currentRound.weekLabel,
+                  status: currentRound.status,
+                  durationMinutes: currentRound.durationMinutes,
+                  totalQuestions: currentRound.totalQuestions,
+                  englishCount: currentRound.englishCount,
+                  prizeNaira: currentRound.prizeNaira,
+                  startsAt: currentRound.startsAt,
+                  endsAt: currentRound.endsAt,
+                  subjectPool: updatedPool,
+                });
+                setAdminBusy(false);
+                if (saveRes.ok) {
+                  setSelectedRoundId(currentRound.id);
+                  if (message) setAdminStatusMsg(message);
+                } else {
+                  setAdminError(saveRes.error || 'Could not save question update.');
+                }
+                return saveRes;
+              }}
+            />
           )}
 
           {adminStatusMsg && (
@@ -1381,10 +1678,10 @@ export function CompetitionPanel({
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-6 text-center">
           <Trophy className="mx-auto h-10 w-10 text-amber-400" />
           <h3 className="mt-2 text-base font-extrabold text-slate-900">
-            Next Saturday Competition Coming Soon
+            Preparing This Week&apos;s Questions
           </h3>
           <p className="mt-1 text-xs text-slate-600">
-            100 questions (English 40 + 3×20) in 66m 40s · 40s per question · Scored /400 · ₦200 airtime for #1!
+            Syncing the shared approved question bank for Saturday&apos;s 4-subject challenge (English 40 + 3 other subjects × 20 = 100 Qs · 66m 40s · 40s per question · /400).
           </p>
           <p className="mt-2 text-xs font-bold text-amber-700 tabular-nums">
             {saturdayWindow.isOpen
@@ -1396,7 +1693,7 @@ export function CompetitionPanel({
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span
                   className={`inline-block h-2 w-2 rounded-full ${
                     currentRound.status === 'active'
@@ -1407,6 +1704,11 @@ export function CompetitionPanel({
                 <h3 className="text-base font-extrabold text-slate-900">
                   {currentRound.title}
                 </h3>
+                {isAutoPreparedRound && (
+                  <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                    Auto-Prepared · Shared Weekly Set
+                  </span>
+                )}
               </div>
               <p className="mt-0.5 text-xs text-slate-500">{currentRound.weekLabel}</p>
             </div>
@@ -1437,70 +1739,129 @@ export function CompetitionPanel({
             </div>
           </div>
 
-          {myEntry ? (
+          {hasAlreadySubmitted ? (
             <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 p-3.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-bold text-emerald-800">
-                  <CheckCircle2 className="h-4 w-4" />
-                  Completed · Rank #{myRank || 1}
+                  <Lock className="h-4 w-4" />
+                  Submitted · One Attempt Only {myRank ? `· Rank #${myRank}` : ''}
                 </div>
-                <span className="text-base font-black text-slate-900">
-                  {myEntry.scoreOver400} / 400
-                </span>
+                {myEntry && (
+                  <span className="text-base font-black text-slate-900">
+                    {myEntry.scoreOver400} / 400
+                  </span>
+                )}
               </div>
-              <div className="mt-1 flex flex-wrap gap-x-3 text-[11px] text-slate-700">
-                <span>
-                  {myEntry.correct}/{myEntry.total} correct
-                </span>
-                <span>Time: {formatMmSs(myEntry.timeUsedSec)}</span>
-                <span>
-                  {myEntry.selectedSubjects.map((s) => formatSubjectShort(s)).join(' · ')}
-                </span>
-              </div>
+              {myEntry && (
+                <div className="mt-1 flex flex-wrap gap-x-3 text-[11px] text-slate-700">
+                  <span>
+                    {myEntry.correct}/{myEntry.total} correct
+                  </span>
+                  <span>Time: {formatMmSs(myEntry.timeUsedSec)}</span>
+                  <span>
+                    {myEntry.selectedSubjects.map((s) => formatSubjectShort(s)).join(' · ')}
+                  </span>
+                </div>
+              )}
+              <p className="mt-1.5 text-[11px] font-semibold text-emerald-900">
+                You have completed this Saturday&apos;s competition. Re-entry and replays are locked until next week.
+              </p>
             </div>
           ) : currentRound.status === 'active' ? (
             <div className="mt-4">
-              <div className="flex items-center justify-between text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
                 <span className="font-bold text-slate-800">
-                  Pick 4 subjects ({selectedSubjects.length}/4)
+                  Select 4 subjects total ({selectedSubjects.length}/4) — English is included
                 </span>
-                <span className="text-[11px] text-slate-500">English = 40 · Others = 20 each</span>
+                <span className="text-[11px] text-slate-500">4 subjects · 100 Qs · Same weekly set for all</span>
               </div>
               <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-5">
                 {ALL_COMPETITION_SUBJECTS.map((sid) => {
-                  const chosen = selectedSubjects.includes(sid);
-                  const qty = allocation[sid] ?? 0;
+                  const isEnglish = sid === 'english';
+                  const chosen = isEnglish || selectedSubjects.includes(sid);
+                  const qty = allocation[sid] ?? (isEnglish ? COMPETITION_ENGLISH_COUNT : COMPETITION_OTHER_SUBJECT_COUNT);
+                  const isPaid = unlockedSet.has(sid);
+                  const isLockedElective = isCompetitionElectiveLocked(sid, unlockedSet, isAdmin);
                   return (
                     <button
                       key={sid}
                       type="button"
                       onClick={() => toggleSubject(sid)}
                       className={`rounded-xl border px-3 py-2 text-left transition ${
-                        chosen
+                        isEnglish
+                          ? 'border-amber-500 bg-slate-900 text-white shadow-sm ring-1 ring-amber-400/70'
+                          : chosen
                           ? 'border-slate-900 bg-slate-900 text-white shadow-sm'
+                          : isLockedElective
+                          ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
                           : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-400'
                       }`}
                     >
-                      <div className="text-xs font-bold capitalize">{sid}</div>
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-bold capitalize">{sid}</span>
+                        {isEnglish ? (
+                          <span className="rounded bg-amber-400/20 px-1 py-0.5 text-[9px] font-bold text-amber-300">
+                            General
+                          </span>
+                        ) : isPaid && !isAdmin ? (
+                          <span
+                            className={`rounded px-1 py-0.5 text-[9px] font-bold ${
+                              chosen ? 'bg-emerald-400/25 text-emerald-200' : 'bg-emerald-100 text-emerald-800'
+                            }`}
+                          >
+                            Paid
+                          </span>
+                        ) : isLockedElective ? (
+                          <Lock className="h-3 w-3 text-slate-400 shrink-0" />
+                        ) : null}
+                      </div>
                       <div
-                        className={`text-[10px] font-medium ${
-                          chosen ? 'text-amber-300' : 'text-slate-500'
+                        className={`mt-0.5 text-[10px] font-medium ${
+                          chosen ? 'text-amber-300' : isLockedElective ? 'text-slate-400' : 'text-slate-500'
                         }`}
                       >
-                        {chosen ? `${qty} Qs` : 'Tap to pick'}
+                        {isEnglish
+                          ? `Required · ${qty} Qs`
+                          : chosen
+                          ? `Selected · ${qty} Qs`
+                          : isLockedElective
+                          ? 'Not in paid pack'
+                          : 'Tap to pick'}
                       </div>
                     </button>
                   );
                 })}
               </div>
+              {(subjectHint || (!isAdmin && paidElectiveCount > 0 && paidElectiveCount < 3)) && (
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2 text-[11px] text-slate-600 border border-slate-200/80">
+                  <span>
+                    {subjectHint ||
+                      'Your paid subjects are pre-selected. Pick any remaining subject(s) to make 4 total with English.'}
+                  </span>
+                  {onGoPricing && !isAdmin && paidElectiveCount < 4 && (
+                    <button
+                      type="button"
+                      onClick={onGoPricing}
+                      className="shrink-0 font-bold text-emerald-700 underline underline-offset-2 hover:text-emerald-800"
+                    >
+                      Unlock subjects
+                    </button>
+                  )}
+                </div>
+              )}
 
               <button
                 type="button"
-                disabled={selectedSubjects.length !== 4 || (!saturdayWindow.isOpen && !isAdmin)}
-                onClick={startCompetition}
+                disabled={checkingAttemptLock || selectedSubjects.length !== 4 || (!saturdayWindow.isOpen && !isAdmin)}
+                onClick={() => void startCompetition()}
                 className="mt-3.5 flex w-full items-center justify-center gap-2 rounded-xl bg-amber-400 py-3 text-sm font-extrabold text-slate-950 shadow-sm transition hover:bg-amber-300 active:scale-[0.99] disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-600"
               >
-                {!saturdayWindow.isOpen && !isAdmin ? (
+                {checkingAttemptLock ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Checking eligibility...
+                  </>
+                ) : !saturdayWindow.isOpen && !isAdmin ? (
                   <>
                     <Lock className="h-4 w-4" />
                     <span className="tabular-nums">
@@ -1624,12 +1985,27 @@ export function CompetitionPanel({
         entries={entries}
         thresholds={thresholds}
         roundLabel={currentRound?.weekLabel || currentRound?.title}
+        currentUserUid={user?.uid}
       />
 
-      {/* Round Switcher (only shown when multiple weeks exist) */}
-      {rounds.length > 1 && (
+      {/* Round Switcher (shown whenever past weeks exist or comparing against This Week) */}
+      {(rounds.length > 1 || (rounds.length > 0 && activeRound && !rounds.some((r) => r.id === activeRound.id))) && (
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] font-semibold text-slate-500">Past weeks:</span>
+          <span className="text-[11px] font-semibold text-slate-500">Weeks:</span>
+          {activeRound && !rounds.some((r) => r.id === activeRound.id) && (
+            <button
+              key={activeRound.id}
+              type="button"
+              onClick={() => setSelectedRoundId(activeRound.id)}
+              className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                currentRound?.id === activeRound.id
+                  ? 'bg-emerald-700 text-white'
+                  : 'bg-white text-emerald-700 border border-emerald-300 hover:bg-emerald-50'
+              }`}
+            >
+              This Week
+            </button>
+          )}
           {rounds.map((r) => (
             <button
               key={r.id}
@@ -1641,7 +2017,7 @@ export function CompetitionPanel({
                   : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
               }`}
             >
-              {r.weekLabel.split(',')[0] || r.title}
+              {r.id === activeRound?.id ? 'This Week' : r.weekLabel.split(',')[0] || r.title}
             </button>
           ))}
         </div>

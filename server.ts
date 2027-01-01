@@ -432,6 +432,143 @@ const audioAi = process.env.GEMINI_API_KEY
     })
   : null;
 
+const geminiDailyExhaustedUntil = new Map<string, number>();
+
+function getGeminiErrorText(err: unknown): string {
+  if (!err) return '';
+  if (typeof err === 'string') return err;
+  const e = err as Record<string, unknown>;
+  const parts: string[] = [];
+  if (typeof e.message === 'string') parts.push(e.message);
+  if (typeof e.body === 'string') parts.push(e.body);
+  if (e.cause && typeof e.cause === 'object') {
+    const c = e.cause as Record<string, unknown>;
+    if (typeof c.message === 'string') parts.push(c.message);
+  }
+  return parts.join(' ');
+}
+
+function isGeminiRateLimitError(err: unknown): boolean {
+  const e = err as Record<string, unknown> | null;
+  const status = Number(e?.status ?? e?.statusCode ?? 0);
+  if (status === 429) return true;
+  const text = getGeminiErrorText(err);
+  return /429|rate limit exceeded|too_many_requests|RESOURCE_EXHAUSTED/i.test(text);
+}
+
+function isGeminiDailyQuotaError(err: unknown): boolean {
+  return /per day/i.test(getGeminiErrorText(err));
+}
+
+function parseGeminiRetryDelaySec(err: unknown): number {
+  const text = getGeminiErrorText(err);
+  const match = text.match(
+    /retry in\s*(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?/i
+  );
+  if (match && (match[1] || match[2] || match[3])) {
+    const hours = Number(match[1] || 0);
+    const mins = Number(match[2] || 0);
+    const secs = Number(match[3] || 0);
+    const total = Math.ceil(hours * 3600 + mins * 60 + secs);
+    if (total > 0) return total;
+  }
+  return isGeminiDailyQuotaError(err) ? 3600 : 15;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function runGeminiWithQuotaGuard<T>(opts: {
+  primaryModel: string;
+  fallbackModel?: string;
+  label: string;
+  callModel: (modelName: string) => Promise<T>;
+  maxInlineWaitSec?: number;
+}): Promise<T> {
+  const {
+    primaryModel,
+    fallbackModel,
+    label,
+    callModel,
+    maxInlineWaitSec = 10,
+  } = opts;
+  const now = Date.now();
+  const primaryBlocked = (geminiDailyExhaustedUntil.get(primaryModel) || 0) > now;
+  const fallbackAllowed = Boolean(
+    fallbackModel &&
+      fallbackModel !== primaryModel &&
+      (geminiDailyExhaustedUntil.get(fallbackModel) || 0) <= now
+  );
+
+  if (!primaryBlocked) {
+    try {
+      return await callModel(primaryModel);
+    } catch (err) {
+      if (isGeminiRateLimitError(err)) {
+        const retrySec = parseGeminiRetryDelaySec(err);
+        if (isGeminiDailyQuotaError(err)) {
+          geminiDailyExhaustedUntil.set(
+            primaryModel,
+            Date.now() + Math.min(retrySec, 6 * 3600) * 1000
+          );
+          if (fallbackAllowed && fallbackModel) {
+            console.warn(
+              `${label}: ${primaryModel} daily quota exhausted; trying ${fallbackModel}`
+            );
+            return await callModel(fallbackModel);
+          }
+          throw err;
+        }
+        // Per-minute rate limit: retry the same high-quota model once if the wait is short.
+        if (retrySec <= maxInlineWaitSec) {
+          await sleepMs((retrySec + 1) * 1000);
+          return await callModel(primaryModel);
+        }
+        // Do NOT burn gemini-helium's tiny 20/day quota for a temporary per-minute wait.
+        throw err;
+      }
+      if (fallbackAllowed && fallbackModel) {
+        console.warn(
+          `${label}: ${primaryModel} failed, falling back to ${fallbackModel}`,
+          getGeminiErrorText(err).slice(0, 180)
+        );
+        return await callModel(fallbackModel);
+      }
+      throw err;
+    }
+  }
+
+  if (fallbackAllowed && fallbackModel) {
+    return await callModel(fallbackModel);
+  }
+
+  const blockedUntil = geminiDailyExhaustedUntil.get(primaryModel) || Date.now() + 60_000;
+  const waitSec = Math.max(1, Math.ceil((blockedUntil - Date.now()) / 1000));
+  const rateErr = new Error(
+    `429 Rate limit exceeded for model ${primaryModel} (daily quota reached). Please retry in ${waitSec}s.`
+  ) as Error & { status?: number };
+  rateErr.status = 429;
+  throw rateErr;
+}
+
+function buildRateLimitResponse(err: unknown, featureName: string) {
+  const daily = isGeminiDailyQuotaError(err);
+  const retryAfterSec = Math.max(5, Math.min(parseGeminiRetryDelaySec(err), daily ? 86400 : 120));
+  if (daily) {
+    return {
+      status: 429,
+      retryAfterSec,
+      error: `${featureName} hit today's Gemini Free Tier daily quota. Wait until quota resets or upgrade your API key tier in Settings > Secrets.`,
+    };
+  }
+  return {
+    status: 429,
+    retryAfterSec,
+    error: `${featureName} hit the Gemini per-minute limit. Please wait ${retryAfterSec}s before continuing.`,
+  };
+}
+
 const ALLOWED_SUBJECTS = new Set([
   'biology',
   'chemistry',
@@ -1739,36 +1876,46 @@ async function startServer() {
         ...promptLines,
       ].join('\n');
 
-      const interaction = await aiClient.interactions.create({
-        model: 'gemini-helium',
-        input: prompt,
-        system_instruction:
-          'You are an expert Nigerian JAMB UTME chief examiner. Your job is to determine the strictly correct answer option (A, B, C, or D) for every submitted question with maximum accuracy and give a brief 1-sentence justification.',
-        generation_config: { thinking_level: 'medium' },
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                index: { type: 'integer', description: 'Exact numeric index matching [index] in the prompt.' },
-                correctAnswer: {
-                  type: 'string',
-                  enum: ['A', 'B', 'C', 'D'],
-                  description: 'The single unambiguously correct option letter.',
+      const runVerifyModel = (modelName: string) =>
+        aiClient.interactions.create({
+          model: modelName,
+          input: prompt,
+          system_instruction:
+            'You are an expert Nigerian JAMB UTME chief examiner. Your job is to determine the strictly correct answer option (A, B, C, or D) for every submitted question with maximum accuracy and give a brief 1-sentence justification.',
+          generation_config: {
+            thinking_level: modelName === 'gemini-3.5-flash-lite' ? 'minimal' : 'low',
+          },
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  index: { type: 'integer', description: 'Exact numeric index matching [index] in the prompt.' },
+                  correctAnswer: {
+                    type: 'string',
+                    enum: ['A', 'B', 'C', 'D'],
+                    description: 'The single unambiguously correct option letter.',
+                  },
+                  explanation: {
+                    type: 'string',
+                    description: 'Concise 1-sentence explanation why this option is correct.',
+                  },
                 },
-                explanation: {
-                  type: 'string',
-                  description: 'Concise 1-sentence explanation why this option is correct.',
-                },
+                required: ['index', 'correctAnswer', 'explanation'],
               },
-              required: ['index', 'correctAnswer', 'explanation'],
             },
           },
-        },
+        });
+
+      const interaction = await runGeminiWithQuotaGuard({
+        primaryModel: 'gemini-3.5-flash-lite',
+        fallbackModel: 'gemini-helium',
+        label: 'verify-bulk-answers',
+        callModel: runVerifyModel,
       });
 
       const rawText = (interaction.output_text || '[]').trim();
@@ -1792,6 +1939,12 @@ async function startServer() {
 
       res.json({ results });
     } catch (err) {
+      if (isGeminiRateLimitError(err)) {
+        const info = buildRateLimitResponse(err, 'AI answer verification');
+        console.warn('AI bulk answer verify rate limited:', getGeminiErrorText(err).slice(0, 220));
+        res.status(info.status).json({ error: info.error, retryAfterSec: info.retryAfterSec });
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'AI answer verification failed.';
       console.error('AI bulk answer verify error:', msg);
       res.status(502).json({
@@ -1981,16 +2134,12 @@ async function startServer() {
         },
       });
 
-    let interaction;
-    try {
-      interaction = await runBatchModel(EXPLAIN_FAST_MODEL);
-    } catch (fastErr) {
-      console.warn(
-        `generateShortExplanationsBatch: ${EXPLAIN_FAST_MODEL} failed, falling back to gemini-helium`,
-        fastErr instanceof Error ? fastErr.message : fastErr
-      );
-      interaction = await runBatchModel('gemini-helium');
-    }
+    const interaction = await runGeminiWithQuotaGuard({
+      primaryModel: EXPLAIN_FAST_MODEL,
+      fallbackModel: 'gemini-helium',
+      label: 'generateShortExplanationsBatch',
+      callModel: runBatchModel,
+    });
 
     const rawText = String(interaction.output_text || '{}').trim();
     const cleanedJson = rawText
@@ -3102,18 +3251,12 @@ async function startServer() {
       });
 
     try {
-      let interaction;
-      try {
-        interaction = await callModel('gemini-helium');
-      } catch (primaryErr) {
-        const errText = String(primaryErr || '');
-        if (errText.includes('429') || errText.toLowerCase().includes('rate limit')) {
-          console.warn('gemini-helium rate limited; falling back to gemini-3.5-flash-lite for competition round.');
-          interaction = await callModel('gemini-3.5-flash-lite');
-        } else {
-          throw primaryErr;
-        }
-      }
+      const interaction = await runGeminiWithQuotaGuard({
+        primaryModel: 'gemini-3.5-flash-lite',
+        fallbackModel: 'gemini-helium',
+        label: 'competition-tough-questions',
+        callModel,
+      });
 
       const parsed = JSON.parse(interaction.output_text?.trim() || '[]');
       if (!Array.isArray(parsed)) {
@@ -3164,12 +3307,10 @@ async function startServer() {
 
       res.json({ questions });
     } catch (err) {
-      const errText = String(err || '');
       console.error('Competition tough question generation error:', err);
-      if (errText.includes('429') || errText.toLowerCase().includes('rate limit')) {
-        res.status(429).json({
-          error: 'AI question generator is briefly busy (rate limit). Please wait 20 seconds and tap Publish again.',
-        });
+      if (isGeminiRateLimitError(err)) {
+        const info = buildRateLimitResponse(err, 'Competition AI question generator');
+        res.status(info.status).json({ error: info.error, retryAfterSec: info.retryAfterSec });
         return;
       }
       res.status(502).json({
@@ -3593,16 +3734,12 @@ async function startServer() {
       });
 
     try {
-      let interaction;
-      try {
-        interaction = await runScanModel(EXPLAIN_FAST_MODEL);
-      } catch (fastErr) {
-        console.warn(
-          `scan-missing-diagrams: ${EXPLAIN_FAST_MODEL} failed, falling back to gemini-helium`,
-          fastErr instanceof Error ? fastErr.message : fastErr
-        );
-        interaction = await runScanModel('gemini-helium');
-      }
+      const interaction = await runGeminiWithQuotaGuard({
+        primaryModel: EXPLAIN_FAST_MODEL,
+        fallbackModel: 'gemini-helium',
+        label: 'scan-missing-diagrams',
+        callModel: runScanModel,
+      });
 
       const rawText = String(interaction.output_text || '{}').trim();
       const cleaned = rawText
@@ -3640,7 +3777,13 @@ async function startServer() {
 
       res.json({ results, elapsedMs: Date.now() - startedAt });
     } catch (err) {
-      console.error('admin scan-missing-diagrams error:', err);
+      if (isGeminiRateLimitError(err)) {
+        const info = buildRateLimitResponse(err, 'AI diagram scan');
+        console.warn('admin scan-missing-diagrams rate limited:', getGeminiErrorText(err).slice(0, 220));
+        res.status(info.status).json({ error: info.error, retryAfterSec: info.retryAfterSec });
+        return;
+      }
+      console.error('admin scan-missing-diagrams error:', getGeminiErrorText(err).slice(0, 260));
       res.status(500).json({ error: 'Could not scan for missing diagrams right now. Please try again.' });
     }
   });

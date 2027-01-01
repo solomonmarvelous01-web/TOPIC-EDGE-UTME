@@ -1408,36 +1408,73 @@ function mapCompScoreRow(row: SupabaseCompScoreRow): SupabaseCompetitionEntry {
   };
 }
 
+export async function supabaseHasSubmittedCompetitionScore(
+  roundId: string,
+  userId: string
+): Promise<boolean> {
+  if (!supabase || !roundId || !userId) return false;
+  try {
+    const { data, error } = await supabase
+      .from('competition_scores')
+      .select('id')
+      .eq('round_id', roundId)
+      .eq('user_id', userId)
+      .limit(1);
+    if (error || !Array.isArray(data)) return false;
+    return data.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 export async function supabaseSubmitCompetitionScore(params: {
   roundId: string;
   entry: CompetitionEntry;
   whatsapp?: string;
-}): Promise<{ ok: boolean; error?: string }> {
+}): Promise<{ ok: boolean; alreadySubmitted?: boolean; error?: string }> {
   if (!supabase) return { ok: false, error: 'Supabase not configured.' };
   const cleanPhone = normalizePhoneNumber(params.whatsapp || '');
   try {
-    const { error } = await supabase.from('competition_scores').upsert(
-      {
-        id: `${params.roundId}__${params.entry.uid}`,
-        round_id: params.roundId,
-        user_id: params.entry.uid,
-        student_name: params.entry.studentName,
-        student_photo_url: safePublicPhotoUrl(params.entry.studentPhotoUrl),
-        whatsapp: cleanPhone,
-        phone_masked: params.entry.phoneMasked || maskPhoneNumber(cleanPhone),
-        selected_subjects: params.entry.selectedSubjects,
-        score_over_400: params.entry.scoreOver400,
-        correct: params.entry.correct,
-        wrong: params.entry.wrong,
-        unanswered: params.entry.unanswered,
-        total: params.entry.total,
-        time_used_sec: params.entry.timeUsedSec,
-        subject_scores: params.entry.subjectScores,
-        submitted_at: new Date().toISOString(),
-      },
-      { onConflict: 'round_id,user_id' }
+    // Strictly enforce ONE attempt per round — never overwrite a previous submission
+    const alreadyExists = await supabaseHasSubmittedCompetitionScore(
+      params.roundId,
+      params.entry.uid
     );
-    if (error) return { ok: false, error: error.message };
+    if (alreadyExists) {
+      return {
+        ok: false,
+        alreadySubmitted: true,
+        error: 'You have already submitted this weekly competition. Only one attempt is allowed.',
+      };
+    }
+    const { error } = await supabase.from('competition_scores').insert({
+      id: `${params.roundId}__${params.entry.uid}`,
+      round_id: params.roundId,
+      user_id: params.entry.uid,
+      student_name: params.entry.studentName,
+      student_photo_url: safePublicPhotoUrl(params.entry.studentPhotoUrl),
+      whatsapp: cleanPhone,
+      phone_masked: params.entry.phoneMasked || maskPhoneNumber(cleanPhone),
+      selected_subjects: params.entry.selectedSubjects,
+      score_over_400: params.entry.scoreOver400,
+      correct: params.entry.correct,
+      wrong: params.entry.wrong,
+      unanswered: params.entry.unanswered,
+      total: params.entry.total,
+      time_used_sec: params.entry.timeUsedSec,
+      subject_scores: params.entry.subjectScores,
+      submitted_at: new Date().toISOString(),
+    });
+    if (error) {
+      if (/duplicate|unique|23505/i.test(error.message || '')) {
+        return {
+          ok: false,
+          alreadySubmitted: true,
+          error: 'You have already submitted this weekly competition. Only one attempt is allowed.',
+        };
+      }
+      return { ok: false, error: error.message };
+    }
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Score save failed.' };

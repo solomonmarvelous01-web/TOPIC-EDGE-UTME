@@ -1,19 +1,25 @@
 import type {
   CompetitionEntry,
   CompetitionQuestion,
+  CompetitionRound,
   OptionKey,
+  Question,
   SubjectId,
 } from '../types';
+import { isJambNovelQuestion } from './topicEdgeLogic';
 
 export const COMPETITION_TOTAL_QUESTIONS = 100;
 export const COMPETITION_ENGLISH_COUNT = 40;
+export const COMPETITION_ENGLISH_NOVEL_COUNT = 15;
+export const COMPETITION_ENGLISH_VERIFIED_COUNT =
+  COMPETITION_ENGLISH_COUNT - COMPETITION_ENGLISH_NOVEL_COUNT; // 25 verified > 15 novel
 export const COMPETITION_OTHER_SUBJECT_COUNT = 20;
 export const COMPETITION_QUESTION_SECONDS = 40; // 40s per question
 export const COMPETITION_DURATION_SECONDS = COMPETITION_TOTAL_QUESTIONS * COMPETITION_QUESTION_SECONDS; // 4000s = 66m 40s
 export const COMPETITION_DURATION_MINUTES = Math.ceil(COMPETITION_DURATION_SECONDS / 60); // 67 min display ceiling
 export const COMPETITION_PRIZE_NAIRA = 200;
 export const COMPETITION_SCORE_MAX = 400;
-export const COMPETITION_TOUGH_AI_PER_SUBJECT = 3;
+export const COMPETITION_TOUGH_AI_PER_SUBJECT = 0;
 
 export const ALL_COMPETITION_SUBJECTS: SubjectId[] = [
   'english',
@@ -93,7 +99,26 @@ export function buildWeeklyQuizQuestions(
   for (const subj of orderedSubjects) {
     const needed = allocation[subj] ?? 0;
     const subjPool = pool.filter((q) => q.subjectId === subj);
-    // Keep canonical order: AI tough questions first (so every student gets all 3 tough ones), then past verified
+    if (subj === 'english') {
+      // Keep canonical mix: up to 15 JAMB Novel (Wounds to Wings) + verified past JAMB English (strictly more verified than novel)
+      const novel = subjPool.filter((q) => q.sourceType === 'jamb_novel').slice(0, COMPETITION_ENGLISH_NOVEL_COUNT);
+      const past = subjPool.filter((q) => q.sourceType === 'past_verified');
+      const tough = subjPool.filter((q) => q.sourceType === 'ai_tough'); // legacy compatibility for older rounds/tests
+      const combined = [...tough, ...past, ...novel];
+      // Guarantee all selected novel questions are included when there are >= 15 novel and >= 25 verified
+      if (novel.length > 0 && tough.length === 0) {
+        const verifiedNeed = Math.max(0, needed - novel.length);
+        result.push(...past.slice(0, verifiedNeed), ...novel);
+        const remaining = needed - (Math.min(past.length, verifiedNeed) + novel.length);
+        if (remaining > 0) {
+          result.push(...past.slice(verifiedNeed, verifiedNeed + remaining));
+        }
+      } else {
+        result.push(...combined.slice(0, needed));
+      }
+      continue;
+    }
+    // Keep canonical order: legacy AI tough (only if present in an old saved round), then verified past questions
     const tough = subjPool.filter((q) => q.sourceType === 'ai_tough');
     const past = subjPool.filter((q) => q.sourceType !== 'ai_tough');
     const combined = [...tough, ...past].slice(0, needed);
@@ -269,6 +294,331 @@ export function formatCompetitionWeekLabel(ts = getNextSaturdayTimestamp()): str
     day: 'numeric',
     year: 'numeric',
   });
+}
+
+/**
+ * Returns the canonical Saturday round ID in WAT (e.g. "sat-2027-01-02").
+ * Every student on the same Saturday (or waiting for the upcoming Saturday)
+ * shares this exact ID and deterministic weekly question pool.
+ */
+export function getSaturdayRoundId(nowMs = Date.now()): string {
+  const status = getSaturdayWindowStatus(nowMs);
+  const satWat = new Date(status.opensAtMs + WAT_OFFSET_MS);
+  const y = satWat.getUTCFullYear();
+  const m = String(satWat.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(satWat.getUTCDate()).padStart(2, '0');
+  return `sat-${y}-${m}-${d}`;
+}
+
+/**
+ * Returns the previous Saturday's round ID (e.g. 7 days earlier) so we can
+ * deprioritize last week's questions when building this week's pool.
+ */
+export function getPreviousSaturdayRoundId(nowMs = Date.now()): string {
+  const status = getSaturdayWindowStatus(nowMs);
+  const prevWat = new Date(status.opensAtMs - 7 * DAY_MS + WAT_OFFSET_MS);
+  const y = prevWat.getUTCFullYear();
+  const m = String(prevWat.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(prevWat.getUTCDate()).padStart(2, '0');
+  return `sat-${y}-${m}-${d}`;
+}
+
+/**
+ * Returns true if a persisted competition round belongs to the current/upcoming Saturday window
+ * (preventing stale closed rounds from earlier weeks from taking over this Saturday's hub).
+ */
+export function isRoundForCurrentSaturday(
+  round: CompetitionRound,
+  nowMs = Date.now()
+): boolean {
+  const status = getSaturdayWindowStatus(nowMs);
+  const currentId = getSaturdayRoundId(nowMs);
+  if (round.id === currentId) return true;
+  if (round.status === 'active' && round.subjectPool.length > 0) {
+    // Allow an owner-published active custom round created for this week (ends within or after this Saturday)
+    if (round.endsAt >= status.opensAtMs && round.startsAt <= status.closesAtMs) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export const COMPETITION_NO_REPEAT_WEEKS = 4; // Minimum full-month (4-week) non-repeat window
+const EPOCH_SATURDAY_WAT_MS = Date.UTC(2027, 0, 1, 23, 0, 0, 0); // Saturday Jan 2, 2027 00:00 WAT
+
+function getAbsoluteSaturdayWeekIndex(satOpensAtMs: number): number {
+  return Math.floor((satOpensAtMs - EPOCH_SATURDAY_WAT_MS) / (7 * DAY_MS));
+}
+
+/**
+ * Deterministically picks `needed` questions for a given Saturday `weekIndex`
+ * by dealing from a single cycle-shuffled deck across consecutive weeks.
+ *
+ * - Weeks 1, 2, 3, 4 (and beyond, until the ENTIRE uploaded bank is exhausted)
+ *   receive 100% disjoint, non-repeating questions.
+ * - Once every question in the bank has been used, the next cycle re-shuffles
+ *   the deck into a brand-new order.
+ * - Any IDs in `recentUsedIds` (e.g., from manually reshuffled rounds in the last 4 weeks)
+ *   are pushed to the back so manual reshuffles never cause premature repeats either.
+ */
+function pickCyclingWeeklyQuestions(
+  items: CompetitionQuestion[],
+  needed: number,
+  weekIndex: number,
+  salt: string,
+  recentUsedIds: Set<string>
+): CompetitionQuestion[] {
+  if (items.length === 0 || needed <= 0) return [];
+  const total = items.length;
+  const weeksPerCycle = Math.max(1, Math.floor(total / needed));
+  const cycleIndex = Math.floor(weekIndex / weeksPerCycle);
+  const slotInCycle = ((weekIndex % weeksPerCycle) + weeksPerCycle) % weeksPerCycle;
+
+  // One consistent shuffled deck per cycle so every week gets a disjoint slice
+  const cycleDeck = shuffleQuestionsForStudent(items, `cycle:${salt}:${cycleIndex}`);
+  const start = slotInCycle * needed;
+  const primarySlice = cycleDeck.slice(start, start + needed);
+
+  // Pull unseen questions that are NOT in the last 4 saved rounds first
+  const seen = new Set<string>();
+  const picked: CompetitionQuestion[] = [];
+  const pushIfFresh = (list: CompetitionQuestion[], skipRecent: boolean) => {
+    for (const q of list) {
+      if (picked.length >= needed) break;
+      if (seen.has(q.id)) continue;
+      if (skipRecent && recentUsedIds.has(q.id)) continue;
+      seen.add(q.id);
+      picked.push(q);
+    }
+  };
+
+  // 1) This week's designated disjoint slice (excluding anything used in last 4 saved rounds)
+  pushIfFresh(primarySlice, true);
+  // 2) Any other question in this cycle's deck not yet used in last 4 saved rounds
+  if (picked.length < needed) {
+    const remainingCycle = [...cycleDeck.slice(start + needed), ...cycleDeck.slice(0, start)];
+    pushIfFresh(remainingCycle, true);
+  }
+  // 3) Only if the bank genuinely has fewer unused questions than `needed`, fall back to primarySlice / full deck
+  if (picked.length < needed) {
+    pushIfFresh(primarySlice, false);
+  }
+  if (picked.length < needed) {
+    pushIfFresh(cycleDeck, false);
+  }
+  return picked;
+}
+
+/**
+ * Deterministically prepares a shared, auto-rotating weekly Saturday competition round
+ * directly from the uploaded approved question bank (zero AI questions!).
+ *
+ * - Everyone gets the EXACT same question pool per subject for the same Saturday roundId.
+ * - Deals non-repeating weekly slices across the entire uploaded bank so Weeks 1–4+ (a full month
+ *   or longer until the whole bank has been used) never repeat questions.
+ * - Guarantees the competition hub is never blank on Saturday even without manual publishing.
+ */
+export function buildAutoWeeklyCompetitionRound(
+  allQuestions: Question[],
+  nowMs = Date.now(),
+  recentRoundQuestionIds?: Iterable<string>
+): CompetitionRound | null {
+  const approved = allQuestions.filter((q) => q.status === 'approved');
+  if (approved.length === 0) return null;
+
+  const status = getSaturdayWindowStatus(nowMs);
+  const roundId = getSaturdayRoundId(nowMs);
+  const weekLabel = formatCompetitionWeekLabel(status.opensAtMs);
+  const weekIndex = getAbsoluteSaturdayWeekIndex(status.opensAtMs);
+  const recentUsed = new Set<string>(recentRoundQuestionIds || []);
+
+  const targetPerSubject: Record<SubjectId, number> = {
+    english: COMPETITION_ENGLISH_COUNT,
+    biology: COMPETITION_OTHER_SUBJECT_COUNT,
+    chemistry: COMPETITION_OTHER_SUBJECT_COUNT,
+    physics: COMPETITION_OTHER_SUBJECT_COUNT,
+    mathematics: COMPETITION_OTHER_SUBJECT_COUNT,
+  };
+
+  // Deduplicate by question ID and keep a canonical ID-sorted baseline so fetch order never alters the pool
+  const byId = new Map<string, Question>();
+  for (const q of approved) {
+    if (q.id && !byId.has(q.id)) byId.set(q.id, q);
+  }
+  const canonicalAll = Array.from(byId.values()).sort((a, b) => a.id.localeCompare(b.id));
+
+  const pool: CompetitionQuestion[] = [];
+
+  for (const subj of ALL_COMPETITION_SUBJECTS) {
+    const needed = targetPerSubject[subj];
+    const subjAll = canonicalAll.filter((q) => q.subjectId === subj);
+    if (subjAll.length === 0) continue;
+
+    const toCompQ = (q: Question, forceSource: 'past_verified' | 'jamb_novel'): CompetitionQuestion => ({
+      id: q.id,
+      subjectId: q.subjectId,
+      text: q.text,
+      options: { ...q.options },
+      correctAnswer: q.correctAnswer,
+      explanation: q.explanation || '',
+      sourceType: forceSource,
+      examYear: q.examYear,
+    });
+
+    if (subj === 'english') {
+      // English mix: 25+ Verified JAMB English + up to 15 Wounds to Wings JAMB Novel questions (= 40 total)
+      // ZERO AI-generated questions!
+      const novelNoImg = subjAll
+        .filter((q) => isJambNovelQuestion(q) && !q.imageUrl)
+        .map((q) => toCompQ(q, 'jamb_novel'));
+      const novelWithImg = subjAll
+        .filter((q) => isJambNovelQuestion(q) && Boolean(q.imageUrl))
+        .map((q) => toCompQ(q, 'jamb_novel'));
+      const novelPool = novelNoImg.length >= COMPETITION_ENGLISH_NOVEL_COUNT
+        ? novelNoImg
+        : [...novelNoImg, ...novelWithImg];
+
+      const pickedNovel = pickCyclingWeeklyQuestions(
+        novelPool,
+        COMPETITION_ENGLISH_NOVEL_COUNT,
+        weekIndex,
+        'eng-novel',
+        recentUsed
+      );
+
+      const verifiedNeeded = Math.max(
+        COMPETITION_ENGLISH_VERIFIED_COUNT,
+        needed - pickedNovel.length
+      );
+      const verNoImg = subjAll
+        .filter((q) => !isJambNovelQuestion(q) && q.sourceType === 'past_verified' && !q.imageUrl)
+        .map((q) => toCompQ(q, 'past_verified'));
+      const verWithImg = subjAll
+        .filter((q) => !isJambNovelQuestion(q) && q.sourceType === 'past_verified' && Boolean(q.imageUrl))
+        .map((q) => toCompQ(q, 'past_verified'));
+      const demoEng = subjAll
+        .filter((q) => !isJambNovelQuestion(q) && q.sourceType === 'demo_sample')
+        .map((q) => toCompQ(q, 'past_verified'));
+
+      const verPool = verNoImg.length >= verifiedNeeded
+        ? verNoImg
+        : verNoImg.length + verWithImg.length >= verifiedNeeded
+        ? [...verNoImg, ...verWithImg]
+        : [...verNoImg, ...verWithImg, ...demoEng];
+
+      const pickedVerified = pickCyclingWeeklyQuestions(
+        verPool,
+        verifiedNeeded,
+        weekIndex,
+        'eng-verified',
+        recentUsed
+      );
+
+      pool.push(...pickedVerified, ...pickedNovel);
+      continue;
+    }
+
+    // Science & Mathematics: strictly uploaded verified JAMB questions (NO AI questions!)
+    const verNoImg = subjAll
+      .filter((q) => q.sourceType === 'past_verified' && !q.imageUrl)
+      .map((q) => toCompQ(q, 'past_verified'));
+    const verWithImg = subjAll
+      .filter((q) => q.sourceType === 'past_verified' && Boolean(q.imageUrl))
+      .map((q) => toCompQ(q, 'past_verified'));
+    const demoSubj = subjAll
+      .filter((q) => q.sourceType === 'demo_sample')
+      .map((q) => toCompQ(q, 'past_verified'));
+
+    const subjPool = verNoImg.length >= needed
+      ? verNoImg
+      : verNoImg.length + verWithImg.length >= needed
+      ? [...verNoImg, ...verWithImg]
+      : [...verNoImg, ...verWithImg, ...demoSubj];
+
+    const picked = pickCyclingWeeklyQuestions(subjPool, needed, weekIndex, `${subj}-verified`, recentUsed);
+    pool.push(...picked);
+  }
+
+  if (pool.length === 0) return null;
+
+  // Determine the realistic per-student quiz length based on what the question bank currently holds
+  const engCount = Math.min(
+    COMPETITION_ENGLISH_COUNT,
+    pool.filter((q) => q.subjectId === 'english').length
+  );
+  const otherCounts = ALL_COMPETITION_SUBJECTS.filter((s) => s !== 'english')
+    .map((s) => Math.min(COMPETITION_OTHER_SUBJECT_COUNT, pool.filter((q) => q.subjectId === s).length))
+    .sort((a, b) => b - a);
+  const totalQuestions = Math.max(
+    1,
+    engCount + (otherCounts[0] || 0) + (otherCounts[1] || 0) + (otherCounts[2] || 0)
+  );
+
+  return {
+    id: roundId,
+    title: 'Saturday UTME Challenge',
+    weekLabel,
+    status: 'active',
+    durationMinutes: Math.ceil((totalQuestions * COMPETITION_QUESTION_SECONDS) / 60),
+    totalQuestions,
+    englishCount: engCount,
+    prizeNaira: COMPETITION_PRIZE_NAIRA,
+    startsAt: status.opensAtMs,
+    endsAt: status.closesAtMs,
+    subjectPool: pool,
+    winner: null,
+    createdAt: status.opensAtMs,
+    updatedAt: status.opensAtMs,
+  };
+}
+
+export const ELECTIVE_COMPETITION_SUBJECTS: SubjectId[] = [
+  'biology',
+  'chemistry',
+  'physics',
+  'mathematics',
+];
+
+/**
+ * Computes the student's default 4-subject competition combination:
+ * - English Language is ALWAYS general and locked ON (40 Qs).
+ * - Picks 3 electives from the remaining 4 subjects (biology, chemistry, physics, mathematics),
+ *   prioritizing the student's paid/unlocked subjects first.
+ */
+export function buildDefaultCompetitionSubjects(
+  unlockedSubjectIds?: Iterable<SubjectId>,
+  isAdmin = false
+): SubjectId[] {
+  const unlockedSet = new Set<SubjectId>(unlockedSubjectIds || []);
+  const paidElectives = ELECTIVE_COMPETITION_SUBJECTS.filter((s) => unlockedSet.has(s));
+  const fallbackElectives = ELECTIVE_COMPETITION_SUBJECTS.filter((s) => !unlockedSet.has(s));
+
+  const chosenElectives = isAdmin
+    ? ELECTIVE_COMPETITION_SUBJECTS.slice(0, 3)
+    : [...paidElectives, ...fallbackElectives].slice(0, 3);
+
+  return normalizeCompetitionSubjects(['english', ...chosenElectives]);
+}
+
+/**
+ * Checks whether a non-English elective subject is locked for this student.
+ * Only locks an unpaid elective when the student already has at least 3 paid electives
+ * (so a student who paid for Bio/Chem/Phys + English strictly competes in their paid pack,
+ * while a student who hasn't unlocked 3 science subjects yet isn't blocked from picking 4 total).
+ */
+export function isCompetitionElectiveLocked(
+  subjectId: SubjectId,
+  unlockedSubjectIds: Set<SubjectId>,
+  isAdmin: boolean
+): boolean {
+  if (isAdmin || subjectId === 'english') return false;
+  const paidElectiveCount = ELECTIVE_COMPETITION_SUBJECTS.filter((s) =>
+    unlockedSubjectIds.has(s)
+  ).length;
+  if (paidElectiveCount >= 3) {
+    return !unlockedSubjectIds.has(subjectId);
+  }
+  return false;
 }
 
 export function buildWinnerSpeechScript(winnerName: string, weekLabel?: string): string {

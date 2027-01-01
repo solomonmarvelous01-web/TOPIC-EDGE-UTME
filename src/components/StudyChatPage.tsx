@@ -53,6 +53,7 @@ import {
   Question,
   StudyGroup,
   StudyGroupSubject,
+  SubjectId,
   UserProfile,
   VoiceParticipant,
 } from '../types';
@@ -126,8 +127,10 @@ interface StudyChatPageProps {
   initialGroupId?: string | null;
   allQuestions?: Question[];
   cloudUsers?: UserProfile[];
+  unlockedSubjectIds?: Set<SubjectId>;
   onRequireLogin: () => void;
   onGoPractice: () => void;
+  onGoPricing?: () => void;
   onGoAdmin?: () => void;
 }
 
@@ -370,8 +373,10 @@ export function StudyChatPage({
   initialGroupId = null,
   allQuestions = [],
   cloudUsers = [],
+  unlockedSubjectIds,
   onRequireLogin,
   onGoPractice,
+  onGoPricing,
   onGoAdmin,
 }: StudyChatPageProps) {
   const isOnline = useOnlineStatus();
@@ -2629,7 +2634,9 @@ export function StudyChatPage({
             rounds={competitionRounds}
             allQuestions={allQuestions}
             cloudUsers={cloudUsers}
+            unlockedSubjectIds={unlockedSubjectIds}
             onRequireSignIn={onRequireLogin}
+            onGoPricing={onGoPricing}
           />
         )}
 
@@ -4454,7 +4461,7 @@ export function StudyChatPage({
               Launch &ldquo;{OFFICIAL_COMPETITION_GROUP_NAME}&rdquo; (3★ Verified)
             </h2>
             <p className="text-xs text-slate-200 max-w-xl">
-              Creates your second official 3-star group for weekly Saturday competitions (100 questions: English 40 + 3×20, 66m 40s total, 40s per question, scored over 400, live leaderboard, ₦200 airtime winner card &amp; AI congratulatory voice note). Your existing TopicEdge UTME members remain untouched!
+              Creates your second official 3-star group for weekly Saturday competitions (4 subjects · 100 questions: English 40 + 3 other subjects × 20, 66m 40s total, 40s per question, scored over 400, live leaderboard, ₦200 airtime winner card &amp; AI congratulatory voice note). Your existing TopicEdge UTME members remain untouched!
             </p>
           </div>
           <button

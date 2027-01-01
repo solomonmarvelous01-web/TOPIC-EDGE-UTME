@@ -266,7 +266,7 @@ export interface CompetitionQuestion {
   options: Record<OptionKey, string>;
   correctAnswer: OptionKey;
   explanation: string;
-  sourceType: 'ai_tough' | 'past_verified';
+  sourceType: 'ai_tough' | 'past_verified' | 'jamb_novel';
   examYear: number | null;
 }
 

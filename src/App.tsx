@@ -1235,6 +1235,7 @@ export default function App() {
       page === 'possible' ||
       page === 'ai-practice' ||
       page === 'full-mock' ||
+      page === 'chat' ||
       page === 'admin'
     ) {
       void refreshCloudQuestions(false);
@@ -2427,8 +2428,10 @@ export default function App() {
               initialGroupId={initialChatGroupId}
               allQuestions={questions}
               cloudUsers={allStudents}
+              unlockedSubjectIds={unlockedSubjectIds}
               onRequireLogin={() => navigate('login')}
               onGoPractice={() => navigate('subjects')}
+              onGoPricing={() => navigate('payment-instructions')}
               onGoAdmin={isAdmin ? () => navigate('admin') : undefined}
             />
           </StudyChatErrorBoundary>

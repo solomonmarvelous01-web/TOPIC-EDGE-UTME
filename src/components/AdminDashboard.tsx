@@ -78,6 +78,7 @@ import {
   type SupabaseAttemptSummary,
   type SupabaseCompetitionEntry,
 } from '../lib/supabase';
+import { AdminCompetitionPreviewCard } from './AdminCompetitionPreviewCard';
 import { optimizeImageForUpload } from '../utils/imageOptimize';
 import {
   BANK_DETAILS,
@@ -990,21 +991,30 @@ export function AdminDashboard({
 
     try {
       const headers = await getAdminAuthHeaders(tokenOverride);
-      const CHUNK = 60;
+      const CHUNK = 80;
+      const MIN_BATCH_INTERVAL_MS = 4300;
       const chunks: Question[][] = [];
       for (let i = 0; i < targets.length; i += CHUNK) {
         chunks.push(targets.slice(i, i + CHUNK));
       }
 
-      // Run up to 4 chunks in parallel so full banks finish well under 12 seconds.
-      const CONCURRENCY = 4;
-      let cursor = 0;
+      let lastRequestAt = 0;
+      for (let cIdx = 0; cIdx < chunks.length && !authRequired && !fatalError; cIdx++) {
+        const chunk = chunks[cIdx];
+        let attempt = 0;
+        let done = false;
 
-      const worker = async () => {
-        while (cursor < chunks.length && !authRequired && !fatalError) {
-          const chunk = chunks[cursor++];
+        while (!done && !authRequired && !fatalError) {
+          const waitGap = MIN_BATCH_INTERVAL_MS - (Date.now() - lastRequestAt);
+          if (lastRequestAt > 0 && waitGap > 0) {
+            setScanningDiagramsProgress(
+              `${Math.min(scannedCount, targets.length)} / ${targets.length} (pacing…)`
+            );
+            await new Promise((r) => window.setTimeout(r, waitGap));
+          }
+          lastRequestAt = Date.now();
           const controller = new AbortController();
-          const abortTimer = window.setTimeout(() => controller.abort(), 11_500);
+          const abortTimer = window.setTimeout(() => controller.abort(), 30_000);
           try {
             const resp = await fetch('/api/admin/scan-missing-diagrams', {
               method: 'POST',
@@ -1023,12 +1033,21 @@ export function AdminDashboard({
             if (!resp.ok) {
               if (resp.status === 401 || resp.status === 403) {
                 authRequired = true;
-                return;
+                break;
+              }
+              const retrySec = Number(data.retryAfterSec) || 0;
+              if (resp.status === 429 && retrySec > 0 && retrySec <= 65 && attempt < 2) {
+                attempt += 1;
+                setScanningDiagramsProgress(
+                  `${Math.min(scannedCount, targets.length)} / ${targets.length} (waiting ${retrySec}s…)`
+                );
+                await new Promise((r) => window.setTimeout(r, (retrySec + 1) * 1000));
+                continue;
               }
               fatalError =
                 data.error ||
                 'Could not complete AI diagram scan right now. Please try again.';
-              return;
+              break;
             }
             const results = Array.isArray(data.results)
               ? (data.results as Array<{ id: string; diagramRequired: boolean; reason: string }>)
@@ -1057,20 +1076,19 @@ export function AdminDashboard({
             }
             scannedCount += chunk.length;
             setScanningDiagramsProgress(`${Math.min(scannedCount, targets.length)} / ${targets.length}`);
+            done = true;
           } catch (err) {
             if (err instanceof Error && err.name === 'AbortError') {
               fatalError = 'Scan timed out on a batch. Please try again on a smaller subject filter.';
             } else {
               fatalError = 'Network error while scanning for missing diagrams. Please try again.';
             }
+            done = true;
           } finally {
             window.clearTimeout(abortTimer);
           }
         }
-      };
-
-      const workers = Array.from({ length: Math.min(CONCURRENCY, chunks.length) }, () => worker());
-      await Promise.all(workers);
+      }
 
       if (authRequired) {
         promptAdminUnlock(
@@ -1428,7 +1446,8 @@ export function AdminDashboard({
 
     setAiVerifyingAnswersBusy(true);
     setBulkError('');
-    const CHUNK = 20;
+    const CHUNK = 25;
+    const MIN_BATCH_INTERVAL_MS = 4300;
     const verdictMap = new Map<
       number,
       { correctAnswer: OptionKey; explanation: string }
@@ -1437,12 +1456,10 @@ export function AdminDashboard({
 
     try {
       const headers = await getAdminAuthHeaders(tokenOverride);
+      let lastRequestAt = 0;
       for (let start = 0; start < pendingIndices.length; start += CHUNK) {
         const sliceIndices = pendingIndices.slice(start, start + CHUNK);
         const end = start + sliceIndices.length;
-        setAiVerifyProgress(
-          `AI checking answers: ${end} / ${pendingIndices.length}…`
-        );
         const payloadItems = sliceIndices.map((qIdx) => {
           const q = targetQuestions[qIdx];
           return {
@@ -1452,32 +1469,57 @@ export function AdminDashboard({
           };
         });
 
-        const resp = await fetch('/api/ai/verify-bulk-answers', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            subjectId: targetQuestions[sliceIndices[0]]?.subjectId || subjectFallback,
-            items: payloadItems,
-          }),
-        });
-        const data = await resp.json().catch(() => ({}));
-        if (!resp.ok) {
-          if (resp.status === 401 || resp.status === 403) {
-            if (opts?.onAuthRetry) {
-              promptAdminUnlock(
-                opts.onAuthRetry,
-                'Confirm your Admin password once to verify uploaded answers with AI.'
-              );
-            }
-            return {
-              questions: targetQuestions,
-              verifiedCount,
-              correctedCount: 0,
-              authRequired: true,
-              error: data.error || 'Admin confirmation required.',
-            };
+        let attempt = 0;
+        let data: Record<string, unknown> = {};
+        while (true) {
+          const waitGap = MIN_BATCH_INTERVAL_MS - (Date.now() - lastRequestAt);
+          if (lastRequestAt > 0 && waitGap > 0) {
+            setAiVerifyProgress(
+              `AI checking answers: ${start} / ${pendingIndices.length} (pacing…)`
+            );
+            await new Promise((r) => window.setTimeout(r, waitGap));
           }
-          throw new Error(data.error || 'AI answer verification failed.');
+          setAiVerifyProgress(
+            `AI checking answers: ${end} / ${pendingIndices.length}…`
+          );
+          lastRequestAt = Date.now();
+          const resp = await fetch('/api/ai/verify-bulk-answers', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              subjectId: targetQuestions[sliceIndices[0]]?.subjectId || subjectFallback,
+              items: payloadItems,
+            }),
+          });
+          data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+          if (!resp.ok) {
+            if (resp.status === 401 || resp.status === 403) {
+              if (opts?.onAuthRetry) {
+                promptAdminUnlock(
+                  opts.onAuthRetry,
+                  'Confirm your Admin password once to verify uploaded answers with AI.'
+                );
+              }
+              return {
+                questions: targetQuestions,
+                verifiedCount,
+                correctedCount: 0,
+                authRequired: true,
+                error: String(data.error || 'Admin confirmation required.'),
+              };
+            }
+            const retrySec = Number(data.retryAfterSec) || 0;
+            if (resp.status === 429 && retrySec > 0 && retrySec <= 65 && attempt < 2) {
+              attempt += 1;
+              setAiVerifyProgress(
+                `Rate limit reached — waiting ${retrySec}s before retrying (${end} / ${pendingIndices.length})…`
+              );
+              await new Promise((r) => window.setTimeout(r, (retrySec + 1) * 1000));
+              continue;
+            }
+            throw new Error(String(data.error || 'AI answer verification failed.'));
+          }
+          break;
         }
 
         const results = Array.isArray(data.results) ? data.results : [];
@@ -6989,54 +7031,36 @@ export function AdminDashboard({
               </div>
             </div>
 
-            {/* Official TopicEdge Competition Weekly Hub Card */}
-            <div className="rounded-2xl border-2 border-amber-400 bg-gradient-to-r from-[#0B1F3A] via-[#132E54] to-[#0B1F3A] p-5 text-white flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-              <div className="space-y-1.5 max-w-2xl">
-                <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-400/20 border border-amber-400/60 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-300">
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  {competitionGroup ? '3★ Official · Competition Live' : 'Weekly Competition Setup'}
-                </div>
-                <h2 className="font-display text-xl font-extrabold">
-                  TopicEdge Competition — Weekly Saturday Contest (₦200 Airtime)
-                </h2>
-                <p className="text-xs text-slate-200 leading-relaxed">
-                  {competitionGroup
-                    ? 'Your second official 3-star group is live! Open it to publish Saturday rounds (100 Qs: English 40 + 3×20, 66m 40s, 40s per question, /400), crown the #1 winner with a Nigerian male AI voice note, and mark ₦200 airtime paid.'
-                    : 'Launch your dedicated official 3-star "TopicEdge Competition" group without affecting existing TopicEdge UTME members. Everyone takes the exact same weekly questions, sees live scores over 400, and celebrates the Saturday champion!'}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {!competitionGroup && onCreateCompetitionGroup && (
-                  <button
-                    type="button"
-                    disabled={groupBusyId === 'competition-create'}
-                    onClick={async () => {
+            {/* Official TopicEdge Competition Weekly Hub & Pre-Day Question Review */}
+            <AdminCompetitionPreviewCard
+              questions={questions}
+              hasCompetitionGroup={Boolean(competitionGroup)}
+              isCreatingGroup={groupBusyId === 'competition-create'}
+              onCreateGroup={
+                onCreateCompetitionGroup
+                  ? async () => {
                       setGroupBusyId('competition-create');
                       const res = await onCreateCompetitionGroup();
                       setGroupBusyId(null);
                       if (res.ok) {
-                        setActionBanner('Official Verified "TopicEdge Competition" group created and pinned at the top of Study Chat!');
+                        setActionBanner(
+                          'Official Verified "TopicEdge Competition" group created and pinned at the top of Study Chat!'
+                        );
                       } else {
-                        setActionBanner(res.error || 'Could not create TopicEdge Competition group.');
+                        setActionBanner(
+                          res.error || 'Could not create TopicEdge Competition group.'
+                        );
                       }
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2.5 text-xs font-extrabold text-[#0B1F3A] hover:bg-amber-300 disabled:opacity-50"
-                  >
-                    <ShieldCheck className="h-4 w-4" />
-                    {groupBusyId === 'competition-create' ? 'Creating…' : 'Create Competition Group'}
-                  </button>
-                )}
-                {competitionGroup && onOpenStudyGroup && (
-                  <button
-                    type="button"
-                    onClick={() => onOpenStudyGroup(competitionGroup.id)}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2.5 text-xs font-extrabold text-[#0B1F3A] hover:bg-amber-300"
-                  >
-                    Open Competition Hub <ArrowRight className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
-            </div>
+                    }
+                  : undefined
+              }
+              onOpenCompetitionHub={
+                competitionGroup && onOpenStudyGroup
+                  ? () => onOpenStudyGroup(competitionGroup.id)
+                  : undefined
+              }
+              onBanner={(msg) => setActionBanner(msg)}
+            />
 
             {/* Official TopicEdge Interaction Open Lounge Card */}
             <div className="rounded-2xl border-2 border-emerald-500 bg-gradient-to-r from-[#064E3B] via-[#065F46] to-[#0B1F3A] p-5 text-white flex flex-col lg:flex-row lg:items-center justify-between gap-4">

@@ -146,7 +146,13 @@ export function isJambNovelQuestion(
   if (q.topicId === 'eng-novel') return true;
   if (q.subjectId !== 'english') return false;
   const hay = `${q.sourceReference || ''} ${q.subtopic || ''}`.toLowerCase();
-  return hay.includes('jamb novel') || hay.includes('wounds of wind');
+  return (
+    hay.includes('jamb novel') ||
+    hay.includes('wounds of wind') ||
+    hay.includes('wounds to wings') ||
+    hay.includes('wounds to wing') ||
+    hay.includes('wounds of wings')
+  );
 }
 
 export function computeSubjectStats(
